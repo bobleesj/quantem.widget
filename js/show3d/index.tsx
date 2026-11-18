@@ -3119,21 +3119,17 @@ function Show3D() {
     width,
   ]);
 
+  // Align on means aligned: the shifts are measured as soon as Align is on and the stack is here, so a page saved
+  // with Align on opens aligned instead of waiting for the Align button. The ref keeps the current frame (which only
+  // names the status) from re-measuring every frame.
+  const computeSubpixelAlignmentRef = React.useRef(computeSubpixelAlignment);
+  computeSubpixelAlignmentRef.current = computeSubpixelAlignment;
   React.useEffect(() => {
     subpixelAlignCacheRef.current.clear();
     subpixelAlignShiftsRef.current = null;
     setSubpixelAlignVersion((value) => value + 1);
-    if (!subpixelAlignEnabled) {
-      setSubpixelAlignStatus("Off");
-      return;
-    }
-    if (!subpixelAlignSupported) {
-      setSubpixelAlignStatus("Needs a single-panel client-side stack");
-      return;
-    }
-    const refIdx = Math.max(0, Math.min(Math.max(0, nSlices - 1), Math.round(subpixelAlignReference || 0)));
-    setSubpixelAlignStatus(`Ready · press Align to use frame ${refIdx + 1}`);
-  }, [nSlices, subpixelAlignEnabled, subpixelAlignReference, subpixelAlignSupported]);
+    void computeSubpixelAlignmentRef.current();
+  }, [frameSeq, nSlices, subpixelAlignEnabled, subpixelAlignReference, subpixelAlignSupported]);
 
   const subpixelAlignFrameForIndex = React.useCallback((idx: number, frame: Float32Array | null): Float32Array | null => {
     if (!frame || !subpixelAlignEnabled) return frame;

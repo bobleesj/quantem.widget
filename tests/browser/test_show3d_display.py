@@ -429,14 +429,15 @@ ALIGNED = re.compile(r"current row (-?[\d.]+) px, col (-?[\d.]+) px · max ([\d.
 
 
 def test_show3d_subpixel_alignment_runs_on_webgpu_with_the_cpu_shifts(drifted, serve, open_page, hardware_adapter, browser_out):
-    # Frame 2 is frame 0 moved by (-5, +4) px; the alignment shift moves it back by (+5, -4).
+    # Frame 2 is frame 0 moved by (-5, +4) px; the alignment shift moves it back by (+5, -4). The page was saved with
+    # Align on, so it opens aligned: nothing is pressed, the menu only shows the shifts.
     found = {}
     for webgpu in (True, False):
         page = open_ready(f"{serve(browser_out)}/{drifted}", webgpu, open_page, hardware_adapter)
         page.get_by_label("More tools").click()
-        page.get_by_role("button", name="Align", exact=True).click()
         status = page.get_by_text(ALIGNED)
         status.wait_for(timeout=60_000)
+        assert page.get_by_role("button", name="Re-align", exact=True).is_visible()
         page.screenshot(path=str(browser_out / f"show3d_aligned_{'webgpu' if webgpu else 'cpu'}.png"))
         found[webgpu] = ALIGNED.search(status.inner_text()).groups()
         assert page.errors == [], page.errors
