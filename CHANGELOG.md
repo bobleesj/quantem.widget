@@ -6,6 +6,14 @@ new `rcN` heading when that rc is published to TestPyPI.
 
 ## Unreleased
 
+- A saved Show3D page opens as it was saved: with Sub-pixel align on it opens aligned (Align measures the shifts as
+  soon as it is on; the button is now Re-align), a two-point `profile_line` opens with Profile on and its plot, and a
+  single panel shows the current frame's label on a line above the image.
+- Show3DSlices opens aligned, without a page switch: the panels painted when a page opens are no longer dropped by the
+  page reset, and the canvas path (before WebGPU is ready, or without it) applies the alignment too. With
+  `slice_alignment="auto"` every panel is fitted when the widget is built and each page shows its own fit (new synced
+  trait `panel_shifts_px_per_slice`, saved with the state and in exported pages); a page with no fit is fitted when it
+  opens. The rows around the 3D view and the playback row wrap within a 390 px phone.
 - ShowPtycho has a Fit row: Max order, Refine rotation and Check 180° set what Fit searches (`aberrations()`'s `max_order`, `refine_rotation`, `check_rotation`), and Other 180° fits the opposite rotation branch and keeps it. Fit replaces the Joint fit button of the Sample tilt panel. `viewer.save_calibration(path)` writes the calibration to a named file; the record says the fit's `max_order` and `higher_order_limit`, and a scan held in GPU memory records its geometry too, so `quantem.gpu.DirectPtycho.load_calibration(path)` gives the fit back.
 - Show4DSTEM stays responsive while a scan streams: the newest pattern and the arriving image are drawn once per
   animation frame without rendering the viewer, only the rows that changed are coloured again, and the contrast
