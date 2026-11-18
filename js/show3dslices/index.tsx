@@ -4734,14 +4734,22 @@ function Show3DSlices() {
               <Switch checked={smooth} onChange={(event) => setSmooth(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle bilinear smoothing")} />
             </Box>
             <Box sx={contentControlRow}>
-              <Typography sx={{ ...controlLabel }} title="Depth-axis display height multiplier (1-50x). CSS-only stretch; data unchanged. Useful when nz << nxy (e.g. multislice ptycho).">Z stretch</Typography>
-              <LiveNumberSlider value={sliceStretch} min={1} max={50} step={0.5} onLiveChange={handleSliceStretchChange} onCommit={handleSliceStretchCommit} sx={{ ...sliderStyles.small, width: 80, mr: 1, "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px" } }} ariaLabel="Depth axis display stretch multiplier" />
-              <Typography sx={clickableControlLabel} title="Negate displayed values. Useful when phase sign is inverted." onClick={() => setFlip(!flip)}>Flip</Typography>
-              <Switch checked={flip} onChange={(event) => setFlip(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Flip (negate) displayed values")} />
-              <Typography sx={{ ...controlLabel }} title="Log scale (signed log1p). Useful for high-dynamic-range volumes.">Log</Typography>
-              <Switch checked={logScale} onChange={(event) => setLogScale(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle log scale (signed log1p) display")} />
-              <Typography sx={{ ...controlLabel }} title={hasExplicitLimits ? "Off while vmin or vmax is set: the window is used as given" : undefined}>Auto</Typography>
-              <Switch checked={autoActive} disabled={hasExplicitLimits} onChange={(event) => handleAutoContrastChange(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle automatic percentile-based contrast")} />
+              <Box sx={controlPair}>
+                <Typography sx={{ ...controlLabel }} title="Depth-axis display height multiplier (1-50x). CSS-only stretch; data unchanged. Useful when nz << nxy (e.g. multislice ptycho).">Z stretch</Typography>
+                <LiveNumberSlider value={sliceStretch} min={1} max={50} step={0.5} onLiveChange={handleSliceStretchChange} onCommit={handleSliceStretchCommit} sx={{ ...sliderStyles.small, width: 80, mr: 1, "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px" } }} ariaLabel="Depth axis display stretch multiplier" />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={clickableControlLabel} title="Negate displayed values. Useful when phase sign is inverted." onClick={() => setFlip(!flip)}>Flip</Typography>
+                <Switch checked={flip} onChange={(event) => setFlip(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Flip (negate) displayed values")} />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={{ ...controlLabel }} title="Log scale (signed log1p). Useful for high-dynamic-range volumes.">Log</Typography>
+                <Switch checked={logScale} onChange={(event) => setLogScale(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle log scale (signed log1p) display")} />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={{ ...controlLabel }} title={hasExplicitLimits ? "Off while vmin or vmax is set: the window is used as given" : undefined}>Auto</Typography>
+                <Switch checked={autoActive} disabled={hasExplicitLimits} onChange={(event) => handleAutoContrastChange(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle automatic percentile-based contrast")} />
+              </Box>
               <Button
                 size="small"
                 sx={{ ...compactButton, color: advancedControlsOpen ? themeColors.accent : themeColors.textMuted }}
@@ -4753,64 +4761,70 @@ function Show3DSlices() {
               </Button>
             </Box>
             {advancedControlsOpen && <Box id="show3dslices-advanced-controls" sx={contentControlRow}>
-              <Typography sx={{ ...controlLabel }} title="Display-only global post-alignment through depth. Raw volume data is unchanged.">Align</Typography>
-              <Switch
-                checked={alignmentActive}
-                onChange={(event) => handleSliceAlignmentToggle(event.target.checked)}
-                size="small"
-                sx={switchStyles.small}
-                slotProps={switchInputSlot("Align slices with automatic global slice alignment")}
-              />
+              <Box sx={controlPair}>
+                <Typography sx={{ ...controlLabel }} title="Display-only global post-alignment through depth. Raw volume data is unchanged.">Align</Typography>
+                <Switch
+                  checked={alignmentActive}
+                  onChange={(event) => handleSliceAlignmentToggle(event.target.checked)}
+                  size="small"
+                  sx={switchStyles.small}
+                  slotProps={switchInputSlot("Align slices with automatic global slice alignment")}
+                />
+              </Box>
               {alignmentActive && (
                 <>
-                  <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>Row</Typography>
-                  <LiveNumberSlider
-                    value={liveRowShift}
-                    min={-alignmentShiftLimit}
-                    max={alignmentShiftLimit}
-                    step={0.05}
-                    onLiveChange={(value) => {
-                      stageManualSliceAlignment(value, liveColShift);
-                    }}
-                    onCommit={(value) => commitManualSliceAlignment(value, liveColShift)}
-                    sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
-                    ariaLabel={`Row shift per slice ${liveRowShift.toFixed(3)} px`}
-                  />
-                  <NumberCommitInput
-                    value={liveRowShift}
-                    min={-alignmentShiftLimit}
-                    max={alignmentShiftLimit}
-                    step={0.05}
-                    onLiveChange={(value) => {
-                      stageManualSliceAlignment(value, liveColShift);
-                    }}
-                    onCommit={(value) => commitManualSliceAlignment(value, liveColShift)}
-                    ariaLabel="Edit row shift per slice"
-                  />
-                  <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>Col</Typography>
-                  <LiveNumberSlider
-                    value={liveColShift}
-                    min={-alignmentShiftLimit}
-                    max={alignmentShiftLimit}
-                    step={0.05}
-                    onLiveChange={(value) => {
-                      stageManualSliceAlignment(liveRowShift, value);
-                    }}
-                    onCommit={(value) => commitManualSliceAlignment(liveRowShift, value)}
-                    sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
-                    ariaLabel={`Column shift per slice ${liveColShift.toFixed(3)} px`}
-                  />
-                  <NumberCommitInput
-                    value={liveColShift}
-                    min={-alignmentShiftLimit}
-                    max={alignmentShiftLimit}
-                    step={0.05}
-                    onLiveChange={(value) => {
-                      stageManualSliceAlignment(liveRowShift, value);
-                    }}
-                    onCommit={(value) => commitManualSliceAlignment(liveRowShift, value)}
-                    ariaLabel="Edit column shift per slice"
-                  />
+                  <Box sx={controlPair}>
+                    <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>Row</Typography>
+                    <LiveNumberSlider
+                      value={liveRowShift}
+                      min={-alignmentShiftLimit}
+                      max={alignmentShiftLimit}
+                      step={0.05}
+                      onLiveChange={(value) => {
+                        stageManualSliceAlignment(value, liveColShift);
+                      }}
+                      onCommit={(value) => commitManualSliceAlignment(value, liveColShift)}
+                      sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
+                      ariaLabel={`Row shift per slice ${liveRowShift.toFixed(3)} px`}
+                    />
+                    <NumberCommitInput
+                      value={liveRowShift}
+                      min={-alignmentShiftLimit}
+                      max={alignmentShiftLimit}
+                      step={0.05}
+                      onLiveChange={(value) => {
+                        stageManualSliceAlignment(value, liveColShift);
+                      }}
+                      onCommit={(value) => commitManualSliceAlignment(value, liveColShift)}
+                      ariaLabel="Edit row shift per slice"
+                    />
+                  </Box>
+                  <Box sx={controlPair}>
+                    <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>Col</Typography>
+                    <LiveNumberSlider
+                      value={liveColShift}
+                      min={-alignmentShiftLimit}
+                      max={alignmentShiftLimit}
+                      step={0.05}
+                      onLiveChange={(value) => {
+                        stageManualSliceAlignment(liveRowShift, value);
+                      }}
+                      onCommit={(value) => commitManualSliceAlignment(liveRowShift, value)}
+                      sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
+                      ariaLabel={`Column shift per slice ${liveColShift.toFixed(3)} px`}
+                    />
+                    <NumberCommitInput
+                      value={liveColShift}
+                      min={-alignmentShiftLimit}
+                      max={alignmentShiftLimit}
+                      step={0.05}
+                      onLiveChange={(value) => {
+                        stageManualSliceAlignment(liveRowShift, value);
+                      }}
+                      onCommit={(value) => commitManualSliceAlignment(liveRowShift, value)}
+                      ariaLabel="Edit column shift per slice"
+                    />
+                  </Box>
                   <Button
                     size="small"
                     sx={{ ...compactButton, color: themeColors.accent }}

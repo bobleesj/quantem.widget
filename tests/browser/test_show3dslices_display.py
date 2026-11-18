@@ -145,8 +145,18 @@ OUTSIDE = """() => [...document.querySelectorAll('.MuiSlider-root, .MuiSwitch-ro
   .map(([el, box]) => `${(el.textContent || el.getAttribute('aria-label') || el.tagName).slice(0, 30)} ${Math.round(box.left)}-${Math.round(box.right)}`)"""
 
 
+# Labels that sit on another line than the control after them: a wrapped row must keep each label with its control.
+SPLIT = """() => [...document.querySelectorAll('p.MuiTypography-root')].map(label => {
+  const control = label.nextElementSibling;
+  if (!control || !(control.matches('.MuiSwitch-root, .MuiSlider-root') || control.querySelector('.MuiSwitch-root, .MuiSlider-root'))) return null;
+  const [a, b] = [label.getBoundingClientRect(), control.getBoundingClientRect()];
+  return a.width && b.width && Math.abs(a.top + a.bottom - b.top - b.bottom) / 2 > 10 ? label.textContent : null;
+}).filter(Boolean)"""
+
+
 def test_controls_stay_inside_a_390_px_phone(paged_aligned, chrome, serve, browser_out):
-    # On one line, the Planes row (Vol Strength's slider) and the playback row (Bounce) ran past a 390 px screen.
+    # On one line, the Planes row (Vol Strength's slider) and the playback row (Bounce) ran past a 390 px screen;
+    # wrapped, a row must not leave a label at the end of a line and its control on the next (Auto did).
     context = chrome.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
     page = context.new_page()
     page.goto(f"{serve(browser_out)}/{paged_aligned}")
@@ -156,5 +166,6 @@ def test_controls_stay_inside_a_390_px_phone(paged_aligned, chrome, serve, brows
     page.wait_for_timeout(500)
     page.screenshot(path=str(browser_out / "show3dslices_390.png"), full_page=True)
     assert page.evaluate(OUTSIDE) == []
+    assert page.evaluate(SPLIT) == []
     assert page.evaluate("document.documentElement.scrollWidth") == 390
     context.close()
