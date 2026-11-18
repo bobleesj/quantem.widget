@@ -564,3 +564,30 @@ def test_show3d_fft_click_that_fails_to_refine_ends_the_drag(serve, open_page, h
     # Compositing the status text after pointer input can change font antialiasing.
     assert page.errors and np.array_equal(before[32:220, :220], after[32:220, :220])
     assert all("injected readback failure" in error for error in page.errors), page.errors
+
+
+def test_show3d_single_panel_shows_the_frame_label_on_a_phone(chrome, serve, browser_out):
+    # One panel has no panel title, so the frame's label gets a line above the image: on a 390 px phone it shows on
+    # open without touching the slider, inside the screen, and follows the frame.
+    from quantem.widget import Show3D
+
+    labels = [f"run {index + 1}: physical probe, kernel, {4 * (index + 1)} object states | held-out 0.15{index}" for index in range(4)]
+    rows, cols = np.indices((96, 96))
+    viewer = Show3D(np.stack([np.sin((cols + 3 * k) / 4) * np.cos(rows / 5) for k in range(4)]).astype(np.float32),
+                    labels=labels, panel_width_px=288, cmap="gray")
+    viewer.slice_idx = 0  # a report opens on its first run; Show3D opens on the middle frame by default
+    viewer.export_html(browser_out / "show3d_frame_label.html")
+    context = chrome.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
+    page = context.new_page()
+    page.goto(f"{serve(browser_out)}/show3d_frame_label.html")
+    label = page.locator("[data-show3d-frame-label]")
+    label.wait_for(timeout=60_000)
+    assert label.inner_text() == labels[0]
+    box = label.bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= 390, box
+    page.locator(".show3d-root").focus()
+    page.keyboard.press("ArrowRight")
+    page.wait_for_timeout(300)
+    assert label.inner_text() == labels[1]
+    page.screenshot(path=str(browser_out / "show3d_frame_label_390.png"))
+    context.close()

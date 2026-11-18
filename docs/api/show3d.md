@@ -28,7 +28,7 @@ four columns; `rows=1` puts every panel in one row.
 
 | Control | Trait | Expected effect |
 | --- | --- | --- |
-| Slice slider, arrow keys | `slice_idx` | Canvas shows that frame |
+| Slice slider, arrow keys | `slice_idx`, `labels` | Canvas shows that frame; its label is written above a single panel and in each title of several |
 | Frame thumbnails | `thumbnails`, `thumbnail_columns`; on with `mode="stream"` | A scrollable strip of square thumbnails left of the viewer, as tall as the image. Hovering one shows that frame; clicking it moves the slider there; the header switches 1, 2 or 3 across. The highlight follows playback |
 | Play / pause, reverse, boomerang | `playing`, `reverse`, `boomerang` | Auto-advances at `fps`, flips direction, ping-pongs at the ends |
 | FPS field | `fps` | Playback rate, capped at 60 fps |

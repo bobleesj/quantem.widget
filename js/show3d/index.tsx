@@ -9996,6 +9996,16 @@ function Show3D() {
     return text;
   }, [labels]);
   frameLabelForIndexRef.current = frameLabelForIndex;
+  // One panel has no panel title to carry the frame's label (several panels show it in each title), so it gets a line
+  // above the image. The longest label sizes that line, so the image does not move as frames with shorter labels play.
+  const longestFrameLabel = React.useMemo(() => {
+    let longest = "";
+    for (let idx = 0; idx < (labels?.length ?? 0); idx++) {
+      const label = frameLabelForIndex(idx);
+      if (label.length > longest.length) longest = label;
+    }
+    return longest;
+  }, [frameLabelForIndex, labels]);
   const formatFrameValueLabel = React.useCallback((idx: number) => {
     const rounded = clampSlice(idx);
     const label = frameLabelForIndex(rounded);
@@ -11585,6 +11595,16 @@ function Show3D() {
               <Button size="small" sx={compactButton} disabled={!needsReset} onClick={handleDoubleClick} aria-label="Reset zoom and pan">Reset</Button>
             </Box>
           </Box>
+          )}
+          {/* The frame's label, above the one panel. Both lines share one grid cell: the hidden longest label holds the
+              height and the visible one, written straight to the page while playing, follows the frame. */}
+          {showPanelTitles !== false && (nPanels || 1) <= 1 && longestFrameLabel && (
+            <Box sx={{ display: "grid", width: "100%", maxWidth: canvasW, mb: `${SPACING.XS}px`, "& > *": { gridArea: "1 / 1", fontFamily: UI_FONT, fontSize: 12, lineHeight: 1.3, whiteSpace: "normal", overflowWrap: "anywhere" } }}>
+              <Typography aria-hidden="true" sx={{ visibility: "hidden" }}>{longestFrameLabel}</Typography>
+              <Typography key={`frame-label-${visibleSliceIdx}`} data-show3d-frame-label="true" sx={{ color: themeColors.text }}>
+                {frameLabelForIndex(visibleSliceIdx)}
+              </Typography>
+            </Box>
           )}
           <Box sx={thumbnails && nSlices >= 1 ? { display: "flex", alignItems: "flex-start", gap: 1.5 } : { display: "contents" }}>
           {thumbnails && nSlices >= 1 && (

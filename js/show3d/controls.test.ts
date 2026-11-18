@@ -396,3 +396,15 @@ it("opens a saved profile line with Profile on and its plot, and keeps Profile o
   expect(profileSwitch().checked).toBe(true);
   expect(plot()).not.toBeNull();
 });
+
+it("writes the frame's label above a single panel and follows the frame", async () => {
+  const model = new Model({ labels: ["start", "probe held, 10 free modes", "kernel", "no kernel"], slice_idx: 1 });
+  await mount(model);
+  const shown = () => el.querySelector("[data-show3d-frame-label]")?.textContent;
+  expect(shown()).toBe("probe held, 10 free modes");
+  act(() => model.set("slice_idx", 3));
+  await settle();
+  expect(shown()).toBe("no kernel");
+  // the longest label holds the line's height, so the image does not move as shorter labels play
+  expect(el.querySelector("[data-show3d-frame-label]")!.previousElementSibling!.textContent).toBe("probe held, 10 free modes");
+});

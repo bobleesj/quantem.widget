@@ -61,6 +61,15 @@ describe("live frame controls", () => {
     writeLiveFrameControls(a.root, a.slider, null, 0, 20, false, labels);
     expect(a.root.querySelector("[data-show3d-panel-frame-label]")!.textContent).toBe("");
   });
+
+  it("write a single panel's frame label, on its line above the image, while playing", () => {
+    document.body.innerHTML = "";
+    const a = widget(true);
+    a.root.insertAdjacentHTML("beforeend", `<p data-show3d-frame-label="true">start</p>`);
+    writeLiveFrameControls(a.root, a.slider, null, 2, 35, false, (idx) => ["start", "held", "kernel"][idx] ?? "");
+    expect(a.root.querySelector("[data-show3d-frame-label]")!.textContent).toBe("kernel");
+    expect(a.root.querySelector("[data-show3d-playback-count]")!.textContent).toBe("3/35");
+  });
 });
 
 describe("CPU playback colormap", () => {

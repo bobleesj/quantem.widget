@@ -69,6 +69,10 @@ export function writeLiveFrameControls(
     root?.querySelectorAll<HTMLElement>("[data-show3d-panel-frame-label]").forEach((el) => {
       el.textContent = label ? ` · ${label}` : "";
     });
+    // one panel shows the label on its own line above the image
+    root?.querySelectorAll<HTMLElement>("[data-show3d-frame-label]").forEach((el) => {
+      el.textContent = label;
+    });
   }
 }
 
