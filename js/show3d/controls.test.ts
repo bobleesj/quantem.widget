@@ -376,3 +376,23 @@ it("opens a stack saved with Sub-pixel align on aligned, without pressing Align"
   expect(Math.abs(col + 4)).toBeLessThan(0.3);
   expect([...document.body.querySelectorAll("button")].some((button) => button.textContent === "Re-align")).toBe(true);
 });
+
+it("opens a saved profile line with Profile on and its plot, and keeps Profile off once turned off", async () => {
+  const model = new Model({ profile_line: [{ row: 8, col: 1 }, { row: 8, col: 14 }], profile_width: 3 });
+  await mount(model);
+  const profileSwitch = () => el.querySelector<HTMLInputElement>('input[aria-label="Toggle line intensity profile tool"]')!;
+  const plot = () => el.querySelector('canvas[aria-label="Line intensity profile along the drawn line"]');
+  expect(profileSwitch().checked).toBe(true);
+  expect(plot()).not.toBeNull();
+  act(() => profileSwitch().click());
+  await settle();
+  act(() => model.set("slice_idx", 2));
+  await settle();
+  expect(profileSwitch().checked).toBe(false);
+  expect(model.get("profile_line")).toEqual([{ row: 8, col: 1 }, { row: 8, col: 14 }]);
+  // a new line from Python shows again
+  act(() => model.set("profile_line", [{ row: 2, col: 2 }, { row: 12, col: 12 }]));
+  await settle();
+  expect(profileSwitch().checked).toBe(true);
+  expect(plot()).not.toBeNull();
+});

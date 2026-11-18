@@ -3872,6 +3872,12 @@ function Show3D() {
   const [profilePanelIdx, setProfilePanelIdx] = React.useState(0);
   const profileCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const profilePoints = profileLine || [];
+  // A two-point line saved with the page or set from Python opens with Profile on, so the line and its plot show.
+  // The switch is page state and would open off. Turning Profile off keeps the line; it stays off until the line changes.
+  const profileLineKey = profilePoints.length === 2 ? profilePoints.map((point) => `${point.row},${point.col}`).join(";") : "";
+  React.useEffect(() => {
+    if (profileLineKey) setProfileActive(true);
+  }, [profileLineKey]);
   const singlePanelPageProfile = isPaged && Math.max(1, panelsPerPage || 0) === 1;
   React.useEffect(() => {
     if (!singlePanelPageProfile) return;

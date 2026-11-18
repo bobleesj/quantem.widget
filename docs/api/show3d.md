@@ -55,7 +55,7 @@ four columns; `rows=1` puts every panel in one row.
 | Key `s`, star button | `bookmarked_frames` | Stars the frame on screen; a star marks its thumbnail. The picture is unchanged |
 | More menu: Compare | `compare_mode`, `compare_pair`, `blink_fps`, `diff_cmap`, `compare_background`, `diff_mode` | Blink, difference or overlay two frames; diff against the first or previous frame |
 | More menu: Sub-pixel align, Kymograph | `subpixel_align_enabled`, `subpixel_align_reference`, `show_kymograph` | Browser-side drift alignment, measured as soon as it is on (a page saved with it on opens aligned; Re-align measures again), and a space-time view of the drawn profile |
-| ROI and line profile | `roi_active`, `roi_list`, `roi_selected_idx`, `profile_line`, `profile_width` | Single-panel ROI with a per-frame mean plot; line profile across the frame |
+| ROI and line profile | `roi_active`, `roi_list`, `roi_selected_idx`, `profile_line`, `profile_width` | Single-panel ROI with a per-frame mean plot; line profile across the frame. A two-point `profile_line` (saved with a page or set from Python) opens with Profile on, the line and its plot shown |
 | Export button | `export_request`, `export_status` | Writes standalone HTML or GIF from the live widget |
 
 ## Frame thumbnails

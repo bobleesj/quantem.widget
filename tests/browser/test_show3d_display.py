@@ -518,7 +518,8 @@ def test_show3d_kymograph_log_scale_keeps_a_signed_range(serve, open_page, hardw
     viewer.profile_line, viewer.show_kymograph = [{"row": 32.0, "col": 4.0}, {"row": 32.0, "col": 60.0}], True
     viewer.export_html(browser_out / "show3d_kymograph_log.html")
     page = open_ready(f"{serve(browser_out)}/show3d_kymograph_log.html", True, open_page, hardware_adapter)
-    page.get_by_label("Toggle line intensity profile tool").click()
+    # the saved line opens with Profile on, so the kymograph is there without a click
+    assert page.get_by_label("Toggle line intensity profile tool").is_checked()
     page.get_by_label("Kymograph intensity scale (linear or logarithmic)").click()
     page.get_by_role("option", name="Log").click()
     page.wait_for_timeout(1_000)
