@@ -5,7 +5,8 @@ colorbar) keep a backing store at the screen's device pixel ratio, so they stay
 sharp on HiDPI screens. Align fits the drift of the volume on WebGPU and
 reports the slopes alignment.py computes for the same volume. The 3D view
 says that it samples an 8-bit copy of the volume. A page saved with Align on
-opens aligned, with its Top panel drawn, and each page shows its own fit.
+opens aligned, with its Top panel drawn, and each page shows its own fit; the
+controls stay inside a 390 px phone.
 """
 
 import io
@@ -138,3 +139,22 @@ def test_saved_alignment_opens_on_each_page_with_its_own_fit(paged_aligned, drif
     assert np.abs(side_on_open - side_back).mean() < 0.1
     assert page.errors == [], page.errors
 
+
+OUTSIDE = """() => [...document.querySelectorAll('.MuiSlider-root, .MuiSwitch-root, button, .MuiSelect-select, .MuiToggleButtonGroup-root, .MuiTypography-root')]
+  .map(el => [el, el.getBoundingClientRect()]).filter(([, box]) => box.width > 0 && (box.right > innerWidth + 0.5 || box.left < -0.5))
+  .map(([el, box]) => `${(el.textContent || el.getAttribute('aria-label') || el.tagName).slice(0, 30)} ${Math.round(box.left)}-${Math.round(box.right)}`)"""
+
+
+def test_controls_stay_inside_a_390_px_phone(paged_aligned, chrome, serve, browser_out):
+    # On one line, the Planes row (Vol Strength's slider) and the playback row (Bounce) ran past a 390 px screen.
+    context = chrome.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
+    page = context.new_page()
+    page.goto(f"{serve(browser_out)}/{paged_aligned}")
+    page.wait_for_selector(SLICE.format(axis=1), timeout=60_000)
+    page.wait_for_timeout(3_000)
+    page.get_by_role("button", name="Advanced").click()
+    page.wait_for_timeout(500)
+    page.screenshot(path=str(browser_out / "show3dslices_390.png"), full_page=True)
+    assert page.evaluate(OUTSIDE) == []
+    assert page.evaluate("document.documentElement.scrollWidth") == 390
+    context.close()

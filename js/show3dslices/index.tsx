@@ -4049,16 +4049,21 @@ function Show3DSlices() {
     bgcolor: themeColors.controlBg,
     boxSizing: "border-box" as const,
   };
+  // The rows above and below the 3D view wrap inside its column: kept on one line, the Planes row was wider than the
+  // view and, on a 390 px phone, than the screen, which cut off its last slider.
   const inlineVolumeControlRow = {
     ...denseControlRow,
     px: 0,
     py: 0,
     minHeight: 22,
     width: "fit-content",
-    maxWidth: "none",
-    flexWrap: "nowrap" as const,
+    maxWidth: "100%",
+    flexWrap: "wrap" as const,
+    rowGap: `${SPACING.XS}px`,
     alignSelf: "flex-start",
   };
+  // A label and its control wrap together, never a control alone at the start of a line.
+  const controlPair = { display: "inline-flex", alignItems: "center", gap: `${SPACING.SM}px`, flexWrap: "nowrap" as const, flexShrink: 0 };
   const denseSelect = {
     ...themedSelect,
     height: 22,
@@ -4308,35 +4313,41 @@ function Show3DSlices() {
             <Box>
               {controlsVisible && (
               <Box sx={{ ...inlineVolumeControlRow, mb: `${SPACING.XS}px` }}>
-                <Typography sx={{ ...controlLabel }}>Planes</Typography>
-                <ToggleButtonGroup
-                  size="small"
-                  value={visiblePlanes}
-                  onChange={handlePlaneVisibilityChange}
-                  aria-label="Slice plane visibility"
-                  sx={{ height: 18, "& .MuiToggleButtonGroup-grouped": { m: 0 } }}
-                >
-                  {PLANE_KEYS.map((key, i) => (
-                    <ToggleButton
-                      key={key}
-                      value={key}
-                      aria-label={`${PLANE_LABELS[i]} plane`}
-                      sx={planeToggleButtonSx}
-                    >
-                      {PLANE_LABELS[i]}
-                    </ToggleButton>
-                  ))}
-                </ToggleButtonGroup>
-                <Typography sx={{ ...controlLabel }}>Ortho</Typography>
-                <Switch checked={orthographic} onChange={(event) => setOrthographic(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle orthographic 3D projection")} />
+                <Box sx={controlPair}>
+                  <Typography sx={{ ...controlLabel }}>Planes</Typography>
+                  <ToggleButtonGroup
+                    size="small"
+                    value={visiblePlanes}
+                    onChange={handlePlaneVisibilityChange}
+                    aria-label="Slice plane visibility"
+                    sx={{ height: 18, "& .MuiToggleButtonGroup-grouped": { m: 0 } }}
+                  >
+                    {PLANE_KEYS.map((key, i) => (
+                      <ToggleButton
+                        key={key}
+                        value={key}
+                        aria-label={`${PLANE_LABELS[i]} plane`}
+                        sx={planeToggleButtonSx}
+                      >
+                        {PLANE_LABELS[i]}
+                      </ToggleButton>
+                    ))}
+                  </ToggleButtonGroup>
+                </Box>
+                <Box sx={controlPair}>
+                  <Typography sx={{ ...controlLabel }}>Ortho</Typography>
+                  <Switch checked={orthographic} onChange={(event) => setOrthographic(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle orthographic 3D projection")} />
+                </Box>
                 {anySlicePlaneVisible && (
-                  <>
+                  <Box sx={controlPair}>
                     <Typography sx={{ ...controlLabel }}>Opacity</Typography>
                     <LiveNumberSlider value={slicePlaneOpacity} min={0.05} max={1} step={0.05} onLiveChange={(value) => handleVolumeControlChange("slicePlaneOpacity", value)} onCommit={(value) => handleVolumeControlCommit("slicePlaneOpacity", value)} sx={{ ...sliderStyles.small, width: 50 }} ariaLabel="Slice plane opacity" />
-                  </>
+                  </Box>
                 )}
-                <Typography sx={{ ...controlLabel }}>Vol Strength</Typography>
-                <LiveNumberSlider value={opacityA} min={0} max={1} step={0.05} onLiveChange={(value) => handleVolumeControlChange("opacity", value)} onCommit={(value) => handleVolumeControlCommit("opacity", value)} sx={{ ...sliderStyles.small, width: 50 }} ariaLabel="Volume strength" />
+                <Box sx={controlPair}>
+                  <Typography sx={{ ...controlLabel }}>Vol Strength</Typography>
+                  <LiveNumberSlider value={opacityA} min={0} max={1} step={0.05} onLiveChange={(value) => handleVolumeControlChange("opacity", value)} onCommit={(value) => handleVolumeControlCommit("opacity", value)} sx={{ ...sliderStyles.small, width: 50 }} ariaLabel="Volume strength" />
+                </Box>
               </Box>
               )}
               <Box
@@ -4860,7 +4871,8 @@ function Show3DSlices() {
         </Box>
         );
       })()}
-      {controlsVisible && <Box sx={{ ...contentControlRow, mt: `${SPACING.SM}px`, flexWrap: "nowrap" }}>
+      {/* wraps within the screen, each label with its control: on one line it ran past a 390 px phone and cut Bounce off */}
+      {controlsVisible && <Box sx={{ ...contentControlRow, mt: `${SPACING.SM}px`, maxWidth: "100%", rowGap: `${SPACING.XS}px` }}>
         <Select
           value={playbackAxis}
           onChange={(event) => { setPlaying(false); setPlayAxis(Number(event.target.value)); }}
@@ -4884,28 +4896,34 @@ function Show3DSlices() {
             <StopIcon sx={{ fontSize: 16 }} />
           </IconButton>
         </Stack>
-        <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>fps</Typography>
-        <LiveNumberSlider
-          value={fps}
-          min={1}
-          max={MAX_PLAYBACK_FPS}
-          step={1}
-          onLiveChange={(value) => {
-            fpsRef.current = value;
-            setFps(value);
-          }}
-          onCommit={(value) => {
-            fpsRef.current = value;
-            setFps(value);
-            setModelFps(value);
-          }}
-          sx={{ ...sliderStyles.small, width: 35, flexShrink: 0 }}
-          ariaLabel={`Playback frames per second (${Math.round(fps)})`}
-        />
-        <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>Loop</Typography>
-        <Switch size="small" checked={loop} onChange={() => setLoop(!loop)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle loop playback")} />
-        <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>Bounce</Typography>
-        <Switch size="small" checked={boomerang} onChange={() => setBoomerang(!boomerang)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle bounce (ping-pong) playback")} />
+        <Box sx={controlPair}>
+          <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>fps</Typography>
+          <LiveNumberSlider
+            value={fps}
+            min={1}
+            max={MAX_PLAYBACK_FPS}
+            step={1}
+            onLiveChange={(value) => {
+              fpsRef.current = value;
+              setFps(value);
+            }}
+            onCommit={(value) => {
+              fpsRef.current = value;
+              setFps(value);
+              setModelFps(value);
+            }}
+            sx={{ ...sliderStyles.small, width: 35, flexShrink: 0 }}
+            ariaLabel={`Playback frames per second (${Math.round(fps)})`}
+          />
+        </Box>
+        <Box sx={controlPair}>
+          <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>Loop</Typography>
+          <Switch size="small" checked={loop} onChange={() => setLoop(!loop)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle loop playback")} />
+        </Box>
+        <Box sx={controlPair}>
+          <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>Bounce</Typography>
+          <Switch size="small" checked={boomerang} onChange={() => setBoomerang(!boomerang)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle bounce (ping-pong) playback")} />
+        </Box>
       </Box>}
     </Box>
   );
