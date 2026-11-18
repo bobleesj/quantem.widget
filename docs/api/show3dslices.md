@@ -33,7 +33,7 @@ saved-state scale-bar trait is `show_scale_bar`. See
 | Auto-contrast toggle | `auto_contrast` | Re-fits the 2/98 percentile range of the volume; only when `vmin` and `vmax` are both None |
 | Log-scale toggle | `log_scale` | Log intensity mapping |
 | Smooth toggle | `smooth` | Off by default: each voxel of a slice is drawn as a sharp block (nearest neighbour). On: bilinear interpolation where the canvas enlarges a slice. Display only |
-| Slice alignment | `slice_alignment`, `row_shift_px_per_slice`, `col_shift_px_per_slice` | Open **Advanced** and enable **Slice alignment**. The first enable estimates one global row/col shift per slice automatically; later raw/aligned toggles reuse the cached estimate and aligned display volume. The sliders refine the cached result without modifying the raw volume. |
+| Slice alignment | `slice_alignment`, `row_shift_px_per_slice`, `col_shift_px_per_slice`, `panel_shifts_px_per_slice` | Open **Advanced** and enable **Slice alignment**. The first enable estimates one global row/col shift per slice automatically; later raw/aligned toggles reuse the cached estimate and aligned display volume. Each panel keeps its own fit (`panel_shifts_px_per_slice`, saved with the page), so every page shows its own: `slice_alignment="auto"` fits every panel when the widget is built, and a page with no fit yet is fitted when it opens. The sliders refine the cached result without modifying the raw volume. |
 | FFT toggle | `show_fft`, `fft_window` | Panels show power spectra |
 | Z-stretch | `slice_stretch` | Depth axis scaled for anisotropic voxels |
 | Scale bar toggle | `show_scale_bar` | Calibrated bar shows/hides |

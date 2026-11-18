@@ -4,17 +4,29 @@
 // click on an FFT panel ends the pan even when the peak refinement after it
 // fails; the Top slice counter and its slider name count slices from 1, every
 // label spells the length unit px, and the FFT panels name the CPU FFT when
-// they use it.
+// they use it. A page saved with Align on opens aligned, and each page shows
+// its own fit.
 import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+// Every slice the Canvas2D path paints, as the values it colours, and the canvases it painted.
+const painted = vi.hoisted(() => [] as { data: Float32Array; width: number; height: number }[]);
+const paintedCanvases = vi.hoisted(() => new WeakSet<object>());
 vi.mock("../display/colormaps", async (importOriginal) => {
   const original = await importOriginal<typeof import("../display/colormaps")>();
   return {
     ...original,
     createGPUColormapEngine: async () => null,
-    renderToOffscreen: (_data: Float32Array, width: number, height: number) => Object.assign(document.createElement("canvas"), { width, height }),
-    renderToOffscreenReuse: () => {},
+    renderToOffscreen: (data: Float32Array, width: number, height: number) => {
+      painted.push({ data: Float32Array.from(data), width, height });
+      const canvas = Object.assign(document.createElement("canvas"), { width, height });
+      paintedCanvases.add(canvas);
+      return canvas;
+    },
+    renderToOffscreenReuse: (data: Float32Array, _lut: unknown, _vmin: number, _vmax: number, offscreen: HTMLCanvasElement) => {
+      painted.push({ data: Float32Array.from(data), width: offscreen.width, height: offscreen.height });
+      paintedCanvases.add(offscreen);
+    },
   };
 });
 const peakRefinement = vi.hoisted(() => ({ findFFTPeakBrowser: vi.fn() }));
@@ -24,6 +36,7 @@ vi.mock("../display/geometry", async (importOriginal) => ({
 }));
 
 const { default: show3dslices } = await import("./index");
+const { estimateSliceAlignment } = await import("./sliceAlignment");
 
 const NUM_SLICES = 4, NUM_ROWS = 12, NUM_COLS = 16;
 const VOLUME = Float32Array.from({ length: NUM_SLICES * NUM_ROWS * NUM_COLS }, (_, index) => Math.sin(index / 7) + (index % NUM_COLS) / NUM_COLS);
@@ -86,6 +99,7 @@ beforeEach(() => {
   el = document.createElement("div");
   document.body.append(el);
   model = new Model();
+  painted.length = 0;
 });
 afterEach(async () => {
   act(() => cleanup?.());
@@ -179,4 +193,90 @@ it("names the CPU FFT on the FFT panels of a browser without WebGPU", async () =
   await settle();
   const captions = [...el.querySelectorAll(".MuiTypography-caption")].map(node => node.textContent ?? "").filter(text => text.startsWith("FFT "));
   expect(captions).toEqual(["FFT Top (CPU fallback)", "FFT oblique 0.0° (CPU fallback)"]);
+});
+
+/** A one-voxel-wide column in every row that moves `lean` columns per slice: at col 6 + lean * slice. */
+function leaningVolume(lean: number): Float32Array {
+  return Float32Array.from({ length: NUM_SLICES * NUM_ROWS * NUM_COLS }, (_, index) => (
+    index % NUM_COLS === 6 + lean * Math.floor(index / (NUM_ROWS * NUM_COLS)) ? 1 : 0
+  ));
+}
+
+/** The side panel as last painted, one row of the default cut (row 6, columns 1 to 14) per slice. */
+function sidePanelRows(): number[][] {
+  const paint = [...painted].reverse().find(({ width, height }) => width === 14 && height === NUM_SLICES)!;
+  return Array.from({ length: NUM_SLICES }, (_, slice) => Array.from(paint.data.subarray(slice * 14, (slice + 1) * 14)));
+}
+
+/** Two pages: the first leans +1 column per slice, the second -1. */
+function twoLeaningPages(fits: object[]) {
+  const pages = new Float32Array(2 * NUM_SLICES * NUM_ROWS * NUM_COLS);
+  pages.set(leaningVolume(1));
+  pages.set(leaningVolume(-1), NUM_SLICES * NUM_ROWS * NUM_COLS);
+  Object.assign(model.values, {
+    volume_bytes: new DataView(pages.buffer), panel_count: 2, n_pages: 2, panels_per_page: 1, page_labels: ["a", "b"],
+    slice_alignment: "auto", slice_alignment_cached: true, row_shift_px_per_slice: 0, col_shift_px_per_slice: -1,
+    panel_shifts_px_per_slice: fits,
+  });
+}
+
+it("opens a leaning volume saved with Align on with its side panel straight", async () => {
+  // Align's -1 px per slice, about the middle slice (1.5), lays every slice's column at col 7.5
+  Object.assign(model.values, {
+    volume_bytes: new DataView(leaningVolume(1).buffer), slice_alignment: "auto", slice_alignment_cached: true,
+    row_shift_px_per_slice: 0, col_shift_px_per_slice: -1, panel_shifts_px_per_slice: [{ row: 0, col: -1 }],
+  });
+  mount();
+  await settle();
+  const rows = sidePanelRows();
+  const straight = [0, 0, 0, 0, 0, 0, 0.5, 0.5, 0, 0, 0, 0, 0, 0];  // columns 7 and 8 share it
+  for (const row of rows) expect(row).toEqual(straight);
+});
+
+it("shows each page's own saved fit when the page changes", async () => {
+  twoLeaningPages([{ row: 0, col: -1 }, { row: 0, col: 1 }]);
+  mount();
+  await settle();
+  act(() => model.set("page_idx", 1));
+  await settle();
+  expect([model.get("row_shift_px_per_slice"), model.get("col_shift_px_per_slice")]).toEqual([0, 1]);
+  // the second page's column (col 6 - slice) moved +1 px per slice: every slice at col 4.5
+  for (const row of sidePanelRows()) expect(row).toEqual([0, 0, 0, 0.5, 0.5, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  expect(model.writes).not.toContain("_slice_alignment_request");
+});
+
+it("fits a page with no saved fit when it opens, from that page's own volume", async () => {
+  twoLeaningPages([{ row: 0, col: -1 }]);
+  mount();
+  await settle();
+  act(() => model.set("page_idx", 1));
+  const fits = () => model.get("panel_shifts_px_per_slice") as { row?: number; col?: number }[];
+  for (let i = 0; i < 100 && fits().length < 2; i++) await settle();
+  const own = await estimateSliceAlignment(leaningVolume(-1), NUM_COLS, NUM_ROWS, NUM_SLICES, null);
+  expect(fits()).toEqual([{ row: 0, col: -1 }, { row: own.rowShiftPxPerSlice, col: own.colShiftPxPerSlice }]);
+  expect([model.get("row_shift_px_per_slice"), model.get("col_shift_px_per_slice")]).toEqual([own.rowShiftPxPerSlice, own.colShiftPxPerSlice]);
+});
+
+it("redraws the slices it painted when the page opened, not blank copies", async () => {
+  // Smooth redraws the panels from their painted copies without painting again. The reset run when a page opens
+  // dropped those copies after the first paint, so the redraw drew a blank Top panel.
+  const drawnFrom = new Map<HTMLCanvasElement, unknown>();
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+    const canvas = this;
+    return new Proxy({}, {
+      get: (target: Record<string, unknown>, prop: string) => prop in target ? target[prop]
+        : prop === "drawImage" ? (source: unknown) => { drawnFrom.set(canvas, source); }
+          : prop === "measureText" ? (text: string) => ({ width: text.length * 6 }) : () => undefined,
+      set: (target: Record<string, unknown>, prop: string, value: unknown) => { target[prop] = value; return true; },
+    }) as never;
+  });
+  // a fixed display range, as a saved report page has: nothing paints the slices again after they open
+  Object.assign(model.values, { auto_contrast: false, vmin: 0, vmax: 2 });
+  mount();
+  await settle();
+  act(() => model.set("smooth", true));
+  await settle();
+  expect(paintedCanvases.has(drawnFrom.get(slicePanel()) as object)).toBe(true);
+  const side = el.querySelector<HTMLCanvasElement>('canvas[data-quantem-scientific-output="show3dslices-slice-1"]')!;
+  expect(paintedCanvases.has(drawnFrom.get(side) as object)).toBe(true);
 });
