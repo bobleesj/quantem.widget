@@ -181,7 +181,7 @@ def test_live_counts_remain_exact_through_completion_and_eviction(recording):
     if not torch.cuda.is_available():
         pytest.skip("live ANS encoding requires CUDA")
     cp = pytest.importorskip("cupy")
-    from live4d.streaming import LiveEncoder
+    LiveEncoder = pytest.importorskip("live4d.streaming").LiveEncoder
 
     try:                                        # the ARINA PC: torch sees its GPU, CuPy finds no CUDA toolkit to compile
         LiveEncoder((32, 16), (16, 16), hot_pixel_correction="none")
