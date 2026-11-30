@@ -4,13 +4,17 @@ The overlays drawn over the slice panels (oblique cut and crosshair, scale bar,
 colorbar) keep a backing store at the screen's device pixel ratio, so they stay
 sharp on HiDPI screens. Align fits the drift of the volume on WebGPU and
 reports the slopes alignment.py computes for the same volume. The 3D view
-says that it samples an 8-bit copy of the volume.
+says that it samples an 8-bit copy of the volume. A page saved with Align on
+opens aligned, with its Top panel drawn, and each page shows its own fit; the
+controls stay inside a 390 px phone.
 """
 
+import io
 import re
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from quantem.widget.show3dslices.alignment import estimate_global_slice_alignment
 
@@ -83,3 +87,85 @@ def test_align_fits_the_drift_alignment_py_fits(exported, drifting_volume, serve
     assert row == pytest.approx(expected["row_shift_px_per_slice"], abs=5e-4)
     assert col == pytest.approx(expected["col_shift_px_per_slice"], abs=5e-4)
     assert page.errors == [], page.errors
+
+
+@pytest.fixture(scope="module")
+def paged_aligned(drifting_volume, browser_out) -> str:
+    """Two pages that drift opposite ways, saved with Align on: each page needs its own fit. Panels 350 px wide, as a
+    report page that fits a 390 px phone sets them (the default 480 px is wider than that screen)."""
+    from quantem.widget import Show3DSlices
+
+    pages = np.stack([drifting_volume, drifting_volume[::-1]])
+    Show3DSlices(pages, title="pages", page_labels=["forward", "back"], sampling=0.5, units="A", slice_alignment="auto",
+                 panel_width_px=350).export_html(browser_out / "show3dslices_pages_aligned.html")
+    return "show3dslices_pages_aligned.html"
+
+
+def panel_pixels(page, axis: int) -> np.ndarray:
+    return np.asarray(Image.open(io.BytesIO(page.locator(SLICE.format(axis=axis)).screenshot())).convert("L"), dtype=np.int16)
+
+
+def shown_shifts(page) -> tuple[float, float]:
+    """The Row and Col shifts the Advanced controls show, px per slice."""
+    labels = [page.locator(f'[aria-label^="{name} shift per slice"]').get_attribute("aria-label") for name in ("Row", "Column")]
+    return tuple(float(re.search(r"(-?[\d.]+) px", label).group(1)) for label in labels)
+
+
+def test_saved_alignment_opens_on_each_page_with_its_own_fit(paged_aligned, drifting_volume, serve, open_page, hardware_adapter, browser_out):
+    # The panels drawn on open are those drawn after visiting the other page and coming back: before, the side panel
+    # opened unaligned until a page switch, and once the GPU copy reached the screen the Top panel was blank. Each page
+    # shows the fit of its own volume; before, every page used the first page's.
+    fits = [estimate_global_slice_alignment(np.ascontiguousarray(volume)) for volume in (drifting_volume, drifting_volume[::-1])]
+    page = open_page(f"{serve(browser_out)}/{paged_aligned}", webgpu=True)
+    page.wait_for_selector(SLICE.format(axis=1), timeout=60_000)
+    page.wait_for_timeout(4_000)
+    hardware_adapter(page.adapter())
+    assert panel_pixels(page, 0).mean() > 10, "the Top panel opened blank"
+    page.get_by_role("button", name="Advanced").click()
+    page.wait_for_timeout(500)
+    side_on_open = panel_pixels(page, 1)
+    slider = page.locator('input[aria-label="Show3DSlices page"]')
+    for index, fit in enumerate(fits):
+        if index:
+            slider.focus()
+            page.keyboard.press("ArrowRight")
+            page.wait_for_timeout(1_500)
+        assert shown_shifts(page) == (round(fit["row_shift_px_per_slice"], 3), round(fit["col_shift_px_per_slice"], 3)), index
+    slider.focus()
+    page.keyboard.press("Home")
+    page.wait_for_timeout(1_500)
+    side_back = panel_pixels(page, 1)
+    page.screenshot(path=str(browser_out / "show3dslices_pages_aligned.png"))
+    assert np.abs(side_on_open - side_back).mean() < 0.1
+    assert page.errors == [], page.errors
+
+
+OUTSIDE = """() => [...document.querySelectorAll('.MuiSlider-root, .MuiSwitch-root, button, .MuiSelect-select, .MuiToggleButtonGroup-root, .MuiTypography-root')]
+  .map(el => [el, el.getBoundingClientRect()]).filter(([, box]) => box.width > 0 && (box.right > innerWidth + 0.5 || box.left < -0.5))
+  .map(([el, box]) => `${(el.textContent || el.getAttribute('aria-label') || el.tagName).slice(0, 30)} ${Math.round(box.left)}-${Math.round(box.right)}`)"""
+
+
+# Labels that sit on another line than the control after them: a wrapped row must keep each label with its control.
+SPLIT = """() => [...document.querySelectorAll('p.MuiTypography-root')].map(label => {
+  const control = label.nextElementSibling;
+  if (!control || !(control.matches('.MuiSwitch-root, .MuiSlider-root') || control.querySelector('.MuiSwitch-root, .MuiSlider-root'))) return null;
+  const [a, b] = [label.getBoundingClientRect(), control.getBoundingClientRect()];
+  return a.width && b.width && Math.abs(a.top + a.bottom - b.top - b.bottom) / 2 > 10 ? label.textContent : null;
+}).filter(Boolean)"""
+
+
+def test_controls_stay_inside_a_390_px_phone(paged_aligned, chrome, serve, browser_out):
+    # On one line, the Planes row (Vol Strength's slider) and the playback row (Bounce) ran past a 390 px screen;
+    # wrapped, a row must not leave a label at the end of a line and its control on the next (Auto did).
+    context = chrome.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
+    page = context.new_page()
+    page.goto(f"{serve(browser_out)}/{paged_aligned}")
+    page.wait_for_selector(SLICE.format(axis=1), timeout=60_000)
+    page.wait_for_timeout(3_000)
+    page.get_by_role("button", name="Advanced").click()
+    page.wait_for_timeout(500)
+    page.screenshot(path=str(browser_out / "show3dslices_390.png"), full_page=True)
+    assert page.evaluate(OUTSIDE) == []
+    assert page.evaluate(SPLIT) == []
+    assert page.evaluate("document.documentElement.scrollWidth") == 390
+    context.close()

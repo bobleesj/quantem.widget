@@ -171,6 +171,31 @@ def test_widget_alignment_applies_caches_and_resets():
         widget.slice_alignment = "physical_tilt"
 
 
+def test_auto_alignment_fits_every_page_and_saves_each_fit(tmp_path):
+    # Two pages that lean different ways: "auto" fits both when the widget is built and shows the first page's fit;
+    # the exported page carries both, so each page opens with its own.
+    pages = [drifting_stack(row_drift=0.75, col_drift=-0.4, slices=6), drifting_stack(row_drift=-0.5, col_drift=0.6, slices=6)]
+    fits = [{"row": fit["row_shift_px_per_slice"], "col": fit["col_shift_px_per_slice"]}
+            for fit in (estimate_global_slice_alignment(page) for page in pages)]
+    widget = Show3DSlices(np.stack(pages), page_labels=["one", "two"], slice_alignment="auto")
+    assert widget.panel_shifts_px_per_slice == fits
+    assert (widget.row_shift_px_per_slice, widget.col_shift_px_per_slice) == (fits[0]["row"], fits[0]["col"])
+    page = widget.export_html(tmp_path / "pages.html")
+    state = json.loads(page.read_text().split('<script type="application/vnd.jupyter.widget-state+json">')[1].split("</script>")[0])
+    saved = next(model["state"] for model in state["state"].values() if "panel_shifts_px_per_slice" in model["state"])
+    assert saved["panel_shifts_px_per_slice"] == fits and saved["slice_alignment"] == "auto"
+    # fitting one panel of a widget built without "auto" keeps that panel's fit only
+    later = Show3DSlices(np.stack(pages), page_labels=["one", "two"])
+    later.estimate_slice_alignment(panel=1, apply=False)
+    assert later.panel_shifts_px_per_slice == [{}, fits[1]] and later.slice_alignment == "off"
+    # the fits of another page count are not loaded onto this one
+    single = Show3DSlices(pages[0])
+    single.load_state_dict(widget.state_dict())
+    assert single.panel_shifts_px_per_slice == []
+    widget.reset_slice_alignment()
+    assert widget.panel_shifts_px_per_slice == []
+
+
 # --- pages ------------------------------------------------------------------------
 
 

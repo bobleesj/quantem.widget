@@ -347,3 +347,66 @@ it("reorders a panel among its own widget's panels when another Show3D on the pa
   await settle();
   expect(first.written("panel_order")).toEqual([[1, 2, 0]]);
 });
+
+/** Two Gaussian blobs and a weak lattice on a size x size frame, moved by (rowShift, colShift) px. */
+function blobs(size: number, rowShift: number, colShift: number): Float32Array {
+  return Float32Array.from({ length: size * size }, (_, index) => {
+    const row = Math.floor(index / size) - rowShift;
+    const col = (index % size) - colShift;
+    return 100 * Math.exp(-((row - size * 0.4) ** 2 + (col - size * 0.55) ** 2) / 40)
+      + 60 * Math.exp(-((row - size * 0.7) ** 2 + (col - size * 0.3) ** 2) / 15)
+      + 20 * Math.sin(col * 0.7) * Math.cos(row * 0.45);
+  });
+}
+
+it("opens a stack saved with Sub-pixel align on aligned, without pressing Align", async () => {
+  // Frame 2 is frame 1 moved by (-5, +4) px: the shift that lays it back on frame 1 is (+5, -4).
+  const size = 64;
+  const stack = new Float32Array(FRAMES * size * size);
+  [[0, 0], [3, -2], [-5, 4], [2.5, -1.5]].forEach(([row, col], frame) => stack.set(blobs(size, row, col), frame * size * size));
+  const model = new Model({
+    width: size, height: size, _offline_float_stack: new DataView(stack.buffer),
+    subpixel_align_enabled: true, subpixel_align_reference: 0, slice_idx: 2,
+  });
+  await mount(model);
+  act(() => (el.querySelector('button[aria-label="More tools"]') as HTMLElement).click());
+  const status = () => [...document.body.querySelectorAll("p")].map((node) => node.textContent ?? "").find((text) => text.startsWith("Aligned to frame 1"));
+  // the CPU FFT path resolves through promises alone
+  for (let i = 0; i < 100 && !status(); i++) await settle();
+  const [row, col] = (status()?.match(/current row (-?[\d.]+) px, col (-?[\d.]+) px/) ?? []).slice(1).map(Number);
+  expect(Math.abs(row - 5)).toBeLessThan(0.3);
+  expect(Math.abs(col + 4)).toBeLessThan(0.3);
+  expect([...document.body.querySelectorAll("button")].some((button) => button.textContent === "Re-align")).toBe(true);
+});
+
+it("opens a saved profile line with Profile on and its plot, and keeps Profile off once turned off", async () => {
+  const model = new Model({ profile_line: [{ row: 8, col: 1 }, { row: 8, col: 14 }], profile_width: 3 });
+  await mount(model);
+  const profileSwitch = () => el.querySelector<HTMLInputElement>('input[aria-label="Toggle line intensity profile tool"]')!;
+  const plot = () => el.querySelector('canvas[aria-label="Line intensity profile along the drawn line"]');
+  expect(profileSwitch().checked).toBe(true);
+  expect(plot()).not.toBeNull();
+  act(() => profileSwitch().click());
+  await settle();
+  act(() => model.set("slice_idx", 2));
+  await settle();
+  expect(profileSwitch().checked).toBe(false);
+  expect(model.get("profile_line")).toEqual([{ row: 8, col: 1 }, { row: 8, col: 14 }]);
+  // a new line from Python shows again
+  act(() => model.set("profile_line", [{ row: 2, col: 2 }, { row: 12, col: 12 }]));
+  await settle();
+  expect(profileSwitch().checked).toBe(true);
+  expect(plot()).not.toBeNull();
+});
+
+it("writes the frame's label above a single panel and follows the frame", async () => {
+  const model = new Model({ labels: ["start", "probe held, 10 free modes", "kernel", "no kernel"], slice_idx: 1 });
+  await mount(model);
+  const shown = () => el.querySelector("[data-show3d-frame-label]")?.textContent;
+  expect(shown()).toBe("probe held, 10 free modes");
+  act(() => model.set("slice_idx", 3));
+  await settle();
+  expect(shown()).toBe("no kernel");
+  // the longest label holds the line's height, so the image does not move as shorter labels play
+  expect(el.querySelector("[data-show3d-frame-label]")!.previousElementSibling!.textContent).toBe("probe held, 10 free modes");
+});

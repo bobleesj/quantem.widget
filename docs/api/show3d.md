@@ -28,7 +28,7 @@ four columns; `rows=1` puts every panel in one row.
 
 | Control | Trait | Expected effect |
 | --- | --- | --- |
-| Slice slider, arrow keys | `slice_idx` | Canvas shows that frame |
+| Slice slider, arrow keys | `slice_idx`, `labels` | Canvas shows that frame; its label is written above a single panel and in each title of several |
 | Frame thumbnails | `thumbnails`, `thumbnail_columns`; on with `mode="stream"` | A scrollable strip of square thumbnails left of the viewer, as tall as the image. Hovering one shows that frame; clicking it moves the slider there; the header switches 1, 2 or 3 across. The highlight follows playback |
 | Play / pause, reverse, boomerang | `playing`, `reverse`, `boomerang` | Auto-advances at `fps`, flips direction, ping-pongs at the ends |
 | FPS field | `fps` | Playback rate, capped at 60 fps |
@@ -54,8 +54,8 @@ four columns; `rows=1` puts every panel in one row.
 | Key `f` | `frame_flip_signs` | The frame on screen alone is shown with its sign flipped; an "F" marks its thumbnail. One True/False per frame, readable from Python. With `flip_sign` on, a frame flipped both ways shows as stored. No data is resent |
 | Key `s`, star button | `bookmarked_frames` | Stars the frame on screen; a star marks its thumbnail. The picture is unchanged |
 | More menu: Compare | `compare_mode`, `compare_pair`, `blink_fps`, `diff_cmap`, `compare_background`, `diff_mode` | Blink, difference or overlay two frames; diff against the first or previous frame |
-| More menu: Sub-pixel align, Kymograph | `subpixel_align_enabled`, `subpixel_align_reference`, `show_kymograph` | Browser-side drift alignment and a space-time view of the drawn profile |
-| ROI and line profile | `roi_active`, `roi_list`, `roi_selected_idx`, `profile_line`, `profile_width` | Single-panel ROI with a per-frame mean plot; line profile across the frame |
+| More menu: Sub-pixel align, Kymograph | `subpixel_align_enabled`, `subpixel_align_reference`, `show_kymograph` | Browser-side drift alignment, measured as soon as it is on (a page saved with it on opens aligned; Re-align measures again), and a space-time view of the drawn profile |
+| ROI and line profile | `roi_active`, `roi_list`, `roi_selected_idx`, `profile_line`, `profile_width` | Single-panel ROI with a per-frame mean plot; line profile across the frame. A two-point `profile_line` (saved with a page or set from Python) opens with Profile on, the line and its plot shown |
 | Export button | `export_request`, `export_status` | Writes standalone HTML or GIF from the live widget |
 
 ## Frame thumbnails

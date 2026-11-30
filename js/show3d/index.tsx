@@ -3119,21 +3119,17 @@ function Show3D() {
     width,
   ]);
 
+  // Align on means aligned: the shifts are measured as soon as Align is on and the stack is here, so a page saved
+  // with Align on opens aligned instead of waiting for the Align button. The ref keeps the current frame (which only
+  // names the status) from re-measuring every frame.
+  const computeSubpixelAlignmentRef = React.useRef(computeSubpixelAlignment);
+  computeSubpixelAlignmentRef.current = computeSubpixelAlignment;
   React.useEffect(() => {
     subpixelAlignCacheRef.current.clear();
     subpixelAlignShiftsRef.current = null;
     setSubpixelAlignVersion((value) => value + 1);
-    if (!subpixelAlignEnabled) {
-      setSubpixelAlignStatus("Off");
-      return;
-    }
-    if (!subpixelAlignSupported) {
-      setSubpixelAlignStatus("Needs a single-panel client-side stack");
-      return;
-    }
-    const refIdx = Math.max(0, Math.min(Math.max(0, nSlices - 1), Math.round(subpixelAlignReference || 0)));
-    setSubpixelAlignStatus(`Ready · press Align to use frame ${refIdx + 1}`);
-  }, [nSlices, subpixelAlignEnabled, subpixelAlignReference, subpixelAlignSupported]);
+    void computeSubpixelAlignmentRef.current();
+  }, [frameSeq, nSlices, subpixelAlignEnabled, subpixelAlignReference, subpixelAlignSupported]);
 
   const subpixelAlignFrameForIndex = React.useCallback((idx: number, frame: Float32Array | null): Float32Array | null => {
     if (!frame || !subpixelAlignEnabled) return frame;
@@ -3876,6 +3872,12 @@ function Show3D() {
   const [profilePanelIdx, setProfilePanelIdx] = React.useState(0);
   const profileCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const profilePoints = profileLine || [];
+  // A two-point line saved with the page or set from Python opens with Profile on, so the line and its plot show.
+  // The switch is page state and would open off. Turning Profile off keeps the line; it stays off until the line changes.
+  const profileLineKey = profilePoints.length === 2 ? profilePoints.map((point) => `${point.row},${point.col}`).join(";") : "";
+  React.useEffect(() => {
+    if (profileLineKey) setProfileActive(true);
+  }, [profileLineKey]);
   const singlePanelPageProfile = isPaged && Math.max(1, panelsPerPage || 0) === 1;
   React.useEffect(() => {
     if (!singlePanelPageProfile) return;
@@ -9994,6 +9996,16 @@ function Show3D() {
     return text;
   }, [labels]);
   frameLabelForIndexRef.current = frameLabelForIndex;
+  // One panel has no panel title to carry the frame's label (several panels show it in each title), so it gets a line
+  // above the image. The longest label sizes that line, so the image does not move as frames with shorter labels play.
+  const longestFrameLabel = React.useMemo(() => {
+    let longest = "";
+    for (let idx = 0; idx < (labels?.length ?? 0); idx++) {
+      const label = frameLabelForIndex(idx);
+      if (label.length > longest.length) longest = label;
+    }
+    return longest;
+  }, [frameLabelForIndex, labels]);
   const formatFrameValueLabel = React.useCallback((idx: number) => {
     const rounded = clampSlice(idx);
     const label = frameLabelForIndex(rounded);
@@ -11583,6 +11595,16 @@ function Show3D() {
               <Button size="small" sx={compactButton} disabled={!needsReset} onClick={handleDoubleClick} aria-label="Reset zoom and pan">Reset</Button>
             </Box>
           </Box>
+          )}
+          {/* The frame's label, above the one panel. Both lines share one grid cell: the hidden longest label holds the
+              height and the visible one, written straight to the page while playing, follows the frame. */}
+          {showPanelTitles !== false && (nPanels || 1) <= 1 && longestFrameLabel && (
+            <Box sx={{ display: "grid", width: "100%", maxWidth: canvasW, mb: `${SPACING.XS}px`, "& > *": { gridArea: "1 / 1", fontFamily: UI_FONT, fontSize: 12, lineHeight: 1.3, whiteSpace: "normal", overflowWrap: "anywhere" } }}>
+              <Typography aria-hidden="true" sx={{ visibility: "hidden" }}>{longestFrameLabel}</Typography>
+              <Typography key={`frame-label-${visibleSliceIdx}`} data-show3d-frame-label="true" sx={{ color: themeColors.text }}>
+                {frameLabelForIndex(visibleSliceIdx)}
+              </Typography>
+            </Box>
           )}
           <Box sx={thumbnails && nSlices >= 1 ? { display: "flex", alignItems: "flex-start", gap: 1.5 } : { display: "contents" }}>
           {thumbnails && nSlices >= 1 && (

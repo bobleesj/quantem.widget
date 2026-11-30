@@ -127,11 +127,46 @@ const typography = {
 // A position in the volume is (row, col) in voxels; x and y are kept for canvas and pointer positions.
 type ImagePoint = { row: number; col: number };
 
-// One slice as float32: a view of a float32 volume, a one-slice converted copy of an integer one.
-function extractTopSlice(volume: VolumeArray, numCols: number, numRows: number, numSlices: number, sliceIndex: number): Float32Array {
+// The display-only depth alignment, px per slice; zero when Align is off.
+type DepthShift = { rowShift: number; colShift: number };
+// One panel's fitted alignment in panel_shifts_px_per_slice, px per slice; {} before the panel is fitted.
+type PanelShift = { row?: number; col?: number };
+
+/** The fit Auto shows for `panel` (each page leans its own way), or null before that panel is fitted. */
+function panelFit(shifts: PanelShift[] | undefined, panel: number): DepthShift | null {
+  const fit = shifts?.[panel];
+  if (!fit || !Number.isFinite(fit.row) || !Number.isFinite(fit.col)) return null;
+  return { rowShift: fit.row as number, colShift: fit.col as number };
+}
+
+/**
+ * How far from where it is shown slice `sliceIndex` is read under the depth alignment, as the slice shader reads it
+ * (js/display/volumeSlice.ts sampleAligned): (k - centre) (rowShift, colShift), centre the middle slice. The canvas
+ * path subtracts it, clamped to the slice, so Align shows the same picture with or without WebGPU (and in the first
+ * paint, before the GPU is ready).
+ */
+function depthOffset(sliceIndex: number, numSlices: number, shift: DepthShift): ImagePoint {
+  const depth = sliceIndex - (Math.max(numSlices, 1) - 1) / 2;
+  return { row: depth * shift.rowShift, col: depth * shift.colShift };
+}
+
+// One slice as float32: a view of a float32 volume, a one-slice converted copy of an integer one, or a bilinear copy
+// moved by the depth alignment.
+function extractTopSlice(volume: VolumeArray, numCols: number, numRows: number, numSlices: number, sliceIndex: number, shift: DepthShift = { rowShift: 0, colShift: 0 }): Float32Array {
   if (sliceIndex < 0 || sliceIndex >= numSlices) return new Float32Array(numRows * numCols);
-  const start = sliceIndex * numRows * numCols;
-  return asFloat32(volume.subarray(start, start + numRows * numCols));
+  const offset = depthOffset(sliceIndex, numSlices, shift);
+  if (offset.row === 0 && offset.col === 0) {
+    const start = sliceIndex * numRows * numCols;
+    return asFloat32(volume.subarray(start, start + numRows * numCols));
+  }
+  const out = new Float32Array(numRows * numCols);
+  for (let row = 0; row < numRows; row++) {
+    const sourceRow = clampNumber(row - offset.row, 0, numRows - 1);
+    for (let col = 0; col < numCols; col++) {
+      out[row * numCols + col] = sampleVolumeBilinear(volume, numCols, numRows, numSlices, sliceIndex, clampNumber(col - offset.col, 0, numCols - 1), sourceRow);
+    }
+  }
+  return out;
 }
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -320,15 +355,17 @@ function extractOblique(
   numSlices: number,
   start: ImagePoint,
   stop: ImagePoint,
+  shift: DepthShift = { rowShift: 0, colShift: 0 },
 ): Float32Array {
   const width = segmentWidth(start, stop);
   const out = new Float32Array(numSlices * width);
   const denom = Math.max(1, width - 1);
   for (let sliceIndex = 0; sliceIndex < numSlices; sliceIndex++) {
+    const offset = depthOffset(sliceIndex, numSlices, shift);
     for (let panelCol = 0; panelCol < width; panelCol++) {
       const t = panelCol / denom;
-      const col = start.col + (stop.col - start.col) * t;
-      const row = start.row + (stop.row - start.row) * t;
+      const col = clampNumber(start.col + (stop.col - start.col) * t - offset.col, 0, numCols - 1);
+      const row = clampNumber(start.row + (stop.row - start.row) * t - offset.row, 0, numRows - 1);
       const value = sampleVolumeBilinear(volume, numCols, numRows, numSlices, sliceIndex, col, row);
       out[sliceIndex * width + panelCol] = Number.isFinite(value) ? value : 0;
     }
@@ -665,7 +702,7 @@ const SHOW3DSLICES_STANDALONE_VIEW_STATE_KEYS = [
   "fft_colormap", "fft_log_scale", "fft_auto", "orthographic", "smooth", "flip",
   "show_colorbar", "image_vmin_pct", "image_vmax_pct", "show_slice_planes",
   "plane_visibility", "slice_alignment", "row_shift_px_per_slice", "col_shift_px_per_slice",
-  "slice_alignment_cached", "volume_opacity", "slice_plane_opacity",
+  "slice_alignment_cached", "panel_shifts_px_per_slice", "volume_opacity", "slice_plane_opacity",
   "voxel_size_A", "show_scale_bar", "slice_stretch", "view", "panel_width_px", "view_state",
   "col_index", "row_index", "slice_index", "oblique_angle", "oblique_profile_line", "fps", "loop",
   "reverse", "boomerang", "play_axis", "dim_labels",
@@ -794,6 +831,7 @@ function Show3DSlices() {
   const [rowShiftPxPerSlice, setRowShiftPxPerSlice] = useModelState<number>("row_shift_px_per_slice");
   const [colShiftPxPerSlice, setColShiftPxPerSlice] = useModelState<number>("col_shift_px_per_slice");
   const [sliceAlignmentCached, setSliceAlignmentCached] = useModelState<boolean>("slice_alignment_cached");
+  const [panelShifts, setPanelShifts] = useModelState<PanelShift[]>("panel_shifts_px_per_slice");
   const [sliceAlignmentStatus] = useModelState<string>("slice_alignment_status");
   const [, setSliceAlignmentRequest] = useModelState<string>("_slice_alignment_request");
   const [panelWidthPx] = useModelState<number>("panel_width_px");
@@ -1113,11 +1151,11 @@ function Show3DSlices() {
   const alignmentPreviewRef = React.useRef<((rowShift: number, colShift: number) => void) | null>(null);
   const sliceAlignmentModeRef = React.useRef(sliceAlignment || "off");
   const sliceAlignmentCachedRef = React.useRef(!!sliceAlignmentCached);
-  const autoAlignmentRef = React.useRef({
-    cached: !!sliceAlignmentCached || Math.abs(rowShiftPxPerSlice || 0) >= 1e-12 || Math.abs(colShiftPxPerSlice || 0) >= 1e-12,
-    rowShift: rowShiftPxPerSlice || 0,
-    colShift: colShiftPxPerSlice || 0,
-  });
+  // The latest fits and active panel, for a browser fit that lands after the page changed.
+  const panelShiftsRef = React.useRef(panelShifts);
+  panelShiftsRef.current = panelShifts;
+  const activePanelRef = React.useRef(safeActivePanel);
+  activePanelRef.current = safeActivePanel;
   const pendingExportRef = React.useRef<PendingSave | null>(null);
 
   React.useEffect(() => {
@@ -1141,15 +1179,6 @@ function Show3DSlices() {
   React.useEffect(() => {
     sliceAlignmentCachedRef.current = !!sliceAlignmentCached;
   }, [sliceAlignmentCached]);
-  React.useEffect(() => {
-    if (sliceAlignment === "auto" && sliceAlignmentCached) {
-      autoAlignmentRef.current = {
-        cached: true,
-        rowShift: rowShiftPxPerSlice || 0,
-        colShift: colShiftPxPerSlice || 0,
-      };
-    }
-  }, [sliceAlignment, sliceAlignmentCached, rowShiftPxPerSlice, colShiftPxPerSlice]);
   React.useEffect(() => () => {
     if (alignmentRafRef.current != null) cancelAnimationFrame(alignmentRafRef.current);
   }, []);
@@ -1306,11 +1335,18 @@ function Show3DSlices() {
     setSliceAlignmentRequest(JSON.stringify({ mode: "estimate", id, panel: safeActivePanel }));
   };
   const alignmentEstimateBusyRef = React.useRef(false);
+  /** Keep `panel`'s fit in panel_shifts_px_per_slice, so its page shows it again and a saved page carries it. */
+  const recordPanelFit = (panel: number, rowShift: number, colShift: number) => {
+    const fits = Array.from({ length: safePanelCount }, (_, index) => panelShiftsRef.current?.[index] ?? {});
+    fits[panel] = { row: rowShift, col: colShift };
+    panelShiftsRef.current = fits;
+    setPanelShifts(fits);
+  };
   /**
-   * Fit the global row/col drift from the volume already loaded in the browser.
-   * Runs the same algorithm as the kernel estimator, so an exported HTML can
-   * align a stack with no Python attached; falls back to the kernel only when
-   * there is no volume in hand to fit.
+   * Fit the global row/col drift of the active panel from the volume already
+   * loaded in the browser. Runs the same algorithm as the kernel estimator, so
+   * an exported HTML can align a stack with no Python attached; falls back to
+   * the kernel only when there is no volume in hand to fit.
    */
   const runBrowserSliceAlignmentEstimate = async () => {
     if (alignmentEstimateBusyRef.current) return;
@@ -1318,36 +1354,30 @@ function Show3DSlices() {
       if (!offline) requestSliceAlignmentEstimate();
       return;
     }
+    const panel = safeActivePanel;
     alignmentEstimateBusyRef.current = true;
     setLocalAlignmentStatus("Estimating slice alignment...");
+    let estimate: Awaited<ReturnType<typeof estimateSliceAlignment>>;
     try {
-      const estimate = await estimateSliceAlignment(panelFloats, numCols, numRows, numSlices, await getHardwareGPUDevice());
-      autoAlignmentRef.current = {
-        cached: true,
-        rowShift: estimate.rowShiftPxPerSlice,
-        colShift: estimate.colShiftPxPerSlice,
-      };
-      setLiveRowShift(estimate.rowShiftPxPerSlice);
-      setLiveColShift(estimate.colShiftPxPerSlice);
-      alignmentPreviewRef.current?.(estimate.rowShiftPxPerSlice, estimate.colShiftPxPerSlice);
-      setRowShiftPxPerSlice(estimate.rowShiftPxPerSlice);
-      setColShiftPxPerSlice(estimate.colShiftPxPerSlice);
-      setSliceAlignmentCached(true);
-      sliceAlignmentCachedRef.current = true;
-      sliceAlignmentModeRef.current = "auto";
-      // Name the backend: a silent CPU fallback is many times slower and would
-      // otherwise look identical to a WebGPU fit in the toolbar.
-      setLocalAlignmentStatus(alignedStatusText(
-        estimate.rowShiftPxPerSlice,
-        estimate.colShiftPxPerSlice,
-        estimate.backend === "webgpu" ? "WebGPU" : "CPU fallback",
-      ));
+      estimate = await estimateSliceAlignment(panelFloats, numCols, numRows, numSlices, await getHardwareGPUDevice());
     } catch (err) {
       setLocalAlignmentStatus(`Alignment estimate failed: ${err instanceof Error ? err.message : String(err)}`);
       setSliceAlignment("off");
+      return;
     } finally {
       alignmentEstimateBusyRef.current = false;
     }
+    recordPanelFit(panel, estimate.rowShiftPxPerSlice, estimate.colShiftPxPerSlice);
+    // the page changed while this ran: the new page shows its own fit
+    if (panel !== activePanelRef.current) return;
+    applySliceAlignment(estimate.rowShiftPxPerSlice, estimate.colShiftPxPerSlice, "auto");
+    // Name the backend: a silent CPU fallback is many times slower and would
+    // otherwise look identical to a WebGPU fit in the toolbar.
+    setLocalAlignmentStatus(alignedStatusText(
+      estimate.rowShiftPxPerSlice,
+      estimate.colShiftPxPerSlice,
+      estimate.backend === "webgpu" ? "WebGPU" : "CPU fallback",
+    ));
   };
   // Paint a fitted or hand-set shift at once and sync it to the model, noting
   // which mode owns the Row/Col sliders.
@@ -1368,12 +1398,12 @@ function Show3DSlices() {
       setLocalAlignmentStatus("");
       return;
     }
-    const auto = autoAlignmentRef.current;
-    if (auto.cached) {
-      applySliceAlignment(auto.rowShift, auto.colShift, "auto");
+    const fit = panelFit(panelShiftsRef.current, safeActivePanel);
+    if (fit) {
+      applySliceAlignment(fit.rowShift, fit.colShift, "auto");
       // Re-enabling reuses the fit instead of paying for it again, but say so:
       // a blank toolbar reads as "nothing happened".
-      setLocalAlignmentStatus(alignedStatusText(auto.rowShift, auto.colShift, "cached"));
+      setLocalAlignmentStatus(alignedStatusText(fit.rowShift, fit.colShift, "cached"));
       return;
     }
     setSliceAlignment("auto");
@@ -1421,9 +1451,9 @@ function Show3DSlices() {
       alignmentRafRef.current = null;
     }
     pendingAlignmentRef.current = null;
-    if (autoAlignmentRef.current.cached) {
-      const auto = autoAlignmentRef.current;
-      applySliceAlignment(auto.rowShift, auto.colShift, "auto");
+    const fit = panelFit(panelShiftsRef.current, safeActivePanel);
+    if (fit) {
+      applySliceAlignment(fit.rowShift, fit.colShift, "auto");
       setLocalAlignmentStatus("");
       return;
     }
@@ -1432,6 +1462,7 @@ function Show3DSlices() {
     alignmentPreviewRef.current?.(0, 0);
     setRowShiftPxPerSlice(0);
     setColShiftPxPerSlice(0);
+    setPanelShifts([]);
     setSliceAlignmentCached(false);
     setSliceAlignment("off");
     sliceAlignmentCachedRef.current = false;
@@ -1440,6 +1471,18 @@ function Show3DSlices() {
     if (offline) return;
     setSliceAlignmentRequest(JSON.stringify({ mode: "reset", id: `${Date.now()}-${Math.random().toString(36).slice(2)}` }));
   };
+  // Each page leans its own way, so Auto shows the active panel's own fit: the saved one, or one fitted here the first
+  // time the panel is shown (a standalone page has no kernel to ask). One fit for every page left the others leaning.
+  React.useEffect(() => {
+    if (alignmentMode !== "auto" || !panelFloats) return;
+    const fit = panelFit(panelShifts, safeActivePanel);
+    if (!fit) {
+      void runBrowserSliceAlignmentEstimate();
+      return;
+    }
+    if (sliceAlignmentCached && fit.rowShift === rowShiftPxPerSlice && fit.colShift === colShiftPxPerSlice) return;
+    applySliceAlignment(fit.rowShift, fit.colShift, "auto");
+  }, [alignmentMode, panelShifts, safeActivePanel, panelFloats]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   useSaveExportPayload(pendingExportRef, exportPayload, exportPayloadId, exportPayloadFilename, setExportRequest, setExportBusy, setLocalExportStatus);
 
@@ -1666,8 +1709,12 @@ function Show3DSlices() {
     state.timer = null;
     state.pending = null;
   }, []);
-  React.useEffect(() => {
+  // A new panel or volume drops the old one's slice copies before the panels are painted (a layout effect declared
+  // above the paint), and marks them unpainted so the paint draws both planes again. Run after the paint, it dropped
+  // the copies just painted: the next redraw that reuses them (Smooth, the GPU becoming ready) drew a blank Top panel.
+  React.useLayoutEffect(() => {
     sliceOffscreenRefs.current = [null, null];
+    prevCacheRef.current = { ...prevCacheRef.current, panelFloats: null };
     sliceImgDataRefs.current = [null, null];
     fftOffscreenRefs.current = [null, null];
     fftImgDataRefs.current = [null, null];
@@ -2293,9 +2340,10 @@ function Show3DSlices() {
       numCols !== prev.numCols || numRows !== prev.numRows || numSlices !== prev.numSlices;
 
     const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
+    const shift = { rowShift: alignRowShift, colShift: alignColShift };
     const extractors = [
-      () => extractTopSlice(panelFloats, numCols, numRows, numSlices, sliceIndex),
-      () => extractOblique(panelFloats, numCols, numRows, numSlices, obliqueSegment.start, obliqueSegment.stop),
+      () => extractTopSlice(panelFloats, numCols, numRows, numSlices, sliceIndex, shift),
+      () => extractOblique(panelFloats, numCols, numRows, numSlices, obliqueSegment.start, obliqueSegment.stop, shift),
     ];
     // GPU path: upload the whole volume ONCE; each scrub only slices + colormaps on
     // the GPU (no CPU extract / re-upload), so scrubbing stays buffer-smooth even on
@@ -2497,7 +2545,9 @@ function Show3DSlices() {
     for (let axis = 0; axis < sliceDims.length; axis++) drawSliceDirect(axis);
     // gpuSliceParams belongs here: toggling Align re-renders the offscreens with
     // new depth shifts, but without this dependency the blit never re-runs and
-    // the visible canvases keep the previous alignment.
+    // the visible canvases keep the previous alignment. So does cmapReady: once
+    // the GPU engine is ready the offscreens are drawn again on it, and without a
+    // blit the panels kept the first (canvas path) paint until a page switch.
   }, [panelFloats, colIndex, rowIndex, sliceIndex, obliqueAngle, numCols, numRows, numSlices, cmap, logScale, autoContrast, zooms, sliceDims, canvasSizes, imageVminPct, imageVmaxPct, smooth, flip, gpuSliceParams, cmapReady]);
 
   // -------------------------------------------------------------------------
@@ -3761,8 +3811,8 @@ function Show3DSlices() {
       previewOffscreenRef.current[axis] = preview;
     }
     const slice = axis === 0
-      ? extractTopSlice(panelFloats, numCols, numRows, numSlices, topSliceIndex)
-      : extractOblique(panelFloats, numCols, numRows, numSlices, obliqueSegment.start, obliqueSegment.stop);
+      ? extractTopSlice(panelFloats, numCols, numRows, numSlices, topSliceIndex, paint.alignment)
+      : extractOblique(panelFloats, numCols, numRows, numSlices, obliqueSegment.start, obliqueSegment.stop, paint.alignment);
     const { vmin, vmax } = volumeDisplayWindow(paint.imageDataRange, paint.imageVminPct, paint.imageVmaxPct, paint.flip);
     renderToOffscreenReuse(maybeFlip(paint.logScale ? applyLogScale(slice) : slice, paint.flip), COLORMAPS[paint.cmap] || COLORMAPS.inferno, vmin, vmax, preview.canvas, preview.image);
     const { w: canvasW, h: canvasH } = paint.canvasSizes[axis];
@@ -4053,16 +4103,21 @@ function Show3DSlices() {
     bgcolor: themeColors.controlBg,
     boxSizing: "border-box" as const,
   };
+  // The rows above and below the 3D view wrap inside its column: kept on one line, the Planes row was wider than the
+  // view and, on a 390 px phone, than the screen, which cut off its last slider.
   const inlineVolumeControlRow = {
     ...denseControlRow,
     px: 0,
     py: 0,
     minHeight: 22,
     width: "fit-content",
-    maxWidth: "none",
-    flexWrap: "nowrap" as const,
+    maxWidth: "100%",
+    flexWrap: "wrap" as const,
+    rowGap: `${SPACING.XS}px`,
     alignSelf: "flex-start",
   };
+  // A label and its control wrap together, never a control alone at the start of a line.
+  const controlPair = { display: "inline-flex", alignItems: "center", gap: `${SPACING.SM}px`, flexWrap: "nowrap" as const, flexShrink: 0 };
   const denseSelect = {
     ...themedSelect,
     height: 22,
@@ -4312,35 +4367,41 @@ function Show3DSlices() {
             <Box>
               {controlsVisible && (
               <Box sx={{ ...inlineVolumeControlRow, mb: `${SPACING.XS}px` }}>
-                <Typography sx={{ ...controlLabel }}>Planes</Typography>
-                <ToggleButtonGroup
-                  size="small"
-                  value={visiblePlanes}
-                  onChange={handlePlaneVisibilityChange}
-                  aria-label="Slice plane visibility"
-                  sx={{ height: 18, "& .MuiToggleButtonGroup-grouped": { m: 0 } }}
-                >
-                  {PLANE_KEYS.map((key, i) => (
-                    <ToggleButton
-                      key={key}
-                      value={key}
-                      aria-label={`${PLANE_LABELS[i]} plane`}
-                      sx={planeToggleButtonSx}
-                    >
-                      {PLANE_LABELS[i]}
-                    </ToggleButton>
-                  ))}
-                </ToggleButtonGroup>
-                <Typography sx={{ ...controlLabel }}>Ortho</Typography>
-                <Switch checked={orthographic} onChange={(event) => setOrthographic(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle orthographic 3D projection")} />
+                <Box sx={controlPair}>
+                  <Typography sx={{ ...controlLabel }}>Planes</Typography>
+                  <ToggleButtonGroup
+                    size="small"
+                    value={visiblePlanes}
+                    onChange={handlePlaneVisibilityChange}
+                    aria-label="Slice plane visibility"
+                    sx={{ height: 18, "& .MuiToggleButtonGroup-grouped": { m: 0 } }}
+                  >
+                    {PLANE_KEYS.map((key, i) => (
+                      <ToggleButton
+                        key={key}
+                        value={key}
+                        aria-label={`${PLANE_LABELS[i]} plane`}
+                        sx={planeToggleButtonSx}
+                      >
+                        {PLANE_LABELS[i]}
+                      </ToggleButton>
+                    ))}
+                  </ToggleButtonGroup>
+                </Box>
+                <Box sx={controlPair}>
+                  <Typography sx={{ ...controlLabel }}>Ortho</Typography>
+                  <Switch checked={orthographic} onChange={(event) => setOrthographic(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle orthographic 3D projection")} />
+                </Box>
                 {anySlicePlaneVisible && (
-                  <>
+                  <Box sx={controlPair}>
                     <Typography sx={{ ...controlLabel }}>Opacity</Typography>
                     <LiveNumberSlider value={slicePlaneOpacity} min={0.05} max={1} step={0.05} onLiveChange={(value) => handleVolumeControlChange("slicePlaneOpacity", value)} onCommit={(value) => handleVolumeControlCommit("slicePlaneOpacity", value)} sx={{ ...sliderStyles.small, width: 50 }} ariaLabel="Slice plane opacity" />
-                  </>
+                  </Box>
                 )}
-                <Typography sx={{ ...controlLabel }}>Vol Strength</Typography>
-                <LiveNumberSlider value={opacityA} min={0} max={1} step={0.05} onLiveChange={(value) => handleVolumeControlChange("opacity", value)} onCommit={(value) => handleVolumeControlCommit("opacity", value)} sx={{ ...sliderStyles.small, width: 50 }} ariaLabel="Volume strength" />
+                <Box sx={controlPair}>
+                  <Typography sx={{ ...controlLabel }}>Vol Strength</Typography>
+                  <LiveNumberSlider value={opacityA} min={0} max={1} step={0.05} onLiveChange={(value) => handleVolumeControlChange("opacity", value)} onCommit={(value) => handleVolumeControlCommit("opacity", value)} sx={{ ...sliderStyles.small, width: 50 }} ariaLabel="Volume strength" />
+                </Box>
               </Box>
               )}
               <Box
@@ -4751,14 +4812,22 @@ function Show3DSlices() {
               <Switch checked={smooth} onChange={(event) => setSmooth(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle bilinear smoothing")} />
             </Box>
             <Box sx={contentControlRow}>
-              <Typography sx={{ ...controlLabel }} title="Depth-axis display height multiplier (1-50x). CSS-only stretch; data unchanged. Useful when nz << nxy (e.g. multislice ptycho).">Z stretch</Typography>
-              <LiveNumberSlider value={sliceStretch} min={1} max={50} step={0.5} onLiveChange={handleSliceStretchChange} onCommit={handleSliceStretchCommit} sx={{ ...sliderStyles.small, width: 80, mr: 1, "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px" } }} ariaLabel="Depth axis display stretch multiplier" />
-              <Typography sx={clickableControlLabel} title="Negate displayed values. Useful when phase sign is inverted." onClick={() => setFlip(!flip)}>Flip</Typography>
-              <Switch checked={flip} onChange={(event) => setFlip(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Flip (negate) displayed values")} />
-              <Typography sx={{ ...controlLabel }} title="Log scale (signed log1p). Useful for high-dynamic-range volumes.">Log</Typography>
-              <Switch checked={logScale} onChange={(event) => setLogScale(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle log scale (signed log1p) display")} />
-              <Typography sx={{ ...controlLabel }} title={hasExplicitLimits ? "Off while vmin or vmax is set: the window is used as given" : undefined}>Auto</Typography>
-              <Switch checked={autoActive} disabled={hasExplicitLimits} onChange={(event) => handleAutoContrastChange(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle automatic percentile-based contrast")} />
+              <Box sx={controlPair}>
+                <Typography sx={{ ...controlLabel }} title="Depth-axis display height multiplier (1-50x). CSS-only stretch; data unchanged. Useful when nz << nxy (e.g. multislice ptycho).">Z stretch</Typography>
+                <LiveNumberSlider value={sliceStretch} min={1} max={50} step={0.5} onLiveChange={handleSliceStretchChange} onCommit={handleSliceStretchCommit} sx={{ ...sliderStyles.small, width: 80, mr: 1, "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px" } }} ariaLabel="Depth axis display stretch multiplier" />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={clickableControlLabel} title="Negate displayed values. Useful when phase sign is inverted." onClick={() => setFlip(!flip)}>Flip</Typography>
+                <Switch checked={flip} onChange={(event) => setFlip(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Flip (negate) displayed values")} />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={{ ...controlLabel }} title="Log scale (signed log1p). Useful for high-dynamic-range volumes.">Log</Typography>
+                <Switch checked={logScale} onChange={(event) => setLogScale(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle log scale (signed log1p) display")} />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={{ ...controlLabel }} title={hasExplicitLimits ? "Off while vmin or vmax is set: the window is used as given" : undefined}>Auto</Typography>
+                <Switch checked={autoActive} disabled={hasExplicitLimits} onChange={(event) => handleAutoContrastChange(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle automatic percentile-based contrast")} />
+              </Box>
               <Button
                 size="small"
                 sx={{ ...compactButton, color: advancedControlsOpen ? themeColors.accent : themeColors.textMuted }}
@@ -4770,69 +4839,77 @@ function Show3DSlices() {
               </Button>
             </Box>
             {advancedControlsOpen && <Box id="show3dslices-advanced-controls" sx={contentControlRow}>
-              <Typography sx={controlLabel}>Mask</Typography>
-              <Switch checked={maskEnabled} size="small" sx={switchStyles.small}
-                slotProps={switchInputSlot("Mask XY slice")}
-                onChange={e => toggleMask(e.target.checked)} />
+              <Box sx={controlPair}>
+                <Typography sx={controlLabel}>Mask</Typography>
+                <Switch checked={maskEnabled} size="small" sx={switchStyles.small}
+                  slotProps={switchInputSlot("Mask XY slice")}
+                  onChange={e => toggleMask(e.target.checked)} />
+              </Box>
               {maskEnabled && <Typography sx={controlLabel}>Drag to move · corners resize</Typography>}
-              <Typography sx={{ ...controlLabel }} title="Display-only global post-alignment through depth. Raw volume data is unchanged.">Align</Typography>
-              <Switch
-                checked={alignmentActive}
-                onChange={(event) => handleSliceAlignmentToggle(event.target.checked)}
-                size="small"
-                sx={switchStyles.small}
-                slotProps={switchInputSlot("Align slices with automatic global slice alignment")}
-              />
+              <Box sx={controlPair}>
+                <Typography sx={{ ...controlLabel }} title="Display-only global post-alignment through depth. Raw volume data is unchanged.">Align</Typography>
+                <Switch
+                  checked={alignmentActive}
+                  onChange={(event) => handleSliceAlignmentToggle(event.target.checked)}
+                  size="small"
+                  sx={switchStyles.small}
+                  slotProps={switchInputSlot("Align slices with automatic global slice alignment")}
+                />
+              </Box>
               {alignmentActive && (
                 <>
-                  <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>Row</Typography>
-                  <LiveNumberSlider
-                    value={liveRowShift}
-                    min={-alignmentShiftLimit}
-                    max={alignmentShiftLimit}
-                    step={0.05}
-                    onLiveChange={(value) => {
-                      stageManualSliceAlignment(value, liveColShift);
-                    }}
-                    onCommit={(value) => commitManualSliceAlignment(value, liveColShift)}
-                    sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
-                    ariaLabel={`Row shift per slice ${liveRowShift.toFixed(3)} px`}
-                  />
-                  <NumberCommitInput
-                    value={liveRowShift}
-                    min={-alignmentShiftLimit}
-                    max={alignmentShiftLimit}
-                    step={0.05}
-                    onLiveChange={(value) => {
-                      stageManualSliceAlignment(value, liveColShift);
-                    }}
-                    onCommit={(value) => commitManualSliceAlignment(value, liveColShift)}
-                    ariaLabel="Edit row shift per slice"
-                  />
-                  <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>Col</Typography>
-                  <LiveNumberSlider
-                    value={liveColShift}
-                    min={-alignmentShiftLimit}
-                    max={alignmentShiftLimit}
-                    step={0.05}
-                    onLiveChange={(value) => {
-                      stageManualSliceAlignment(liveRowShift, value);
-                    }}
-                    onCommit={(value) => commitManualSliceAlignment(liveRowShift, value)}
-                    sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
-                    ariaLabel={`Column shift per slice ${liveColShift.toFixed(3)} px`}
-                  />
-                  <NumberCommitInput
-                    value={liveColShift}
-                    min={-alignmentShiftLimit}
-                    max={alignmentShiftLimit}
-                    step={0.05}
-                    onLiveChange={(value) => {
-                      stageManualSliceAlignment(liveRowShift, value);
-                    }}
-                    onCommit={(value) => commitManualSliceAlignment(liveRowShift, value)}
-                    ariaLabel="Edit column shift per slice"
-                  />
+                  <Box sx={controlPair}>
+                    <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>Row</Typography>
+                    <LiveNumberSlider
+                      value={liveRowShift}
+                      min={-alignmentShiftLimit}
+                      max={alignmentShiftLimit}
+                      step={0.05}
+                      onLiveChange={(value) => {
+                        stageManualSliceAlignment(value, liveColShift);
+                      }}
+                      onCommit={(value) => commitManualSliceAlignment(value, liveColShift)}
+                      sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
+                      ariaLabel={`Row shift per slice ${liveRowShift.toFixed(3)} px`}
+                    />
+                    <NumberCommitInput
+                      value={liveRowShift}
+                      min={-alignmentShiftLimit}
+                      max={alignmentShiftLimit}
+                      step={0.05}
+                      onLiveChange={(value) => {
+                        stageManualSliceAlignment(value, liveColShift);
+                      }}
+                      onCommit={(value) => commitManualSliceAlignment(value, liveColShift)}
+                      ariaLabel="Edit row shift per slice"
+                    />
+                  </Box>
+                  <Box sx={controlPair}>
+                    <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>Col</Typography>
+                    <LiveNumberSlider
+                      value={liveColShift}
+                      min={-alignmentShiftLimit}
+                      max={alignmentShiftLimit}
+                      step={0.05}
+                      onLiveChange={(value) => {
+                        stageManualSliceAlignment(liveRowShift, value);
+                      }}
+                      onCommit={(value) => commitManualSliceAlignment(liveRowShift, value)}
+                      sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
+                      ariaLabel={`Column shift per slice ${liveColShift.toFixed(3)} px`}
+                    />
+                    <NumberCommitInput
+                      value={liveColShift}
+                      min={-alignmentShiftLimit}
+                      max={alignmentShiftLimit}
+                      step={0.05}
+                      onLiveChange={(value) => {
+                        stageManualSliceAlignment(liveRowShift, value);
+                      }}
+                      onCommit={(value) => commitManualSliceAlignment(liveRowShift, value)}
+                      ariaLabel="Edit column shift per slice"
+                    />
+                  </Box>
                   <Button
                     size="small"
                     sx={{ ...compactButton, color: themeColors.accent }}
@@ -4894,7 +4971,8 @@ function Show3DSlices() {
         </Box>
         );
       })()}
-      {controlsVisible && <Box sx={{ ...contentControlRow, mt: `${SPACING.SM}px`, flexWrap: "nowrap" }}>
+      {/* wraps within the screen, each label with its control: on one line it ran past a 390 px phone and cut Bounce off */}
+      {controlsVisible && <Box sx={{ ...contentControlRow, mt: `${SPACING.SM}px`, maxWidth: "100%", rowGap: `${SPACING.XS}px` }}>
         <Select
           value={playbackAxis}
           onChange={(event) => { setPlaying(false); setPlayAxis(Number(event.target.value)); }}
@@ -4918,28 +4996,34 @@ function Show3DSlices() {
             <StopIcon sx={{ fontSize: 16 }} />
           </IconButton>
         </Stack>
-        <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>fps</Typography>
-        <LiveNumberSlider
-          value={fps}
-          min={1}
-          max={MAX_PLAYBACK_FPS}
-          step={1}
-          onLiveChange={(value) => {
-            fpsRef.current = value;
-            setFps(value);
-          }}
-          onCommit={(value) => {
-            fpsRef.current = value;
-            setFps(value);
-            setModelFps(value);
-          }}
-          sx={{ ...sliderStyles.small, width: 35, flexShrink: 0 }}
-          ariaLabel={`Playback frames per second (${Math.round(fps)})`}
-        />
-        <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>Loop</Typography>
-        <Switch size="small" checked={loop} onChange={() => setLoop(!loop)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle loop playback")} />
-        <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>Bounce</Typography>
-        <Switch size="small" checked={boomerang} onChange={() => setBoomerang(!boomerang)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle bounce (ping-pong) playback")} />
+        <Box sx={controlPair}>
+          <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>fps</Typography>
+          <LiveNumberSlider
+            value={fps}
+            min={1}
+            max={MAX_PLAYBACK_FPS}
+            step={1}
+            onLiveChange={(value) => {
+              fpsRef.current = value;
+              setFps(value);
+            }}
+            onCommit={(value) => {
+              fpsRef.current = value;
+              setFps(value);
+              setModelFps(value);
+            }}
+            sx={{ ...sliderStyles.small, width: 35, flexShrink: 0 }}
+            ariaLabel={`Playback frames per second (${Math.round(fps)})`}
+          />
+        </Box>
+        <Box sx={controlPair}>
+          <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>Loop</Typography>
+          <Switch size="small" checked={loop} onChange={() => setLoop(!loop)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle loop playback")} />
+        </Box>
+        <Box sx={controlPair}>
+          <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>Bounce</Typography>
+          <Switch size="small" checked={boomerang} onChange={() => setBoomerang(!boomerang)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle bounce (ping-pong) playback")} />
+        </Box>
       </Box>}
     </Box>
   );

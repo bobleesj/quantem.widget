@@ -170,7 +170,8 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         Percentiles for the automatic contrast window.
     slice_alignment : {"off", "auto", "manual"}
         Display-only global post-alignment. ``"auto"`` estimates one row/col
-        shift per slice from adjacent-slice registration; the raw volume is
+        shift per slice from adjacent-slice registration, for every panel when
+        the widget is built, and each page shows its own; the raw volume is
         never modified.
     dim_labels : list of str, optional
         Names of axes 0, 1, 2; default ``["slice", "row", "col"]``.
@@ -240,6 +241,9 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     row_shift_px_per_slice = traitlets.Float(0.0).tag(sync=True)
     col_shift_px_per_slice = traitlets.Float(0.0).tag(sync=True)
     slice_alignment_cached = traitlets.Bool(False).tag(sync=True)
+    # Each panel's own fit, {"row": px, "col": px} per slice ({} until fitted): every page of a series leans its own
+    # way, so "auto" shows the active panel's fit, and a saved page carries them all
+    panel_shifts_px_per_slice = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
     slice_alignment_status = traitlets.Unicode("").tag(sync=True)
     _slice_alignment_request = traitlets.Unicode("").tag(sync=True)
     volume_opacity = traitlets.Float(0.6).tag(sync=True)
@@ -259,7 +263,7 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         "fft_colormap", "fft_log_scale", "fft_auto", "orthographic", "smooth", "flip",
         "show_colorbar", "image_vmin_pct", "image_vmax_pct", "show_slice_planes",
         "plane_visibility", "slice_alignment", "row_shift_px_per_slice", "col_shift_px_per_slice",
-        "slice_alignment_cached", "volume_opacity", "slice_plane_opacity",
+        "slice_alignment_cached", "panel_shifts_px_per_slice", "volume_opacity", "slice_plane_opacity",
         "voxel_size_A", "show_scale_bar", "slice_stretch", "view", "panel_width_px", "view_state",
         "col_index", "row_index", "slice_index", "oblique_angle", "oblique_profile_line", "fps", "loop",
         "reverse", "boomerang", "play_axis", "dim_labels",
@@ -494,7 +498,9 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
                 self.volume_dtype = volume.dtype.name
                 self.volume_bytes = memoryview(volume).cast("B")
         if self.slice_alignment == "auto":
-            self.estimate_slice_alignment()
+            # each page leans its own way: every panel is fitted now, so each page opens with its own fit
+            for panel in range(int(self.panel_count)):
+                self.estimate_slice_alignment(panel=panel, apply=panel == int(self.active_panel))
         self.observe(self._on_page_change, names=["page_idx"])
         self.observe(self._on_active_panel_change, names=["active_panel"])
         self.observe(self._on_export_request_change, names=["export_request"])
@@ -519,7 +525,9 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         See ``alignment.estimate_global_slice_alignment`` for the method. The
         estimate is cached per panel so the Align toggle in the browser does not
         re-register the stack on every raw/aligned switch; ``force`` recomputes.
-        With ``apply`` the slopes are written to ``row_shift_px_per_slice`` /
+        The panel's slopes are kept in ``panel_shifts_px_per_slice``, which the
+        browser shows when the panel's page is open in ``"auto"``. With ``apply``
+        they are also written to ``row_shift_px_per_slice`` /
         ``col_shift_px_per_slice`` and ``slice_alignment`` becomes ``"auto"``.
         """
         if self._data is None:
@@ -531,6 +539,9 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
             result["panel"] = panel_idx
             self._slice_alignment_estimates[panel_idx] = result
         result = copy.deepcopy(self._slice_alignment_estimates[panel_idx])
+        fits = list(self.panel_shifts_px_per_slice) + [{}] * (int(self.panel_count) - len(self.panel_shifts_px_per_slice))
+        fits[panel_idx] = {"row": result["row_shift_px_per_slice"], "col": result["col_shift_px_per_slice"]}
+        self.panel_shifts_px_per_slice = fits
         if apply:
             row, col = result["row_shift_px_per_slice"], result["col_shift_px_per_slice"]
             with self.hold_sync():
@@ -549,6 +560,7 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
             self.row_shift_px_per_slice = 0.0
             self.col_shift_px_per_slice = 0.0
             self.slice_alignment_cached = False
+            self.panel_shifts_px_per_slice = []
             self.slice_alignment_status = ""
         return self
 
@@ -587,10 +599,10 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         """Apply a ``state_dict`` snapshot, its envelope or a ``save`` file onto this widget's volume.
 
         Page topology comes from the data, so ``n_pages`` / ``panels_per_page``
-        are not part of the state and labels of the wrong length are dropped.
-        ``vmin`` / ``vmax`` are cleared first so either bound can land
-        regardless of the current limits. A file of another ``schema`` or an
-        unknown key raises before anything is applied.
+        are not part of the state, and labels and per-panel fits of the wrong
+        length are dropped. ``vmin`` / ``vmax`` are cleared first so either
+        bound can land regardless of the current limits. A file of another
+        ``schema`` or an unknown key raises before anything is applied.
         """
         state = dict(read_state(state, "Show3DSlices", ("_widget", *self._STATE_KEYS)))
         marker = state.pop("_widget", None)
@@ -598,8 +610,9 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
             raise ValueError(f"load_state_dict: state was saved from {marker!r}, not Show3DSlices.")
         if "page_labels" in state and len(state["page_labels"]) != int(self.n_pages):
             state.pop("page_labels")
-        if "panel_titles" in state and len(state["panel_titles"]) not in (0, int(self.panel_count)):
-            state.pop("panel_titles")
+        for key in ("panel_titles", "panel_shifts_px_per_slice"):
+            if key in state and len(state[key]) not in (0, int(self.panel_count)):
+                state.pop(key)
         if "vmin" in state or "vmax" in state:
             new_vmin = state.pop("vmin", self.vmin)
             new_vmax = state.pop("vmax", self.vmax)

@@ -429,14 +429,15 @@ ALIGNED = re.compile(r"current row (-?[\d.]+) px, col (-?[\d.]+) px · max ([\d.
 
 
 def test_show3d_subpixel_alignment_runs_on_webgpu_with_the_cpu_shifts(drifted, serve, open_page, hardware_adapter, browser_out):
-    # Frame 2 is frame 0 moved by (-5, +4) px; the alignment shift moves it back by (+5, -4).
+    # Frame 2 is frame 0 moved by (-5, +4) px; the alignment shift moves it back by (+5, -4). The page was saved with
+    # Align on, so it opens aligned: nothing is pressed, the menu only shows the shifts.
     found = {}
     for webgpu in (True, False):
         page = open_ready(f"{serve(browser_out)}/{drifted}", webgpu, open_page, hardware_adapter)
         page.get_by_label("More tools").click()
-        page.get_by_role("button", name="Align", exact=True).click()
         status = page.get_by_text(ALIGNED)
         status.wait_for(timeout=60_000)
+        assert page.get_by_role("button", name="Re-align", exact=True).is_visible()
         page.screenshot(path=str(browser_out / f"show3d_aligned_{'webgpu' if webgpu else 'cpu'}.png"))
         found[webgpu] = ALIGNED.search(status.inner_text()).groups()
         assert page.errors == [], page.errors
@@ -517,7 +518,8 @@ def test_show3d_kymograph_log_scale_keeps_a_signed_range(serve, open_page, hardw
     viewer.profile_line, viewer.show_kymograph = [{"row": 32.0, "col": 4.0}, {"row": 32.0, "col": 60.0}], True
     viewer.export_html(browser_out / "show3d_kymograph_log.html")
     page = open_ready(f"{serve(browser_out)}/show3d_kymograph_log.html", True, open_page, hardware_adapter)
-    page.get_by_label("Toggle line intensity profile tool").click()
+    # the saved line opens with Profile on, so the kymograph is there without a click
+    assert page.get_by_label("Toggle line intensity profile tool").is_checked()
     page.get_by_label("Kymograph intensity scale (linear or logarithmic)").click()
     page.get_by_role("option", name="Log").click()
     page.wait_for_timeout(1_000)
@@ -562,3 +564,30 @@ def test_show3d_fft_click_that_fails_to_refine_ends_the_drag(serve, open_page, h
     # Compositing the status text after pointer input can change font antialiasing.
     assert page.errors and np.array_equal(before[32:220, :220], after[32:220, :220])
     assert all("injected readback failure" in error for error in page.errors), page.errors
+
+
+def test_show3d_single_panel_shows_the_frame_label_on_a_phone(chrome, serve, browser_out):
+    # One panel has no panel title, so the frame's label gets a line above the image: on a 390 px phone it shows on
+    # open without touching the slider, inside the screen, and follows the frame.
+    from quantem.widget import Show3D
+
+    labels = [f"run {index + 1}: physical probe, kernel, {4 * (index + 1)} object states | held-out 0.15{index}" for index in range(4)]
+    rows, cols = np.indices((96, 96))
+    viewer = Show3D(np.stack([np.sin((cols + 3 * k) / 4) * np.cos(rows / 5) for k in range(4)]).astype(np.float32),
+                    labels=labels, panel_width_px=288, cmap="gray")
+    viewer.slice_idx = 0  # a report opens on its first run; Show3D opens on the middle frame by default
+    viewer.export_html(browser_out / "show3d_frame_label.html")
+    context = chrome.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True)
+    page = context.new_page()
+    page.goto(f"{serve(browser_out)}/show3d_frame_label.html")
+    label = page.locator("[data-show3d-frame-label]")
+    label.wait_for(timeout=60_000)
+    assert label.inner_text() == labels[0]
+    box = label.bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= 390, box
+    page.locator(".show3d-root").focus()
+    page.keyboard.press("ArrowRight")
+    page.wait_for_timeout(300)
+    assert label.inner_text() == labels[1]
+    page.screenshot(path=str(browser_out / "show3d_frame_label_390.png"))
+    context.close()
