@@ -1,5 +1,6 @@
 /// <reference types="@webgpu/types" />
 
+import type { GPUColormapEngine } from "./colormapEngine";
 import { getHardwareGPUDevice, requireHardwareGPUDevice } from "./device";
 import { fft2d, nextPow2, requireWebGPUFFT } from "./fft";
 import { computePipeline } from "./pipelines";
@@ -117,44 +118,173 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-// The mask pipeline per device: a cutoff drag refilters on every step, and
-// building the pipeline each time recompiles the shader.
-const maskPipelines = new WeakMap<GPUDevice, GPUComputePipeline>();
+const PAD_REAL_TO_COMPLEX_WGSL = /* wgsl */ `
+struct PadParams {
+  width: u32,
+  height: u32,
+  pw: u32,
+  ph: u32,
+};
+@group(0) @binding(0) var<storage, read> real_in: array<f32>;
+@group(0) @binding(1) var<storage, read_write> complex_out: array<vec2<f32>>;
+@group(0) @binding(2) var<uniform> p: PadParams;
 
-/**
- * WebGPU filter: zero-pad to powers of two, forward FFT, radial mask, inverse
- * FFT, all in one device buffer, then read back the unpadded real part.
- */
-async function applyFrequencyFilterWebGPUResident(
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= p.pw || gid.y >= p.ph) { return; }
+  var v = 0.0;
+  if (gid.x < p.width && gid.y < p.height) {
+    v = real_in[gid.y * p.width + gid.x];
+  }
+  complex_out[gid.y * p.pw + gid.x] = vec2<f32>(v, 0.0);
+}
+`;
+
+const UNPAD_COMPLEX_TO_REAL_WGSL = /* wgsl */ `
+struct UnpadParams {
+  width: u32,
+  height: u32,
+  pw: u32,
+  ph: u32,
+};
+@group(0) @binding(0) var<storage, read> complex_in: array<vec2<f32>>;
+@group(0) @binding(1) var<storage, read_write> real_out: array<f32>;
+@group(0) @binding(2) var<uniform> p: UnpadParams;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= p.width || gid.y >= p.height) { return; }
+  real_out[gid.y * p.width + gid.x] = complex_in[gid.y * p.pw + gid.x].x;
+}
+`;
+
+type FilterWorkspace = {
+  padPipeline: GPUComputePipeline;
+  maskPipeline: GPUComputePipeline;
+  unpadPipeline: GPUComputePipeline;
+  padParamsBuffer: GPUBuffer;
+  maskParamsBuffer: GPUBuffer;
+  unpadParamsBuffer: GPUBuffer;
+  srcRealBuffer: GPUBuffer | null;
+  srcCapacityFloats: number;
+  cachedSpectrumBuffer: GPUBuffer | null;
+  workComplexBuffer: GPUBuffer | null;
+  complexCapacityFloats: number;
+  outRealBuffer: GPUBuffer | null;
+  outCapacityFloats: number;
+  readBuffer: GPUBuffer | null;
+  readCapacityBytes: number;
+  cachedKey: { buffer: ArrayBufferLike; byteOffset: number; byteLength: number; width: number; height: number; sig: number } | null;
+  busy: boolean;
+};
+
+function quickSourceSignature(data: Float32Array, count: number): number {
+  const step = Math.max(1, Math.floor(count / 17));
+  let h = count | 0;
+  for (let i = 0; i < count; i += step) {
+    h = (Math.imul(h ^ (Math.fround(data[i]) * 1e3 | 0), 0x01000193)) | 0;
+  }
+  return h;
+}
+
+const filterWorkspaces = new WeakMap<GPUDevice, FilterWorkspace>();
+
+function getFilterWorkspace(device: GPUDevice): FilterWorkspace {
+  let ws = filterWorkspaces.get(device);
+  if (!ws) {
+    ws = {
+      padPipeline: computePipeline(device, PAD_REAL_TO_COMPLEX_WGSL),
+      maskPipeline: computePipeline(device, FREQUENCY_MASK_SHADER),
+      unpadPipeline: computePipeline(device, UNPAD_COMPLEX_TO_REAL_WGSL),
+      padParamsBuffer: device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+      maskParamsBuffer: device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+      unpadParamsBuffer: device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+      srcRealBuffer: null,
+      srcCapacityFloats: 0,
+      cachedSpectrumBuffer: null,
+      workComplexBuffer: null,
+      complexCapacityFloats: 0,
+      outRealBuffer: null,
+      outCapacityFloats: 0,
+      readBuffer: null,
+      readCapacityBytes: 0,
+      cachedKey: null,
+      busy: false,
+    };
+    filterWorkspaces.set(device, ws);
+  }
+  return ws;
+}
+
+function encodeFilteredToOutput(
+  device: GPUDevice,
+  fft: Awaited<ReturnType<typeof requireWebGPUFFT>>,
+  ws: FilterWorkspace,
   data: Float32Array,
   width: number,
   height: number,
   options: FrequencyFilterOptions,
-): Promise<Float32Array> {
-  const device = await requireHardwareGPUDevice("Frequency filtering");
-  const fft = await requireWebGPUFFT("Frequency filtering");
+): { outBuffer: GPUBuffer; paddedWidth: number; paddedHeight: number } {
   const paddedWidth = nextPow2(width);
   const paddedHeight = nextPow2(height);
-  const complex = new Float32Array(paddedWidth * paddedHeight * 2);
-  for (let row = 0; row < height; row++) {
-    for (let column = 0; column < width; column++) {
-      complex[2 * (row * paddedWidth + column)] = data[row * width + column];
-    }
+  const srcFloats = width * height;
+  const complexFloats = paddedWidth * paddedHeight * 2;
+  const complexBytes = complexFloats * 4;
+  const outBytes = srcFloats * 4;
+
+  if (!ws.srcRealBuffer || ws.srcCapacityFloats < srcFloats) {
+    ws.srcRealBuffer?.destroy();
+    ws.srcCapacityFloats = Math.max(srcFloats, 4096);
+    ws.srcRealBuffer = device.createBuffer({ size: ws.srcCapacityFloats * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   }
-  const dataBuffer = device.createBuffer({
-    size: complex.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-  });
-  const paramsBuffer = device.createBuffer({
-    size: 32,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-  const readBuffer = device.createBuffer({
-    size: complex.byteLength,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(dataBuffer, 0, complex);
-  await fft.fft2DResident(dataBuffer, paddedWidth, paddedHeight, false);
+  if (!ws.cachedSpectrumBuffer || !ws.workComplexBuffer || ws.complexCapacityFloats < complexFloats) {
+    ws.cachedSpectrumBuffer?.destroy();
+    ws.workComplexBuffer?.destroy();
+    ws.complexCapacityFloats = Math.max(complexFloats, 8192);
+    const bytes = ws.complexCapacityFloats * 4;
+    ws.cachedSpectrumBuffer = device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    ws.workComplexBuffer = device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    ws.cachedKey = null;
+  }
+  if (!ws.outRealBuffer || ws.outCapacityFloats < srcFloats) {
+    ws.outRealBuffer?.destroy();
+    ws.outCapacityFloats = Math.max(srcFloats, 4096);
+    ws.outRealBuffer = device.createBuffer({ size: ws.outCapacityFloats * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  }
+
+  const sig = quickSourceSignature(data, srcFloats);
+  const sameSource = Boolean(
+    ws.cachedKey &&
+    ws.cachedKey.buffer === data.buffer &&
+    ws.cachedKey.byteOffset === data.byteOffset &&
+    ws.cachedKey.byteLength === data.byteLength &&
+    ws.cachedKey.width === width &&
+    ws.cachedKey.height === height &&
+    ws.cachedKey.sig === sig,
+  );
+
+  const encoder = device.createCommandEncoder();
+  if (!sameSource) {
+    device.queue.writeBuffer(ws.srcRealBuffer, 0, data.buffer as ArrayBuffer, data.byteOffset, outBytes);
+    device.queue.writeBuffer(ws.padParamsBuffer, 0, new Uint32Array([width, height, paddedWidth, paddedHeight]));
+    const padPass = encoder.beginComputePass();
+    padPass.setPipeline(ws.padPipeline);
+    padPass.setBindGroup(0, device.createBindGroup({
+      layout: ws.padPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: ws.srcRealBuffer } },
+        { binding: 1, resource: { buffer: ws.cachedSpectrumBuffer } },
+        { binding: 2, resource: { buffer: ws.padParamsBuffer } },
+      ],
+    }));
+    padPass.dispatchWorkgroups(Math.ceil(paddedWidth / 16), Math.ceil(paddedHeight / 16));
+    padPass.end();
+    fft.encodeFFT2D(encoder, ws.cachedSpectrumBuffer, paddedWidth, paddedHeight, false);
+    ws.cachedKey = { buffer: data.buffer, byteOffset: data.byteOffset, byteLength: data.byteLength, width, height, sig };
+  }
+
+  encoder.copyBufferToBuffer(ws.cachedSpectrumBuffer, 0, ws.workComplexBuffer, 0, complexBytes);
+
   const params = new ArrayBuffer(32);
   const paramsU32 = new Uint32Array(params);
   const paramsF32 = new Float32Array(params);
@@ -166,41 +296,164 @@ async function applyFrequencyFilterWebGPUResident(
   paramsF32[5] = clamp01(Number(options.center), 0.3);
   paramsF32[6] = clamp01(Number(options.width), 0.12);
   paramsF32[7] = Math.max(0.002, clamp01(Number(options.edge), 0.035));
-  device.queue.writeBuffer(paramsBuffer, 0, params);
-  let pipeline = maskPipelines.get(device);
-  if (!pipeline) {
-    pipeline = computePipeline(device, FREQUENCY_MASK_SHADER);
-    maskPipelines.set(device, pipeline);
-  }
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
+  device.queue.writeBuffer(ws.maskParamsBuffer, 0, params);
+
+  const maskPass = encoder.beginComputePass();
+  maskPass.setPipeline(ws.maskPipeline);
+  maskPass.setBindGroup(0, device.createBindGroup({
+    layout: ws.maskPipeline.getBindGroupLayout(0),
     entries: [
-      { binding: 0, resource: { buffer: dataBuffer } },
-      { binding: 1, resource: { buffer: paramsBuffer } },
+      { binding: 0, resource: { buffer: ws.workComplexBuffer } },
+      { binding: 1, resource: { buffer: ws.maskParamsBuffer } },
     ],
   }));
-  pass.dispatchWorkgroups(Math.ceil(paddedWidth / 16), Math.ceil(paddedHeight / 16));
-  pass.end();
+  maskPass.dispatchWorkgroups(Math.ceil(paddedWidth / 16), Math.ceil(paddedHeight / 16));
+  maskPass.end();
+
+  fft.encodeFFT2D(encoder, ws.workComplexBuffer, paddedWidth, paddedHeight, true);
+
+  device.queue.writeBuffer(ws.unpadParamsBuffer, 0, new Uint32Array([width, height, paddedWidth, paddedHeight]));
+  const unpadPass = encoder.beginComputePass();
+  unpadPass.setPipeline(ws.unpadPipeline);
+  unpadPass.setBindGroup(0, device.createBindGroup({
+    layout: ws.unpadPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: ws.workComplexBuffer } },
+      { binding: 1, resource: { buffer: ws.outRealBuffer } },
+      { binding: 2, resource: { buffer: ws.unpadParamsBuffer } },
+    ],
+  }));
+  unpadPass.dispatchWorkgroups(Math.ceil(width / 16), Math.ceil(height / 16));
+  unpadPass.end();
+
   device.queue.submit([encoder.finish()]);
-  await fft.fft2DResident(dataBuffer, paddedWidth, paddedHeight, true);
-  const readEncoder = device.createCommandEncoder();
-  readEncoder.copyBufferToBuffer(dataBuffer, 0, readBuffer, 0, complex.byteLength);
-  device.queue.submit([readEncoder.finish()]);
-  dataBuffer.destroy();
-  paramsBuffer.destroy();
-  await readBuffer.mapAsync(GPUMapMode.READ);
-  const result = new Float32Array(readBuffer.getMappedRange());
-  const output = new Float32Array(width * height);
-  for (let row = 0; row < height; row++) {
-    for (let column = 0; column < width; column++) {
-      output[row * width + column] = result[2 * (row * paddedWidth + column)];
+  return { outBuffer: ws.outRealBuffer, paddedWidth, paddedHeight };
+}
+
+/**
+ * WebGPU frequency filter with zero CPU readback: caches forward FFT spectrum
+ * and writes the filtered image directly into `engine.slots[slotIdx]`.
+ */
+export async function applyFrequencyFilterToSlot(
+  engine: GPUColormapEngine,
+  slotIdx: number,
+  data: Float32Array,
+  width: number,
+  height: number,
+  options: FrequencyFilterOptions,
+): Promise<boolean> {
+  if (!frequencyFilterActive(options.mode)) return false;
+  const device = engine.getDevice();
+  const fft = await requireWebGPUFFT("Frequency filtering");
+  const ws = getFilterWorkspace(device);
+  if (ws.busy) return false;
+  ws.busy = true;
+  try {
+    const { outBuffer } = encodeFilteredToOutput(device, fft, ws, data, width, height, options);
+    const outBytes = width * height * 4;
+    const dest = device.createBuffer({
+      size: outBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    const copyEnc = device.createCommandEncoder();
+    copyEnc.copyBufferToBuffer(outBuffer, 0, dest, 0, outBytes);
+    device.queue.submit([copyEnc.finish()]);
+    engine.adoptBuffer(slotIdx, dest, width, height);
+    lastFrequencyFilterBackend = "WebGPU";
+    return true;
+  } finally {
+    ws.busy = false;
+  }
+}
+
+/**
+ * WebGPU filter: cached forward FFT -> radial mask -> inverse FFT -> GPU unpad ->
+ * read back only the unpadded real float32 image.
+ */
+async function applyFrequencyFilterWebGPUResident(
+  data: Float32Array,
+  width: number,
+  height: number,
+  options: FrequencyFilterOptions,
+): Promise<Float32Array> {
+  const device = await requireHardwareGPUDevice("Frequency filtering");
+  const fft = await requireWebGPUFFT("Frequency filtering");
+  const ws = getFilterWorkspace(device);
+  const outBytes = width * height * 4;
+  if (ws.busy) {
+    // Fallback isolated allocation when called concurrently (e.g. multiple panels simultaneously)
+    const paddedWidth = nextPow2(width);
+    const paddedHeight = nextPow2(height);
+    const complex = new Float32Array(paddedWidth * paddedHeight * 2);
+    for (let row = 0; row < height; row++) {
+      for (let column = 0; column < width; column++) {
+        complex[2 * (row * paddedWidth + column)] = data[row * width + column];
+      }
+    }
+    const dataBuffer = device.createBuffer({ size: complex.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    const paramsBuffer = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const readBuffer = device.createBuffer({ size: complex.byteLength, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    try {
+      device.queue.writeBuffer(dataBuffer, 0, complex);
+      const mode = normalizeFrequencyFilterMode(options.mode);
+      const params = new ArrayBuffer(32);
+      const paramsU32 = new Uint32Array(params);
+      const paramsF32 = new Float32Array(params);
+      paramsU32[0] = paddedWidth; paramsU32[1] = paddedHeight;
+      paramsU32[2] = mode === "lowpass" ? 1 : mode === "highpass" ? 2 : mode === "bandpass" ? 3 : 0;
+      paramsF32[4] = clamp01(Number(options.cutoff), mode === "lowpass" ? 0.25 : 0.08);
+      paramsF32[5] = clamp01(Number(options.center), 0.3);
+      paramsF32[6] = clamp01(Number(options.width), 0.12);
+      paramsF32[7] = Math.max(0.002, clamp01(Number(options.edge), 0.035));
+      device.queue.writeBuffer(paramsBuffer, 0, params);
+      const enc = device.createCommandEncoder();
+      fft.encodeFFT2D(enc, dataBuffer, paddedWidth, paddedHeight, false);
+      const pass = enc.beginComputePass();
+      pass.setPipeline(ws.maskPipeline);
+      pass.setBindGroup(0, device.createBindGroup({
+        layout: ws.maskPipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: dataBuffer } }, { binding: 1, resource: { buffer: paramsBuffer } }],
+      }));
+      pass.dispatchWorkgroups(Math.ceil(paddedWidth / 16), Math.ceil(paddedHeight / 16));
+      pass.end();
+      fft.encodeFFT2D(enc, dataBuffer, paddedWidth, paddedHeight, true);
+      enc.copyBufferToBuffer(dataBuffer, 0, readBuffer, 0, complex.byteLength);
+      device.queue.submit([enc.finish()]);
+      await readBuffer.mapAsync(GPUMapMode.READ);
+      const result = new Float32Array(readBuffer.getMappedRange());
+      const output = new Float32Array(width * height);
+      for (let row = 0; row < height; row++) {
+        for (let column = 0; column < width; column++) {
+          output[row * width + column] = result[2 * (row * paddedWidth + column)];
+        }
+      }
+      return output;
+    } finally {
+      try { readBuffer.unmap(); } catch { /* ignore */ }
+      readBuffer.destroy(); dataBuffer.destroy(); paramsBuffer.destroy();
     }
   }
-  readBuffer.destroy();
-  return output;
+
+  ws.busy = true;
+  if (!ws.readBuffer || ws.readCapacityBytes < outBytes) {
+    ws.readBuffer?.destroy();
+    ws.readCapacityBytes = Math.max(outBytes, 4096);
+    ws.readBuffer = device.createBuffer({ size: ws.readCapacityBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  }
+  const readBuffer = ws.readBuffer;
+  let mapped = false;
+  try {
+    const { outBuffer } = encodeFilteredToOutput(device, fft, ws, data, width, height, options);
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(outBuffer, 0, readBuffer, 0, outBytes);
+    device.queue.submit([enc.finish()]);
+    await readBuffer.mapAsync(GPUMapMode.READ, 0, outBytes);
+    mapped = true;
+    return new Float32Array(readBuffer.getMappedRange(0, outBytes).slice(0));
+  } finally {
+    if (mapped) readBuffer.unmap();
+    ws.busy = false;
+  }
 }
 
 /**

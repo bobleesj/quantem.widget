@@ -417,3 +417,89 @@ it("packs a color panel through the colormap engine's true-color pass, beside a 
   expect(Array.from(rgbPaints.at(-1)!.pixels)).toEqual(Array.from(expected));
   expect(canvasDraws.some(draw => draw.source === rgbPaints.at(-1)!.bitmap)).toBe(true);
 });
+
+it("retains float32 colormap passes on resize without re-uploading or recoloring", async () => {
+  const model = new Model();
+  const singleFrame = Float32Array.from({ length: SIZE * SIZE }, (_, i) => i / (SIZE * SIZE));
+  Object.assign(model.values, {
+    n_images: 1,
+    labels: ["Synthetic"],
+    is_rgb: [false],
+    frame_bytes: new DataView(singleFrame.buffer),
+    image_rotations: [0],
+    image_flips_horizontal: [false],
+    image_flips_vertical: [false],
+    panel_frame_counts: [1],
+    panel_frame_indices: [0],
+    panel_stack_offsets: [-1],
+    stats_mean: [0.5],
+    stats_min: [0],
+    stats_max: [1],
+    stats_std: [0.25],
+    columns: 1,
+    show_controls: false,
+    show_fft: true,
+    panel_width_px: 300,
+  });
+  act(() => { cleanup = renderShow2D({ model, el } as never) as (() => void) | undefined; });
+  await settle();
+  for (let i = 0; i < 6; i++) await paintFrame();
+
+  // Single-image GPU canvas is layered before lensCanvasRef (which remains last canvas), and FFT WebGPU canvas exists
+  const mainImg = el.querySelector<HTMLCanvasElement>('canvas[data-quantem-scientific-output="show2d-image-0"]');
+  expect(mainImg).not.toBeNull();
+  const siblingCanvases = Array.from(mainImg!.parentElement!.querySelectorAll("canvas"));
+  const gpuCanvas = mainImg!.parentElement!.querySelector<HTMLCanvasElement>('canvas[data-show2d-gpu-canvas="0"]');
+  expect(gpuCanvas).not.toBeNull();
+  expect(siblingCanvases[siblingCanvases.length - 1]).not.toBe(gpuCanvas);
+  expect(el.querySelector('canvas[data-quantem-fft-webgpu]')).not.toBeNull();
+
+  // Clear engine call log, then resize panel width; float32 colormapping should not re-run
+  engineCalls.length = 0;
+  paints.length = 0;
+  act(() => { model.set("panel_width_px", 360); });
+  await settle();
+  for (let i = 0; i < 4; i++) await paintFrame();
+  expect(engineCalls).toEqual([]);
+  expect(paints).toEqual([]);
+});
+
+it("activates gaussian denoise_modes when toggling denoise ON in UI", async () => {
+  const model = new Model();
+  const singleFrame = Float32Array.from({ length: SIZE * SIZE }, (_, i) => i / (SIZE * SIZE));
+  Object.assign(model.values, {
+    n_images: 1,
+    labels: ["Synthetic"],
+    is_rgb: [false],
+    frame_bytes: new DataView(singleFrame.buffer),
+    image_rotations: [0],
+    image_flips_horizontal: [false],
+    image_flips_vertical: [false],
+    panel_frame_counts: [1],
+    panel_frame_indices: [0],
+    panel_stack_offsets: [-1],
+    stats_mean: [0.5],
+    stats_min: [0],
+    stats_max: [1],
+    stats_std: [0.25],
+    columns: 1,
+    show_controls: true,
+    denoise_enabled: false,
+    denoise: "none",
+    denoise_modes: ["none"],
+    denoise_bins: [1],
+  });
+  act(() => { cleanup = renderShow2D({ model, el } as never) as (() => void) | undefined; });
+  await settle();
+  const moreBtn = Array.from(el.querySelectorAll("button")).find(b => b.textContent?.includes("More"));
+  expect(moreBtn).toBeDefined();
+  act(() => { moreBtn!.click(); });
+  await settle();
+  const denoiseSwitch = document.querySelector<HTMLInputElement>('input[aria-label="Toggle denoise on/off"]');
+  expect(denoiseSwitch).not.toBeNull();
+  act(() => { denoiseSwitch!.click(); });
+  await settle();
+  expect(model.values.denoise_enabled).toBe(true);
+  expect(model.values.denoise).toBe("gaussian");
+  expect(model.values.denoise_modes).toEqual(["gaussian"]);
+});

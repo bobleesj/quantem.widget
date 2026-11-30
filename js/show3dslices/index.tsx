@@ -41,7 +41,7 @@ import {
   standaloneWidgetStaticHtmlFromDocument,
   type VolumeArray,
 } from "../format";
-import { findDataRange, applyLogScale, percentileClip, signedLog1p, sliderRange } from "../display/stats";
+import { findDataRange, applyLogScale, percentileHistogram, percentileWindow, signedLog1p, sliderRange, type PercentileHistogram } from "../display/stats";
 import { MetadataSection } from "../widgetInfo";
 import { dequantizeUint8 } from "../display/quantization";
 import { InfoTooltip } from "../shared/InfoTooltip";
@@ -57,6 +57,7 @@ import { Histogram } from "../shared/Histogram";
 import { COLORMAPS, COLORMAP_NAMES, reverseLut, renderToOffscreen, renderToOffscreenReuse, createGPUColormapEngine, GPUColormapEngine, VOLUME_SLICE_MIN_ZOOM } from "../display/colormaps";
 import { getHardwareGPUDevice, onGPULost, webGPULostReason, type RenderPath } from "../display/device";
 import { DisplayFFT, getDisplayFFT, fft2d, fftshift, nextPow2, computeMagnitude, autoEnhanceFFT, applyHannWindow2D, reciprocalCoordinatesFromShiftedOffset, zeroPadTopLeft } from "../display/fft";
+import { GPUFftDisplayEngine, type FftDisplayOptions } from "../display/fftDisplay";
 import { findFFTPeakBrowser } from "../display/geometry";
 import { estimateSliceAlignment } from "./sliceAlignment";
 
@@ -434,13 +435,73 @@ function volumeDisplayWindow(
   return flip ? { vmin: -window.vmax, vmax: -window.vmin } : window;
 }
 
-function makeHistogramSample(data: VolumeArray | null, target = 1_000_000): Float32Array | null {
+function makeHistogramSample(data: VolumeArray | null, target = 65_536): Float32Array | null {
   if (!data || data.length === 0) return null;
   if (data.length <= target) return asFloat32(data);
   const stride = Math.ceil(data.length / target);
   const out = new Float32Array(Math.ceil(data.length / stride));
   for (let src = 0, dst = 0; src < data.length; src += stride, dst++) out[dst] = data[src];
   return out;
+}
+
+type CachedHistStats = {
+  sample: Float32Array;
+  hist: PercentileHistogram;
+  bins256: number[];
+  p1_99: { vmin: number; vmax: number };
+  p2_98: { vmin: number; vmax: number };
+};
+
+function buildHistogramStats(sample: Float32Array): CachedHistStats {
+  const hist = percentileHistogram(sample);
+  const bins256 = new Array<number>(256).fill(0);
+  if (hist.finiteCount > 0) {
+    if (!hist.bins) {
+      bins256[128] = 1;
+    } else {
+      let maxCount = 0;
+      for (let i = 0; i < 256; i++) {
+        const base = i * 4;
+        const count = hist.bins[base] + hist.bins[base + 1] + hist.bins[base + 2] + hist.bins[base + 3];
+        bins256[i] = count;
+        if (count > maxCount) maxCount = count;
+      }
+      if (maxCount > 0) {
+        for (let i = 0; i < 256; i++) bins256[i] /= maxCount;
+      }
+    }
+  }
+  const p1 = percentileWindow(hist, 1, 99);
+  const p2 = percentileWindow(hist, 2, 98);
+  return {
+    sample,
+    hist,
+    bins256,
+    p1_99: { vmin: p1.vmin, vmax: p1.vmax },
+    p2_98: { vmin: p2.vmin, vmax: p2.vmax },
+  };
+}
+
+function computeRotatedObliqueSegment(
+  start: ImagePoint,
+  stop: ImagePoint,
+  nextAngle: number,
+  numCols: number,
+  numRows: number,
+): { start: ImagePoint; stop: ImagePoint; colIndex: number; rowIndex: number } {
+  const center = { row: (start.row + stop.row) / 2, col: (start.col + stop.col) / 2 };
+  const length = Math.max(1, Math.hypot(stop.col - start.col, stop.row - start.row));
+  const theta = (nextAngle * Math.PI) / 180;
+  const halfColSpan = (Math.cos(theta) * length) / 2;
+  const halfRowSpan = (Math.sin(theta) * length) / 2;
+  const nextStart = clampPointToImage({ row: center.row - halfRowSpan, col: center.col - halfColSpan }, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
+  const nextStop = clampPointToImage({ row: center.row + halfRowSpan, col: center.col + halfColSpan }, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
+  return {
+    start: nextStart,
+    stop: nextStop,
+    colIndex: clampNumber(Math.round((nextStart.col + nextStop.col) / 2), 0, Math.max(0, numCols - 1)),
+    rowIndex: clampNumber(Math.round((nextStart.row + nextStop.row) / 2), 0, Math.max(0, numRows - 1)),
+  };
 }
 
 function clampCanvasTarget(value: number): number {
@@ -468,17 +529,6 @@ function panelSampling(axes: number[], angleDeg: number): { row: number; col: nu
     { row: axes[1], col: axes[2] },
     { row: axes[0], col: Math.hypot(Math.cos(theta) * axes[2], Math.sin(theta) * axes[1]) },
   ];
-}
-
-function transformDisplaySample(data: Float32Array | null, logScale: boolean, flip: boolean): Float32Array | null {
-  if (!data) return null;
-  if (!logScale && !flip) return data;
-  const out = new Float32Array(data.length);
-  for (let i = 0; i < data.length; i++) {
-    const value = logScale ? signedLog1p(data[i]) : data[i];
-    out[i] = flip ? -value : value;
-  }
-  return out;
 }
 
 /**
@@ -597,6 +647,406 @@ const NumberCommitInput = React.memo(function NumberCommitInput({
     />
   );
 });
+
+type TopSliceControlHandle = {
+  setLiveSlice: (value: number) => void;
+};
+
+interface TopSliceControlProps {
+  axisLabel: string;
+  sliceIndex: number;
+  max: number;
+  loop: boolean;
+  loopStart: number;
+  loopEnd: number;
+  rangeSliderSx: Record<string, unknown>;
+  controlLabelSx: Record<string, unknown>;
+  valueSx: Record<string, unknown>;
+  textMutedColor: string;
+  onLiveSlice: (value: number) => void;
+  onCommitSlice: (value: number) => void;
+  onLiveLoopRange: (start: number, end: number) => void;
+  onCommitLoopRange: (start: number, value: number, end: number) => void;
+}
+
+const TopSliceControl = React.memo(React.forwardRef<TopSliceControlHandle, TopSliceControlProps>(function TopSliceControl({
+  axisLabel, sliceIndex, max, loop, loopStart, loopEnd,
+  rangeSliderSx, controlLabelSx, valueSx, textMutedColor,
+  onLiveSlice, onCommitSlice, onLiveLoopRange, onCommitLoopRange,
+}, ref) {
+  const [localSlice, setLocalSlice] = React.useState(sliceIndex);
+  const [localLoopStart, setLocalLoopStart] = React.useState(loopStart);
+  const [localLoopEnd, setLocalLoopEnd] = React.useState(loopEnd);
+  const localLoopRef = React.useRef({ start: loopStart, end: loopEnd });
+  React.useEffect(() => { setLocalSlice(sliceIndex); }, [sliceIndex]);
+  React.useEffect(() => {
+    localLoopRef.current = { start: loopStart, end: loopEnd };
+    setLocalLoopStart(loopStart);
+    setLocalLoopEnd(loopEnd);
+  }, [loopStart, loopEnd]);
+  React.useImperativeHandle(ref, () => ({
+    setLiveSlice(value: number) {
+      setLocalSlice(value);
+    },
+  }), []);
+  const handleLoopPointerDownCapture = (event: React.PointerEvent<HTMLSpanElement>) => {
+    if (event.button !== 0) return;
+    trackSliderPress(event, (fraction) => Math.max(0, Math.min(max, Math.round(fraction * max))), (value, released) => {
+      setLocalSlice(value);
+      onLiveSlice(value);
+      if (released) onCommitSlice(value);
+    });
+  };
+  return (
+    <>
+      <Typography sx={{ ...controlLabelSx, color: textMutedColor, flexShrink: 0 }}>{axisLabel}</Typography>
+      {loop ? (
+        <Slider
+          value={[localLoopStart, localSlice, localLoopEnd]}
+          onPointerDownCapture={handleLoopPointerDownCapture}
+          onChange={(_, value) => {
+            const values = value as number[];
+            setLocalSlice(values[1]);
+            onLiveSlice(values[1]);
+            if (values[0] !== localLoopRef.current.start || values[2] !== localLoopRef.current.end) {
+              localLoopRef.current = { start: values[0], end: values[2] };
+              setLocalLoopStart(values[0]);
+              setLocalLoopEnd(values[2]);
+              onLiveLoopRange(values[0], values[2]);
+            }
+          }}
+          onChangeCommitted={(_, value) => {
+            const values = value as number[];
+            setLocalSlice(values[1]);
+            localLoopRef.current = { start: values[0], end: values[2] };
+            setLocalLoopStart(values[0]);
+            setLocalLoopEnd(values[2]);
+            onCommitLoopRange(values[0], values[1], values[2]);
+          }}
+          disableSwap
+          min={0}
+          max={max}
+          size="small"
+          valueLabelDisplay="off"
+          sx={rangeSliderSx}
+          aria-label={`Loop range and current top slice (${localSlice + 1} of ${max + 1}, loop ${localLoopStart + 1} to ${localLoopEnd + 1})`}
+          valueLabelFormat={(value) => `${value as number}`}
+        />
+      ) : (
+        <Slider
+          value={localSlice}
+          min={0}
+          max={max}
+          onChange={(_, value) => {
+            const next = value as number;
+            setLocalSlice(next);
+            onLiveSlice(next);
+          }}
+          onChangeCommitted={(_, value) => {
+            const next = value as number;
+            setLocalSlice(next);
+            onCommitSlice(next);
+          }}
+          size="small"
+          sx={{ ...sliderStyles.small, flex: 1, minWidth: 40 }}
+          aria-label={`Top slice ${localSlice + 1} of ${max + 1}`}
+          valueLabelDisplay="off"
+          valueLabelFormat={(value) => `${value as number}`}
+        />
+      )}
+      {/* Slices count from 1 here, as in the slider's accessible name; the slice_index trait stays 0-based. */}
+      <Typography sx={{ ...valueSx, color: textMutedColor, minWidth: 28, textAlign: "right", flexShrink: 0 }}>
+        {localSlice + 1}/{max + 1}
+      </Typography>
+    </>
+  );
+}));
+
+type ObliqueLiveSyncPayload = {
+  start: ImagePoint;
+  stop: ImagePoint;
+  angleDeg: number;
+  offset?: number | null;
+};
+
+type ObliqueControlsHandle = {
+  syncLive: (next: ObliqueLiveSyncPayload) => void;
+};
+
+interface ObliqueControlsPanelProps {
+  numCols: number;
+  numRows: number;
+  angleDeg: number;
+  angleBounds: [number, number] | null;
+  start: ImagePoint;
+  stop: ImagePoint;
+  positionBounds: [number, number] | null;
+  rangeSliderSx: Record<string, unknown>;
+  controlLabelSx: Record<string, unknown>;
+  valueSx: Record<string, unknown>;
+  textMutedColor: string;
+  onHoldPlayback: () => void;
+  onLiveAngle: (angle: number, bounds: [number, number] | null, geometry: { start: ImagePoint; stop: ImagePoint; colIndex: number; rowIndex: number }) => void;
+  onCommitAngle: (angle: number, bounds: [number, number] | null, geometry: { start: ImagePoint; stop: ImagePoint; colIndex: number; rowIndex: number }) => void;
+  onLivePosition: (offset: number, bounds: [number, number] | null, geometry: { start: ImagePoint; stop: ImagePoint; colIndex: number; rowIndex: number }) => void;
+  onCommitPosition: (offset: number, bounds: [number, number] | null, geometry: { start: ImagePoint; stop: ImagePoint; colIndex: number; rowIndex: number }) => void;
+}
+
+const ObliqueControlsPanel = React.memo(React.forwardRef<ObliqueControlsHandle, ObliqueControlsPanelProps>(function ObliqueControlsPanel({
+  numCols, numRows, angleDeg, angleBounds, start, stop, positionBounds,
+  rangeSliderSx, controlLabelSx, valueSx, textMutedColor,
+  onHoldPlayback, onLiveAngle, onCommitAngle, onLivePosition, onCommitPosition,
+}, ref) {
+  const [local, setLocal] = React.useState(() => ({
+    angleDeg,
+    angleBounds,
+    start,
+    stop,
+    offset: null as number | null,
+    positionBounds,
+  }));
+  const stateRef = React.useRef(local);
+  const draggingRef = React.useRef<"angle" | "position" | null>(null);
+  const posBasisRef = React.useRef<{
+    angleDeg: number;
+    currentOffset: number;
+    minOffset: number;
+    maxOffset: number;
+    start: ImagePoint;
+    stop: ImagePoint;
+  } | null>(null);
+
+  React.useEffect(() => {
+    if (draggingRef.current) return;
+    const next = {
+      angleDeg,
+      angleBounds,
+      start,
+      stop,
+      offset: null as number | null,
+      positionBounds,
+    };
+    stateRef.current = next;
+    setLocal(next);
+  }, [angleDeg, angleBounds, start, stop, positionBounds]);
+
+  React.useImperativeHandle(ref, () => ({
+    syncLive(next: ObliqueLiveSyncPayload) {
+      if (draggingRef.current) return;
+      const updated = {
+        ...stateRef.current,
+        start: next.start,
+        stop: next.stop,
+        angleDeg: next.angleDeg,
+        offset: next.offset ?? null,
+        positionBounds: next.offset !== undefined && next.offset !== null ? stateRef.current.positionBounds : null,
+      };
+      stateRef.current = updated;
+      setLocal(updated);
+    },
+  }), []);
+
+  const angleSliderMin = 0;
+  const angleSliderMax = 179;
+  const [rawAngleMin, rawAngleMax] = local.angleBounds ?? [angleSliderMin, angleSliderMax];
+  const angleMinBound = clampNumber(rawAngleMin, angleSliderMin, angleSliderMax);
+  const angleMaxBound = clampNumber(rawAngleMax, angleMinBound, angleSliderMax);
+  const boundedAngle = clampNumber(local.angleDeg, angleMinBound, angleMaxBound);
+
+  const currentOffset = obliqueCenterOffset(numCols, numRows, local.angleDeg, local.start, local.stop);
+  const [deltaMin, deltaMax] = obliqueSegmentOffsetBounds(
+    numCols, numRows, local.angleDeg, local.start, local.stop, OBLIQUE_PROFILE_EDGE_INSET,
+  );
+  const offsetMin = Math.ceil(currentOffset + deltaMin);
+  const offsetMax = Math.floor(currentOffset + deltaMax);
+  const rawOffset = local.offset ?? clampNumber(Math.round(currentOffset), offsetMin, offsetMax);
+  const posSliderMin = posBasisRef.current?.minOffset ?? offsetMin;
+  const posSliderMax = posBasisRef.current?.maxOffset ?? offsetMax;
+  const [rawPosMin, rawPosMax] = local.positionBounds ?? [posSliderMin, posSliderMax];
+  const posMinBound = clampNumber(rawPosMin, posSliderMin, posSliderMax);
+  const posMaxBound = clampNumber(rawPosMax, posMinBound, posSliderMax);
+  const boundedOffset = clampNumber(rawOffset, posMinBound, posMaxBound);
+  const centerCol = (local.start.col + local.stop.col) / 2;
+  const centerRow = (local.start.row + local.stop.row) / 2;
+
+  const computeShifted = (targetOffset: number) => {
+    if (!posBasisRef.current) {
+      const cur = stateRef.current;
+      const curOff = obliqueCenterOffset(numCols, numRows, cur.angleDeg, cur.start, cur.stop);
+      const [dMin, dMax] = obliqueSegmentOffsetBounds(numCols, numRows, cur.angleDeg, cur.start, cur.stop, OBLIQUE_PROFILE_EDGE_INSET);
+      posBasisRef.current = {
+        angleDeg: cur.angleDeg,
+        currentOffset: curOff,
+        minOffset: Math.ceil(curOff + dMin),
+        maxOffset: Math.floor(curOff + dMax),
+        start: { ...cur.start },
+        stop: { ...cur.stop },
+      };
+    }
+    const basis = posBasisRef.current;
+    const normal = obliqueNormal(basis.angleDeg);
+    const clampedOffset = clampNumber(targetOffset, basis.minOffset, basis.maxOffset);
+    const delta = clampedOffset - basis.currentOffset;
+    const nextStart = clampPointToImage({ row: basis.start.row + normal.row * delta, col: basis.start.col + normal.col * delta }, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
+    const nextStop = clampPointToImage({ row: basis.stop.row + normal.row * delta, col: basis.stop.col + normal.col * delta }, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
+    return {
+      offset: Math.round(clampedOffset),
+      geometry: {
+        start: nextStart,
+        stop: nextStop,
+        colIndex: clampNumber(Math.round((nextStart.col + nextStop.col) / 2), 0, Math.max(0, numCols - 1)),
+        rowIndex: clampNumber(Math.round((nextStart.row + nextStop.row) / 2), 0, Math.max(0, numRows - 1)),
+      },
+    };
+  };
+
+  const applyAngleStep = (nextRawAngle: number, nextBounds: [number, number] | null, commit: boolean) => {
+    const cur = stateRef.current;
+    const [b0, b1] = nextBounds ?? [angleSliderMin, angleSliderMax];
+    const nextAngle = clampNumber(nextRawAngle, b0, b1);
+    const angleChanged = Math.round(nextAngle) !== Math.round(cur.angleDeg);
+    const geometry = angleChanged
+      ? computeRotatedObliqueSegment(cur.start, cur.stop, nextAngle, numCols, numRows)
+      : {
+          start: cur.start,
+          stop: cur.stop,
+          colIndex: clampNumber(Math.round((cur.start.col + cur.stop.col) / 2), 0, Math.max(0, numCols - 1)),
+          rowIndex: clampNumber(Math.round((cur.start.row + cur.stop.row) / 2), 0, Math.max(0, numRows - 1)),
+        };
+    const finalAngle = angleChanged ? nextAngle : cur.angleDeg;
+    const updated = {
+      angleDeg: finalAngle,
+      angleBounds: nextBounds,
+      start: geometry.start,
+      stop: geometry.stop,
+      offset: null,
+      positionBounds: null,
+    };
+    stateRef.current = updated;
+    setLocal(updated);
+    if (commit) {
+      draggingRef.current = null;
+      onCommitAngle(finalAngle, nextBounds, geometry);
+    } else if (angleChanged) {
+      onLiveAngle(finalAngle, nextBounds, geometry);
+    }
+  };
+
+  const applyPositionStep = (nextRawOffset: number, nextBounds: [number, number] | null, commit: boolean) => {
+    const [b0, b1] = nextBounds ?? [posSliderMin, posSliderMax];
+    const clampedTarget = clampNumber(nextRawOffset, b0, b1);
+    const { offset, geometry } = computeShifted(clampedTarget);
+    const updated = {
+      ...stateRef.current,
+      start: geometry.start,
+      stop: geometry.stop,
+      offset,
+      positionBounds: nextBounds,
+    };
+    stateRef.current = updated;
+    setLocal(updated);
+    if (commit) {
+      draggingRef.current = null;
+      posBasisRef.current = null;
+      onCommitPosition(offset, nextBounds, geometry);
+    } else {
+      onLivePosition(offset, nextBounds, geometry);
+    }
+  };
+
+  return (
+    <>
+      <Box sx={{ display: "flex", alignItems: "center", gap: `${SPACING.SM}px`, minHeight: 18 }}>
+        <Typography sx={{ ...controlLabelSx, color: textMutedColor, flexShrink: 0, minWidth: 42 }}>Angle</Typography>
+        <Slider
+          value={[angleMinBound, boundedAngle, angleMaxBound]}
+          min={angleSliderMin}
+          max={angleSliderMax}
+          step={1}
+          onPointerDownCapture={(event) => {
+            if (event.button !== 0) return;
+            onHoldPlayback();
+            draggingRef.current = "angle";
+            trackSliderPress(event, (fraction) => Math.round(clampNumber(
+              angleSliderMin + fraction * (angleSliderMax - angleSliderMin), angleMinBound, angleMaxBound,
+            )), (value, released) => {
+              applyAngleStep(value, stateRef.current.angleBounds, released);
+            });
+          }}
+          onChange={(_, value) => {
+            onHoldPlayback();
+            draggingRef.current = "angle";
+            const values = value as number[];
+            applyAngleStep(values[1], [values[0], values[2]], false);
+          }}
+          onChangeCommitted={(_, value) => {
+            const values = value as number[];
+            applyAngleStep(values[1], [values[0], values[2]], true);
+          }}
+          disableSwap
+          size="small"
+          sx={rangeSliderSx}
+          aria-label={`Oblique plane angle ${Math.round(boundedAngle)} degrees within ${angleMinBound} to ${angleMaxBound}`}
+          valueLabelDisplay="off"
+          valueLabelFormat={(value) => `${value as number}°`}
+        />
+        <Typography sx={{ ...valueSx, color: textMutedColor, minWidth: 36, textAlign: "right", flexShrink: 0 }}>
+          {Math.round(boundedAngle)}°
+        </Typography>
+      </Box>
+      <Box sx={{ display: "flex", alignItems: "center", gap: `${SPACING.SM}px`, minHeight: 18 }}>
+        <Typography sx={{ ...controlLabelSx, color: textMutedColor, flexShrink: 0, minWidth: 42 }}>Position</Typography>
+        <Slider
+          value={[posMinBound, boundedOffset, posMaxBound]}
+          min={posSliderMin}
+          max={posSliderMax}
+          step={1}
+          onPointerDownCapture={(event) => {
+            onHoldPlayback();
+            draggingRef.current = "position";
+            computeShifted(boundedOffset);
+            if (event.button !== 0) return;
+            trackSliderPress(event, (fraction) => Math.round(clampNumber(
+              posSliderMin + fraction * (posSliderMax - posSliderMin), posMinBound, posMaxBound,
+            )), (value, released) => {
+              applyPositionStep(value, stateRef.current.positionBounds, released);
+            });
+          }}
+          onChange={(_, value) => {
+            onHoldPlayback();
+            draggingRef.current = "position";
+            const values = value as number[];
+            applyPositionStep(values[1], [values[0], values[2]], false);
+          }}
+          onChangeCommitted={(_, value) => {
+            const values = value as number[];
+            applyPositionStep(values[1], [values[0], values[2]], true);
+          }}
+          disableSwap
+          size="small"
+          sx={rangeSliderSx}
+          aria-label={`Oblique plane position ${boundedOffset} within ${posMinBound} to ${posMaxBound}`}
+          valueLabelDisplay="off"
+          valueLabelFormat={(value) => `${value as number}`}
+        />
+        <Typography sx={{ ...valueSx, color: textMutedColor, minWidth: 36, textAlign: "right", flexShrink: 0 }}>
+          {boundedOffset}
+        </Typography>
+      </Box>
+      <Box sx={{ display: "flex", alignItems: "center", gap: `${SPACING.SM}px`, minHeight: 14 }}>
+        <Typography
+          sx={{ ...controlLabelSx, color: textMutedColor, flexShrink: 0, minWidth: 42 }}
+          title="Plane center (row, col) in image px. Steady under rotation unless the cut is clamped at an image edge."
+        >
+          Center
+        </Typography>
+        <Typography sx={{ ...valueSx, color: textMutedColor, flexShrink: 0 }}>
+          {`(${Math.round(centerRow)}, ${Math.round(centerCol)})`}
+        </Typography>
+      </Box>
+    </>
+  );
+}));
 
 const controlLabel = { ...typography.label, ...typographyLabel };
 const clickableControlLabel = {
@@ -909,6 +1359,7 @@ function Show3DSlices() {
     // FFT moves to the CPU; without this they would keep submitting to a dead device and freeze.
     const stopWatchingLoss = onGPULost(() => {
       if (disposed) return;
+      disposeFftGpuEnginesRef.current();
       const lost = gpuCmapRef.current;
       gpuCmapRef.current = null;
       volUploadedKeyRef.current = null;
@@ -922,7 +1373,14 @@ function Show3DSlices() {
         setFftPath(fft.path);
       });
     });
-    return () => { disposed = true; stopWatchingLoss(); gpuCmapRef.current?.destroy(); gpuCmapRef.current = null; volUploadedKeyRef.current = null; };
+    return () => {
+      disposed = true;
+      stopWatchingLoss();
+      disposeFftGpuEnginesRef.current();
+      gpuCmapRef.current?.destroy();
+      gpuCmapRef.current = null;
+      volUploadedKeyRef.current = null;
+    };
   }, []);
 
   const canvasRefs = React.useRef<(HTMLCanvasElement | null)[]>([null, null]);
@@ -937,8 +1395,7 @@ function Show3DSlices() {
   const savedSliceZooms = AXES.map((_, i) => normalizeZoomState(viewState?.zooms?.[i], DEFAULT_ZOOM));
   const savedFftZooms = AXES.map((_, i) => normalizeZoomState(viewState?.fft_zooms?.[i], DEFAULT_FFT_ZOOM));
   const [fftZooms, setFftZooms] = React.useState<ZoomState[]>(() => savedFftZooms);
-  const [fftDragAxis, setFftDragAxis] = React.useState<number | null>(null);
-  const [fftDragStart, setFftDragStart] = React.useState<{ x: number; y: number; pX: number; pY: number } | null>(null);
+  const fftPanDragRef = React.useRef<{ axis: number; x: number; y: number; pX: number; pY: number } | null>(null);
 
   // FFT d-spacing measurement
   type FftClickInfo = {
@@ -948,10 +1405,65 @@ function Show3DSlices() {
   const [fftClickInfo, setFftClickInfo] = React.useState<FftClickInfo | null>(null);
   const fftClickStartRef = React.useRef<{ x: number; y: number; axis: number } | null>(null);
   const fftCanvasRefs = React.useRef<(HTMLCanvasElement | null)[]>([null, null]);
+  const fftGpuCanvasRefs = React.useRef<(HTMLCanvasElement | null)[]>([null, null]);
   const fftOverlayRefs = React.useRef<(HTMLCanvasElement | null)[]>([null, null]);
   const fftOffscreenRefs = React.useRef<(HTMLCanvasElement | null)[]>([null, null]);
   const fftImgDataRefs = React.useRef<(ImageData | null)[]>([null, null]);
   const fftMagCacheRefs = React.useRef<(Float32Array | null)[]>([null, null]);
+  const fftGpuEnginesRef = React.useRef<(GPUFftDisplayEngine | null)[]>([null, null]);
+  const fftGpuCtxRefs = React.useRef<(GPUCanvasContext | null)[]>([null, null]);
+  const fftGpuCtxCanvasRefs = React.useRef<(HTMLCanvasElement | null)[]>([null, null]);
+  const fftGpuCtxSizeRefs = React.useRef<({ w: number; h: number } | null)[]>([null, null]);
+  const fftGpuActiveRef = React.useRef<[boolean, boolean]>([false, false]);
+  const [fftGpuActive, setFftGpuActiveState] = React.useState<[boolean, boolean]>([false, false]);
+  const [fftGpuReadyVersion, setFftGpuReadyVersion] = React.useState(0);
+  const gpuFftComputedKeyRef = React.useRef<(string | null)[]>([null, null]);
+  const gpuFftRangeKeyRef = React.useRef<(string | null)[]>([null, null]);
+  const gpuFftRenderKeyRef = React.useRef<(string | null)[]>([null, null]);
+  const fftCaptionRefs = React.useRef<(HTMLElement | null)[]>([null, null]);
+  const drawFftOverlayRef = React.useRef<((axisFilter?: number) => void) | null>(null);
+  const setAxisFftGpuActive = React.useCallback((axis: number, active: boolean) => {
+    if (fftGpuActiveRef.current[axis] === active) return;
+    fftGpuActiveRef.current[axis] = active;
+    setFftGpuActiveState((prev) => {
+      if (prev[axis] === active) return prev;
+      const next: [boolean, boolean] = [prev[0], prev[1]];
+      next[axis] = active;
+      return next;
+    });
+  }, []);
+  const disposeFftGpuEngines = React.useCallback(() => {
+    for (let axis = 0; axis < 2; axis++) {
+      fftGpuEnginesRef.current[axis]?.dispose();
+      fftGpuEnginesRef.current[axis] = null;
+      fftGpuCtxRefs.current[axis] = null;
+      fftGpuCtxCanvasRefs.current[axis] = null;
+      fftGpuCtxSizeRefs.current[axis] = null;
+      gpuFftComputedKeyRef.current[axis] = null;
+      gpuFftRangeKeyRef.current[axis] = null;
+      gpuFftRenderKeyRef.current[axis] = null;
+    }
+    if (fftGpuActiveRef.current[0] || fftGpuActiveRef.current[1]) {
+      fftGpuActiveRef.current = [false, false];
+      setFftGpuActiveState([false, false]);
+    }
+  }, []);
+  const disposeFftGpuEnginesRef = React.useRef(disposeFftGpuEngines);
+  disposeFftGpuEnginesRef.current = disposeFftGpuEngines;
+  const ensureFftGpuContext = React.useCallback((axis: number, w: number, h: number): GPUCanvasContext | null => {
+    const engine = gpuCmapRef.current;
+    const canvas = fftGpuCanvasRefs.current[axis];
+    if (!engine || !canvas) return null;
+    const widthPx = Math.max(1, Math.round(w));
+    const heightPx = Math.max(1, Math.round(h));
+    const size = fftGpuCtxSizeRefs.current[axis];
+    if (!fftGpuCtxRefs.current[axis] || fftGpuCtxCanvasRefs.current[axis] !== canvas || !size || size.w !== widthPx || size.h !== heightPx) {
+      fftGpuCtxRefs.current[axis] = engine.configureCanvas(canvas, widthPx, heightPx);
+      fftGpuCtxCanvasRefs.current[axis] = canvas;
+      fftGpuCtxSizeRefs.current[axis] = { w: widthPx, h: heightPx };
+    }
+    return fftGpuCtxRefs.current[axis];
+  }, []);
   type FftResultCacheEntry = {
     mag: Float32Array;
     displayData: Float32Array;
@@ -987,19 +1499,18 @@ function Show3DSlices() {
   const [fftVersion, setFftVersion] = React.useState(0);
 
   const [zooms, setZooms] = React.useState<ZoomState[]>(() => savedSliceZooms);
-  const [dragAxis, setDragAxis] = React.useState<number | null>(null);
-  const [dragStart, setDragStart] = React.useState<{ x: number; y: number; pX: number; pY: number } | null>(null);
+  const slicePanDragRef = React.useRef<{ axis: number; x: number; y: number; pX: number; pY: number } | null>(null);
   // rAF bypass: keep live zoom in ref during drag, sync to React state on mouseup.
   // Only sync ref from state when NOT dragging - otherwise an unrelated re-render
   // (playback tick, cursor update) would clobber in-flight pan values.
   const liveZoomsRef = React.useRef<ZoomState[]>(savedSliceZooms);
   const liveZoomDirtyRef = React.useRef(false);
-  if (dragAxis === null && !liveZoomDirtyRef.current) liveZoomsRef.current = zooms;
+  if (slicePanDragRef.current === null && !liveZoomDirtyRef.current) liveZoomsRef.current = zooms;
   const zoomRafRef = React.useRef<number>(0);
   const zoomCommitTimeoutRef = React.useRef<number | null>(null);
   const liveFftZoomsRef = React.useRef<ZoomState[]>(savedFftZooms);
   const liveFftZoomDirtyRef = React.useRef(false);
-  if (fftDragAxis === null && !liveFftZoomDirtyRef.current) liveFftZoomsRef.current = fftZooms;
+  if (fftPanDragRef.current === null && !liveFftZoomDirtyRef.current) liveFftZoomsRef.current = fftZooms;
   const fftZoomRafRef = React.useRef<number>(0);
   const fftZoomCommitTimeoutRef = React.useRef<number | null>(null);
   React.useEffect(() => {
@@ -1108,7 +1619,6 @@ function Show3DSlices() {
   const [imageVminPct, setImageVminPct] = useModelState<number>("image_vmin_pct");
   const [imageVmaxPct, setImageVmaxPct] = useModelState<number>("image_vmax_pct");
   const manualImageRangeBeforeAutoRef = React.useRef<{ min: number; max: number } | null>(null);
-  const [imageHistogramData, setImageHistogramData] = React.useState<Float32Array | null>(null);
 
   const [opacityA, setOpacityA] = useModelState<number>("volume_opacity");
   const [slicePlaneOpacity, setSlicePlaneOpacity] = useModelState<number>("slice_plane_opacity");
@@ -1146,6 +1656,10 @@ function Show3DSlices() {
   const [localAlignmentStatus, setLocalAlignmentStatus] = React.useState("");
   const [liveRowShift, setLiveRowShift] = React.useState(rowShiftPxPerSlice || 0);
   const [liveColShift, setLiveColShift] = React.useState(colShiftPxPerSlice || 0);
+  const liveRowShiftRef = React.useRef(liveRowShift);
+  const liveColShiftRef = React.useRef(liveColShift);
+  liveRowShiftRef.current = liveRowShift;
+  liveColShiftRef.current = liveColShift;
   const pendingAlignmentRef = React.useRef<{ rowShift: number; colShift: number } | null>(null);
   const alignmentRafRef = React.useRef<number | null>(null);
   const alignmentPreviewRef = React.useRef<((rowShift: number, colShift: number) => void) | null>(null);
@@ -1191,12 +1705,27 @@ function Show3DSlices() {
     setLocalAlignmentStatus(sliceAlignmentStatus);
   }, [sliceAlignmentStatus]);
 
-  const [cursorInfo, setCursorInfo] = React.useState<{ row: number; col: number; value: number; view: string } | null>(null);
-  const [obliqueHoverTarget, setObliqueHoverTarget] = React.useState<"endpoint" | "line" | null>(null);
-  const cursorInfoRef = React.useRef<typeof cursorInfo>(null);
-  const pendingCursorInfoRef = React.useRef<typeof cursorInfo>(null);
+  type CursorReadout = { axis: number; row: number; col: number; value: number };
+  const cursorBoxRefs = React.useRef<(HTMLDivElement | null)[]>([null, null]);
+  const cursorTextRefs = React.useRef<(HTMLElement | null)[]>([null, null]);
+  const obliqueHoverTargetRef = React.useRef<"endpoint" | "line" | null>(null);
+  const cursorInfoRef = React.useRef<CursorReadout | null>(null);
+  const pendingCursorInfoRef = React.useRef<CursorReadout | null>(null);
   const cursorRafRef = React.useRef<number | null>(null);
-  const setCursorInfoThrottled = (next: typeof cursorInfo) => {
+  const renderCursorDom = (next: CursorReadout | null) => {
+    for (let a = 0; a < 2; a++) {
+      const box = cursorBoxRefs.current[a];
+      const txt = cursorTextRefs.current[a];
+      if (!box || !txt) continue;
+      if (next && next.axis === a) {
+        box.style.display = "block";
+        txt.textContent = `(${next.row}, ${next.col}) ${formatNumber(next.value)}`;
+      } else {
+        box.style.display = "none";
+      }
+    }
+  };
+  const setCursorInfoThrottled = (next: CursorReadout | null) => {
     pendingCursorInfoRef.current = next;
     if (cursorRafRef.current != null) return;
     cursorRafRef.current = requestAnimationFrame(() => {
@@ -1204,10 +1733,10 @@ function Show3DSlices() {
       const pending = pendingCursorInfoRef.current;
       const prev = cursorInfoRef.current;
       const same = prev === pending || (!!prev && !!pending &&
-        prev.row === pending.row && prev.col === pending.col && prev.view === pending.view && prev.value === pending.value);
+        prev.axis === pending.axis && prev.row === pending.row && prev.col === pending.col && prev.value === pending.value);
       if (!same) {
         cursorInfoRef.current = pending;
-        setCursorInfo(pending);
+        renderCursorDom(pending);
       }
     });
   };
@@ -1243,7 +1772,8 @@ function Show3DSlices() {
   React.useEffect(() => {
     if (cursorInfoRef.current !== null) {
       cursorInfoRef.current = null;
-      setCursorInfo(null);
+      pendingCursorInfoRef.current = null;
+      renderCursorDom(null);
     }
   }, [safeActivePanel]);
   const obliqueSegment = React.useMemo(() => {
@@ -1438,11 +1968,14 @@ function Show3DSlices() {
       const pending = pendingAlignmentRef.current;
       pendingAlignmentRef.current = null;
       if (!pending) return;
+      liveRowShiftRef.current = pending.rowShift;
+      liveColShiftRef.current = pending.colShift;
       React.startTransition(() => {
         setLiveRowShift(pending.rowShift);
         setLiveColShift(pending.colShift);
       });
       alignmentPreviewRef.current?.(pending.rowShift, pending.colShift);
+      scheduleLiveFftRef.current([0, 1], { shift: pending });
     });
   }, [setSliceAlignment, setSliceAlignmentCached]);
   const resetSliceAlignment = () => {
@@ -1457,6 +1990,8 @@ function Show3DSlices() {
       setLocalAlignmentStatus("");
       return;
     }
+    liveRowShiftRef.current = 0;
+    liveColShiftRef.current = 0;
     setLiveRowShift(0);
     setLiveColShift(0);
     alignmentPreviewRef.current?.(0, 0);
@@ -1493,11 +2028,92 @@ function Show3DSlices() {
   );
   type LiveFftSegment = { start: ImagePoint; stop: ImagePoint };
   const liveFftSchedulerRef = React.useRef<{
-    pending: { axes: number[]; sliceIndex: number; segment: LiveFftSegment } | null;
+    pending: { axes: number[]; sliceIndex: number; segment: LiveFftSegment; shift: DepthShift } | null;
     inFlight: boolean;
     timer: number | null;
     lastStartMs: number;
   }>({ pending: null, inFlight: false, timer: null, lastStartMs: 0 });
+  const currentAlignShift = React.useCallback((): DepthShift => (
+    alignmentActive ? { rowShift: liveRowShiftRef.current, colShift: liveColShiftRef.current } : { rowShift: 0, colShift: 0 }
+  ), [alignmentActive]);
+  const canvasSizesRef = React.useRef<{ w: number; h: number; displayH: number; scaleX: number; scaleY: number }[]>([]);
+  const fftDisplayParamsRef = React.useRef({
+    fftWindow, fftLogScale, fftAuto, smooth, fftColormap,
+  });
+  fftDisplayParamsRef.current = { fftWindow, fftLogScale, fftAuto, smooth, fftColormap };
+  const buildFftDisplayOpts = React.useCallback((
+    view: ZoomState,
+    canvasW: number,
+    canvasH: number,
+  ): Omit<FftDisplayOptions, "srcWidth" | "srcHeight" | "fftWidth" | "fftHeight"> => {
+    const p = fftDisplayParamsRef.current;
+    // GPUFftDisplayEngine interprets (pan_x, pan_y) as the screen coordinate of
+    // image (0, 0), whereas Show3DSlices stores pan relative to canvas center.
+    return {
+      canvasW,
+      canvasH,
+      hannWindow: Boolean(p.fftWindow),
+      logScale: Boolean(p.fftLogScale),
+      autoContrast: Boolean(p.fftAuto),
+      dcMaskRadius: 1,
+      smooth: Boolean(p.smooth),
+      bgRgb: 0,
+      zoom: view.zoom,
+      panX: canvasW * 0.5 * (1 - view.zoom) + view.panX,
+      panY: canvasH * 0.5 * (1 - view.zoom) + view.panY,
+      vminPct: 0,
+      vmaxPct: 100,
+      lutName: p.fftColormap,
+      lut: COLORMAPS[p.fftColormap] || COLORMAPS.inferno,
+    };
+  }, []);
+  const runAxisFftGpu = (
+    axis: number,
+    sliceIndexValue: number,
+    segment: LiveFftSegment,
+    shift: DepthShift,
+  ): "ok" | "skip" | "unavailable" => {
+    const fftEngine = fftGpuEnginesRef.current[axis];
+    if (!showFft || !panelFloats || panelFloats.length === 0 || !fftEngine || !fftEngine.isReady()) return "unavailable";
+    const [sliceH, sliceW] = axis === 0 ? [numRows, numCols] : [numSlices, segmentWidth(segment.start, segment.stop)];
+    if (sliceW < 2 || sliceH < 2) return "unavailable";
+    const cs = canvasSizesRef.current[axis];
+    if (!cs) return "unavailable";
+    const gpuCtx = ensureFftGpuContext(axis, cs.w, cs.h);
+    if (!gpuCtx) return "unavailable";
+    const p = fftDisplayParamsRef.current;
+    const view = liveFftZoomsRef.current[axis];
+    const opts = buildFftDisplayOpts(view, cs.w, cs.h);
+    const geometry = axis === 0
+      ? `slice=${Math.round(sliceIndexValue)}`
+      : `line=${segment.start.col.toFixed(2)},${segment.start.row.toFixed(2)}:${segment.stop.col.toFixed(2)},${segment.stop.row.toFixed(2)}`;
+    const computedKey = `${fftDataTokenRef.current}|${axis}|${geometry}|${sliceW}x${sliceH}|w=${p.fftWindow ? 1 : 0}|a=${shift.rowShift.toFixed(4)},${shift.colShift.toFixed(4)}`;
+    const rangeKey = `log=${p.fftLogScale ? 1 : 0}|auto=${p.fftAuto ? 1 : 0}`;
+    const renderKey = `cmap=${p.fftColormap}|s=${p.smooth ? 1 : 0}|${cs.w}x${cs.h}|z=${view.zoom.toFixed(6)},${view.panX.toFixed(3)},${view.panY.toFixed(3)}`;
+    if (fftGpuActiveRef.current[axis] && gpuFftComputedKeyRef.current[axis] === computedKey) {
+      if (gpuFftRangeKeyRef.current[axis] === rangeKey) {
+        if (gpuFftRenderKeyRef.current[axis] === renderKey) return "skip";
+        if (!fftEngine.renderOnly(gpuCtx, opts, false)) return "unavailable";
+        gpuFftRenderKeyRef.current[axis] = renderKey;
+        return "ok";
+      }
+      if (!fftEngine.renderOnly(gpuCtx, opts, true)) return "unavailable";
+      gpuFftRangeKeyRef.current[axis] = rangeKey;
+      gpuFftRenderKeyRef.current[axis] = renderKey;
+      return "ok";
+    }
+    const extracted = axis === 0
+      ? extractTopSlice(panelFloats, numCols, numRows, numSlices, sliceIndexValue, shift)
+      : extractOblique(panelFloats, numCols, numRows, numSlices, segment.start, segment.stop, shift);
+    const dims = fftEngine.computeAndRender(gpuCtx, extracted, sliceW, sliceH, opts);
+    if (!dims) return "unavailable";
+    fftMagCacheRefs.current[axis] = null;
+    gpuFftComputedKeyRef.current[axis] = computedKey;
+    gpuFftRangeKeyRef.current[axis] = rangeKey;
+    gpuFftRenderKeyRef.current[axis] = renderKey;
+    setAxisFftGpuActive(axis, true);
+    return "ok";
+  };
 
   const makeFftResultCacheKey = (
     axis: number,
@@ -1505,6 +2121,7 @@ function Show3DSlices() {
     segment: LiveFftSegment,
     sliceW: number,
     sliceH: number,
+    shift: DepthShift,
   ) => {
     const geometry = axis === 0
       ? `slice=${Math.round(sliceIndexValue)}`
@@ -1514,6 +2131,7 @@ function Show3DSlices() {
       `axis=${axis}`,
       geometry,
       `dims=${sliceW}x${sliceH}`,
+      `align=${shift.rowShift.toFixed(4)},${shift.colShift.toFixed(4)}`,
       `window=${fftWindow ? 1 : 0}`,
       `log=${fftLogScale ? 1 : 0}`,
       `auto=${fftAuto ? 1 : 0}`,
@@ -1624,10 +2242,24 @@ function Show3DSlices() {
     axis: number,
     sliceIndexValue: number,
     segment: LiveFftSegment,
+    shift: DepthShift,
   ): Promise<boolean> => {
     if (!showFft || !panelFloats || panelFloats.length === 0) return false;
+    if (fftPath !== "CPU") {
+      const gpuStatus = runAxisFftGpu(axis, sliceIndexValue, segment, shift);
+      if (gpuStatus !== "unavailable") {
+        if (gpuStatus === "ok") {
+          drawFftOverlayRef.current?.(axis);
+          if (axis === 1 && fftCaptionRefs.current[1]) {
+            fftCaptionRefs.current[1].textContent = `FFT oblique ${liveObliqueRef.current.angleDeg.toFixed(1)}°`;
+          }
+        }
+        return false;
+      }
+    }
+    setAxisFftGpuActive(axis, false);
     const [sliceH, sliceW] = axis === 0 ? [numRows, numCols] : [numSlices, segmentWidth(segment.start, segment.stop)];
-    const cacheKey = makeFftResultCacheKey(axis, sliceIndexValue, segment, sliceW, sliceH);
+    const cacheKey = makeFftResultCacheKey(axis, sliceIndexValue, segment, sliceW, sliceH, shift);
     const cached = fftResultCacheRef.current.get(cacheKey);
     if (cached) {
       cached.lastUsed = ++fftResultCacheSeqRef.current;
@@ -1640,8 +2272,8 @@ function Show3DSlices() {
       );
     }
     const extracted = axis === 0
-      ? extractTopSlice(panelFloats, numCols, numRows, numSlices, sliceIndexValue)
-      : extractOblique(panelFloats, numCols, numRows, numSlices, segment.start, segment.stop);
+      ? extractTopSlice(panelFloats, numCols, numRows, numSlices, sliceIndexValue, shift)
+      : extractOblique(panelFloats, numCols, numRows, numSlices, segment.start, segment.stop, shift);
     const data = fftWindow ? new Float32Array(extracted) : extracted;
     if (fftWindow) applyHannWindow2D(data, sliceW, sliceH);
     const paddedW = nextPow2(sliceW);
@@ -1676,7 +2308,7 @@ function Show3DSlices() {
     state.pending = null;
     state.inFlight = true;
     state.lastStartMs = now;
-    Promise.all(pending.axes.map(axis => computeLiveFftAxis(axis, pending.sliceIndex, pending.segment)))
+    Promise.all(pending.axes.map(axis => computeLiveFftAxis(axis, pending.sliceIndex, pending.segment, pending.shift)))
       .then(results => {
         if (results.some(Boolean)) setFftVersion((version) => version + 1);
       })
@@ -1688,7 +2320,7 @@ function Show3DSlices() {
 
   const scheduleLiveFft = (
     axes: number[],
-    options: { sliceIndex?: number; segment?: LiveFftSegment } = {},
+    options: { sliceIndex?: number; segment?: LiveFftSegment; shift?: DepthShift } = {},
   ) => {
     if (!showFft || !panelFloats || panelFloats.length === 0) return;
     const state = liveFftSchedulerRef.current;
@@ -1697,11 +2329,14 @@ function Show3DSlices() {
     if (mergedAxes.length === 0) return;
     state.pending = {
       axes: mergedAxes,
-      sliceIndex: options.sliceIndex ?? sliceIndex,
+      sliceIndex: options.sliceIndex ?? liveSliderRef.current[0],
       segment: options.segment ?? { start: { ...obliqueSegment.start }, stop: { ...obliqueSegment.stop } },
+      shift: options.shift ?? currentAlignShift(),
     };
     if (!state.inFlight && state.timer == null) runLiveFftScheduler();
   };
+  const scheduleLiveFftRef = React.useRef(scheduleLiveFft);
+  scheduleLiveFftRef.current = scheduleLiveFft;
 
   React.useEffect(() => () => {
     const state = liveFftSchedulerRef.current;
@@ -1719,6 +2354,9 @@ function Show3DSlices() {
     fftOffscreenRefs.current = [null, null];
     fftImgDataRefs.current = [null, null];
     fftMagCacheRefs.current = [null, null];
+    gpuFftComputedKeyRef.current = [null, null];
+    gpuFftRangeKeyRef.current = [null, null];
+    gpuFftRenderKeyRef.current = [null, null];
     liveFftSchedulerRef.current.pending = null;
     volUploadedKeyRef.current = null;
     gpuVolReadyRef.current = false;
@@ -1738,6 +2376,7 @@ function Show3DSlices() {
     const displayH = isDepth ? Math.min(target, Math.round(raster.h * Math.max(1, sliceStretch))) : raster.h;
     return { ...raster, displayH };
   }), [sliceDims, sideCanvasTarget, canvasTarget, sliceStretch]);
+  canvasSizesRef.current = canvasSizes;
   const dataPointToCanvas = React.useCallback((axis: number, col: number, row: number): { x: number; y: number } => {
     const { w: canvasW, h: canvasH, displayH, scaleX, scaleY } = canvasSizes[axis];
     const stretchY = displayH / canvasH;
@@ -1783,17 +2422,23 @@ function Show3DSlices() {
   }, [panelFloats, showFft, webgpuSupported]);
 
   const histogramSample = React.useMemo(() => makeHistogramSample(panelFloats), [panelFloats]);
-  const displayHistogramSample = React.useMemo(
-    () => transformDisplaySample(histogramSample, logScale, false),
-    [histogramSample, logScale],
-  );
-
-  // Compute UI histogram and auto-contrast from a deterministic sample. The
-  // rendered slice pixels still come from the exact full-resolution GPU volume.
-  React.useEffect(() => {
-    if (!displayHistogramSample || displayHistogramSample.length === 0) return;
-    setImageHistogramData(displayHistogramSample);
-  }, [displayHistogramSample]);
+  const histCacheRef = React.useRef<{ data: VolumeArray | null; linear: CachedHistStats | null; log: CachedHistStats | null }>({
+    data: null,
+    linear: null,
+    log: null,
+  });
+  const currentHistStats = React.useMemo(() => {
+    if (!histogramSample || histogramSample.length === 0) return null;
+    if (histCacheRef.current.data !== panelFloats) {
+      histCacheRef.current = { data: panelFloats, linear: null, log: null };
+    }
+    if (!logScale) {
+      histCacheRef.current.linear ??= buildHistogramStats(histogramSample);
+      return histCacheRef.current.linear;
+    }
+    histCacheRef.current.log ??= buildHistogramStats(applyLogScale(histogramSample));
+    return histCacheRef.current.log;
+  }, [histogramSample, logScale, panelFloats]);
 
   const displayDataRange = React.useMemo(() => {
     return resolveDisplayBounds(
@@ -1808,14 +2453,43 @@ function Show3DSlices() {
   // percentiles, so it is only active while both limits are unset.
   const hasExplicitLimits = traitVmin != null || traitVmax != null;
   const autoActive = autoContrast && !hasExplicitLimits;
+  const [initialAutoSignature] = React.useState(() =>
+    autoActive && (imageVminPct !== 0 || imageVmaxPct !== 100) && currentHistStats
+      ? { stats: currentHistStats, min: displayDataRange.min, max: displayDataRange.max }
+      : null,
+  );
+  const keepRestoredAutoRef = React.useRef(initialAutoSignature !== null);
+  const autoSnapWindow = React.useMemo(() => {
+    if (!autoActive || !currentHistStats) return null;
+    if (
+      keepRestoredAutoRef.current &&
+      initialAutoSignature &&
+      initialAutoSignature.stats === currentHistStats &&
+      initialAutoSignature.min === displayDataRange.min &&
+      initialAutoSignature.max === displayDataRange.max
+    ) {
+      return null;
+    }
+    const span = displayDataRange.max - displayDataRange.min;
+    if (!(span > 0)) return null;
+    const { vmin: pmin, vmax: pmax } = currentHistStats.p2_98;
+    return {
+      vminPct: Math.max(0, Math.min(100, ((pmin - displayDataRange.min) / span) * 100)),
+      vmaxPct: Math.max(0, Math.min(100, ((pmax - displayDataRange.min) / span) * 100)),
+    };
+  }, [autoActive, currentHistStats, displayDataRange, initialAutoSignature]);
+  const effectiveImageVminPct = autoSnapWindow ? autoSnapWindow.vminPct : imageVminPct;
+  const effectiveImageVmaxPct = autoSnapWindow ? autoSnapWindow.vmaxPct : imageVmaxPct;
 
   const handleAutoContrastChange = (on: boolean) => {
     if (on) {
       manualImageRangeBeforeAutoRef.current = { min: imageVminPct, max: imageVmaxPct };
+    } else {
+      keepRestoredAutoRef.current = false;
     }
     setAutoContrast(on);
-    if (on && imageHistogramData) {
-      const { vmin: pmin, vmax: pmax } = percentileClip(imageHistogramData, 2, 98);
+    if (on && currentHistStats) {
+      const { vmin: pmin, vmax: pmax } = currentHistStats.p2_98;
       const span = displayDataRange.max - displayDataRange.min;
       if (span > 0) {
         setImageVminPct(Math.max(0, Math.min(100, ((pmin - displayDataRange.min) / span) * 100)));
@@ -1834,27 +2508,17 @@ function Show3DSlices() {
     }
   };
 
-  // Auto owns the sliders while it is on (a histogram drag turns it off): snap
-  // them to the 2/98 percentiles of the displayed values whenever those change,
-  // e.g. after a log toggle, so every slice keeps the volume's own window.
-  // Percentiles restored from Python at mount (not 0/100) are kept until then.
-  const autoSnapInputsRef = React.useRef<{ sample: Float32Array; range: { min: number; max: number } } | null>(null);
+  // Auto owns the sliders while it is on (a histogram drag turns it off): sync
+  // the synchronously computed 2/98 percentiles to model traits whenever inputs change.
   React.useEffect(() => {
-    if (!autoActive || !displayHistogramSample) {
-      autoSnapInputsRef.current = null;
+    if (!autoSnapWindow) {
+      if (!autoActive) keepRestoredAutoRef.current = false;
       return;
     }
-    const last = autoSnapInputsRef.current;
-    autoSnapInputsRef.current = { sample: displayHistogramSample, range: displayDataRange };
-    if (!last && (imageVminPct !== 0 || imageVmaxPct !== 100)) return;
-    if (last && last.sample === displayHistogramSample && last.range === displayDataRange) return;
-    const { vmin: pmin, vmax: pmax } = percentileClip(displayHistogramSample, 2, 98);
-    const span = displayDataRange.max - displayDataRange.min;
-    if (span > 0) {
-      setImageVminPct(Math.max(0, Math.min(100, ((pmin - displayDataRange.min) / span) * 100)));
-      setImageVmaxPct(Math.max(0, Math.min(100, ((pmax - displayDataRange.min) / span) * 100)));
-    }
-  }, [autoActive, displayHistogramSample, displayDataRange]);
+    keepRestoredAutoRef.current = false;
+    if (imageVminPct !== autoSnapWindow.vminPct) setImageVminPct(autoSnapWindow.vminPct);
+    if (imageVmaxPct !== autoSnapWindow.vmaxPct) setImageVmaxPct(autoSnapWindow.vmaxPct);
+  }, [autoActive, autoSnapWindow, imageVminPct, imageVmaxPct, setImageVminPct, setImageVmaxPct]);
 
   React.useEffect(() => {
     bounceDirRef.current = reverse ? -1 : 1;
@@ -1911,21 +2575,24 @@ function Show3DSlices() {
     renderer.uploadColormap(flip ? reverseLut(lut) : lut);
   }, [cmap, rendererReady, flip]);
 
-  // Map slider %s + optional traitVmin/Vmax to the texture's [0,1] normalized space.
-  // The 3D context texture is uploaded from raw data only once; log/flip are
-  // hot display toggles handled by the exact slice shader and LUT reversal, not
-  // by re-uploading a transformed volume.
-  const volumeTextureRangeForPercent = (minPct: number, maxPct: number) => {
-    const span = imageDataRange.max - imageDataRange.min;
-    if (span <= 0) return { vmin: 0, vmax: 1 };
-    const subMinData = imageDataRange.min + span * (minPct / 100);
-    const subMaxData = imageDataRange.min + span * (maxPct / 100);
-    const subMin = (subMinData - imageDataRange.min) / span;
-    const subMax = (subMaxData - imageDataRange.min) / span;
-    return { vmin: subMin, vmax: subMax };
-  };
+  // Map slider %s + optional traitVmin/Vmax to the volume texture's [0,1] display space
+  // (using signedLog1p bounds when logScale is active, matching the 2D slice shaders).
+  const displayRangeRef = React.useRef({ imageDataRange, displayDataRange, logScale });
+  displayRangeRef.current = { imageDataRange, displayDataRange, logScale };
+  const volumeTextureRangeForPercent = React.useCallback((minPct: number, maxPct: number) => {
+    const { imageDataRange: rawRange, displayDataRange: dispRange, logScale: isLog } = displayRangeRef.current;
+    const rawMin = isLog ? signedLog1p(rawRange.min) : rawRange.min;
+    const rawMax = isLog ? signedLog1p(rawRange.max) : rawRange.max;
+    const rawSpan = rawMax - rawMin;
+    if (rawSpan <= 0) return { vmin: 0, vmax: 1 };
+    const { vmin: winMin, vmax: winMax } = volumeDisplayWindow(dispRange, minPct, maxPct, false);
+    return {
+      vmin: (winMin - rawMin) / rawSpan,
+      vmax: (winMax - rawMin) / rawSpan,
+    };
+  }, []);
   const contrastPreviewRef = React.useRef<[number, number] | null>(null);
-  const volTexRange = volumeTextureRangeForPercent(imageVminPct, imageVmaxPct);
+  const volTexRange = volumeTextureRangeForPercent(effectiveImageVminPct, effectiveImageVmaxPct);
   // Keep live slice positions separate from committed model traits. Slider drag
   // updates these refs every frame; model traits sync only on release.
   const liveSliceParamsRef = React.useRef({ colIndex, rowIndex, sliceIndex });
@@ -1940,6 +2607,57 @@ function Show3DSlices() {
     committedSliceParamsRef.current = next;
     liveSliceParamsRef.current = next;
   }
+  const topSliceControlRef = React.useRef<TopSliceControlHandle | null>(null);
+  const obliqueControlsRef = React.useRef<ObliqueControlsHandle | null>(null);
+  const liveObliqueRef = React.useRef<{
+    angleDeg: number;
+    start: ImagePoint;
+    stop: ImagePoint;
+    explicit: boolean;
+    offset: number | null;
+  }>({
+    angleDeg: obliqueAngle,
+    start: obliqueSegment.start,
+    stop: obliqueSegment.stop,
+    explicit: obliqueSegment.explicit,
+    offset: null,
+  });
+  const liveObliqueDirtyRef = React.useRef(false);
+  const obliqueDragRafRef = React.useRef<number | null>(null);
+  const committedObliqueRef = React.useRef({
+    angleDeg: obliqueAngle,
+    startCol: obliqueSegment.start.col,
+    startRow: obliqueSegment.start.row,
+    stopCol: obliqueSegment.stop.col,
+    stopRow: obliqueSegment.stop.row,
+    explicit: obliqueSegment.explicit,
+  });
+  if (
+    !liveObliqueDirtyRef.current && (
+      committedObliqueRef.current.angleDeg !== obliqueAngle ||
+      committedObliqueRef.current.startCol !== obliqueSegment.start.col ||
+      committedObliqueRef.current.startRow !== obliqueSegment.start.row ||
+      committedObliqueRef.current.stopCol !== obliqueSegment.stop.col ||
+      committedObliqueRef.current.stopRow !== obliqueSegment.stop.row ||
+      committedObliqueRef.current.explicit !== obliqueSegment.explicit
+    )
+  ) {
+    committedObliqueRef.current = {
+      angleDeg: obliqueAngle,
+      startCol: obliqueSegment.start.col,
+      startRow: obliqueSegment.start.row,
+      stopCol: obliqueSegment.stop.col,
+      stopRow: obliqueSegment.stop.row,
+      explicit: obliqueSegment.explicit,
+    };
+    liveObliqueRef.current = {
+      angleDeg: obliqueAngle,
+      start: obliqueSegment.start,
+      stop: obliqueSegment.stop,
+      explicit: obliqueSegment.explicit,
+      offset: null,
+    };
+  }
 
   // Keep render params in ref for direct rAF rendering (bypasses React during drag)
   const volumeRenderParams = {
@@ -1952,6 +2670,7 @@ function Show3DSlices() {
     obliqueEndRow: obliqueSegment.stop.row,
     rowShiftPxPerSlice: gpuSliceParams.rowShift,
     colShiftPxPerSlice: gpuSliceParams.colShift,
+    logScale,
     vmin: volTexRange.vmin, vmax: volTexRange.vmax,
   };
   const volumeRenderParamsRef = React.useRef(volumeRenderParams);
@@ -1974,7 +2693,7 @@ function Show3DSlices() {
     const renderer = volumeRendererRef.current;
     if (!renderer || !panelFloats || panelFloats.length === 0) return;
     renderer.render(volumeRenderParamsRef.current, camera, bgColorRef.current, { sliceStretch, orthographic });
-  }, [panelFloats, colIndex, rowIndex, sliceIndex, obliqueAngle, obliqueSegment, numCols, numRows, numSlices, cmap, camera, volumeCanvasSize, themeColors.bg, slicePlaneMask, slicePlaneOpacity, volumeDrag, rendererReady, volTexRange.vmin, volTexRange.vmax, opacityA, sliceStretch, orthographic, flip, gpuSliceParams]);
+  }, [panelFloats, colIndex, rowIndex, sliceIndex, obliqueAngle, obliqueSegment, numCols, numRows, numSlices, cmap, camera, volumeCanvasSize, themeColors.bg, slicePlaneMask, slicePlaneOpacity, volumeDrag, rendererReady, volTexRange.vmin, volTexRange.vmax, opacityA, sliceStretch, orthographic, flip, logScale, traitVmin, traitVmax, gpuSliceParams]);
 
   // First-frame paint guard: the very first synchronous render after the renderer
   // mounts can land before the canvas swapchain is ready (flush race) and commit a
@@ -2097,42 +2816,6 @@ function Show3DSlices() {
     volumeRenderParamsRef.current = {
       ...volumeRenderParamsRef.current,
       slicePlaneMask: nextMask,
-    };
-    const renderer = volumeRendererRef.current;
-    if (renderer && panelFloats && panelFloats.length > 0) {
-      renderer.render(volumeRenderParamsRef.current, liveCameraRef.current, bgColorRef.current, { sliceStretch: sliceStretchRef.current, orthographic });
-    }
-  };
-
-  // Rotate the cut to `nextAngle` about its centre, keeping its length inside the image.
-  const applyObliqueAngle = (nextAngle: number) => {
-    const center = {
-      row: (obliqueSegment.start.row + obliqueSegment.stop.row) / 2,
-      col: (obliqueSegment.start.col + obliqueSegment.stop.col) / 2,
-    };
-    const length = Math.max(1, Math.hypot(
-      obliqueSegment.stop.col - obliqueSegment.start.col,
-      obliqueSegment.stop.row - obliqueSegment.start.row,
-    ));
-    const theta = (nextAngle * Math.PI) / 180;
-    const halfColSpan = Math.cos(theta) * length / 2;
-    const halfRowSpan = Math.sin(theta) * length / 2;
-    const start = clampPointToImage({ row: center.row - halfRowSpan, col: center.col - halfColSpan }, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
-    const stop = clampPointToImage({ row: center.row + halfRowSpan, col: center.col + halfColSpan }, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
-    setObliqueAngle(nextAngle);
-    setObliqueProfileLine(profileLinePayload(start, stop));
-    setObliquePositionBounds(null);
-    // Pass the freshly computed segment: the `obliqueSegment` default is a
-    // trait-derived memo that still holds the pre-drag geometry on this tick.
-    updateObliqueCenter((start.col + stop.col) / 2, (start.row + stop.row) / 2, nextAngle, { start, stop });
-    scheduleLiveFft([1], { segment: { start, stop } });
-    volumeRenderParamsRef.current = {
-      ...volumeRenderParamsRef.current,
-      obliqueAngleDeg: nextAngle,
-      obliqueStartCol: start.col,
-      obliqueStartRow: start.row,
-      obliqueEndCol: stop.col,
-      obliqueEndRow: stop.row,
     };
     const renderer = volumeRendererRef.current;
     if (renderer && panelFloats && panelFloats.length > 0) {
@@ -2328,16 +3011,18 @@ function Show3DSlices() {
     const alignStartRow = gpuSliceParams.segment.start.row;
     const alignStopCol = gpuSliceParams.segment.stop.col;
     const alignStopRow = gpuSliceParams.segment.stop.row;
-    const globalChanged = panelFloats !== prev.panelFloats || cmap !== prev.cmap ||
+    const sharedChanged = panelFloats !== prev.panelFloats || cmap !== prev.cmap ||
       logScale !== prev.logScale ||
-      imageVminPct !== prev.imageVminPct || imageVmaxPct !== prev.imageVmaxPct ||
+      effectiveImageVminPct !== prev.imageVminPct || effectiveImageVmaxPct !== prev.imageVmaxPct ||
       displayDataRange.min !== prev.imageRangeMin || displayDataRange.max !== prev.imageRangeMax ||
       traitVmin !== prev.traitVmin || traitVmax !== prev.traitVmax ||
       flip !== prev.flip ||
       alignRowShift !== prev.alignRowShift || alignColShift !== prev.alignColShift ||
-      alignStartCol !== prev.alignStartCol || alignStartRow !== prev.alignStartRow ||
-      alignStopCol !== prev.alignStopCol || alignStopRow !== prev.alignStopRow ||
       numCols !== prev.numCols || numRows !== prev.numRows || numSlices !== prev.numSlices;
+    const topChanged = sharedChanged || sliceIndex !== prev.sliceIndex;
+    const sideChanged = sharedChanged ||
+      alignStartCol !== prev.alignStartCol || alignStartRow !== prev.alignStartRow ||
+      alignStopCol !== prev.alignStopCol || alignStopRow !== prev.alignStopRow;
 
     const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
     const shift = { rowShift: alignRowShift, colShift: alignColShift };
@@ -2361,9 +3046,10 @@ function Show3DSlices() {
     }
     const backendChanged = gpuVolReadyRef.current !== gpuVolReady;
     gpuVolReadyRef.current = gpuVolReady;
-    const { vmin, vmax } = volumeDisplayWindow(displayDataRange, imageVminPct, imageVmaxPct, flip);
+    const { vmin, vmax } = volumeDisplayWindow(displayDataRange, effectiveImageVminPct, effectiveImageVmaxPct, flip);
     for (let axis = 0; axis < sliceDims.length; axis++) {
-      if (axis === 0 && !globalChanged && !backendChanged && sliceIndex === prev.sliceIndex) continue;
+      if (axis === 0 && !topChanged && !backendChanged) continue;
+      if (axis === 1 && !sideChanged && !backendChanged) continue;
       const [sliceH, sliceW] = sliceDims[axis];
       if (gpuVolReady && engine) {
         // Always cache the native slice raster. The displayed panel may be
@@ -2404,18 +3090,23 @@ function Show3DSlices() {
         sliceOffscreenRefs.current[axis] = renderToOffscreen(processed, sliceW, sliceH, lut, vmin, vmax);
       }
     }
-    prevCacheRef.current = { sliceIndex, cmap, logScale, imageVminPct, imageVmaxPct, imageRangeMin: displayDataRange.min, imageRangeMax: displayDataRange.max, panelFloats, numCols, numRows, numSlices, traitVmin, traitVmax, flip, alignRowShift, alignColShift, alignStartCol, alignStartRow, alignStopCol, alignStopRow };
-  }, [panelFloats, colIndex, rowIndex, sliceIndex, obliqueAngle, obliqueSegment, numCols, numRows, numSlices, cmap, logScale, sliceDims, imageVminPct, imageVmaxPct, displayDataRange, traitVmin, traitVmax, flip, cmapReady, gpuSliceParams]);
+    prevCacheRef.current = { sliceIndex, cmap, logScale, imageVminPct: effectiveImageVminPct, imageVmaxPct: effectiveImageVmaxPct, imageRangeMin: displayDataRange.min, imageRangeMax: displayDataRange.max, panelFloats, numCols, numRows, numSlices, traitVmin, traitVmax, flip, alignRowShift, alignColShift, alignStartCol, alignStartRow, alignStopCol, alignStopRow };
+  }, [panelFloats, sliceIndex, obliqueSegment, numCols, numRows, numSlices, cmap, logScale, sliceDims, effectiveImageVminPct, effectiveImageVmaxPct, displayDataRange, traitVmin, traitVmax, flip, cmapReady, gpuSliceParams]);
 
   // Snapshot of everything direct-paint needs, refreshed every render so the
   // slider handler (which fires faster than React commits) reads current values.
   React.useEffect(() => {
     paintParamsRef.current = {
       cmap, logScale, flip,
-      imageVminPct: contrastPreviewRef.current?.[0] ?? imageVminPct,
-      imageVmaxPct: contrastPreviewRef.current?.[1] ?? imageVmaxPct,
+      imageVminPct: contrastPreviewRef.current?.[0] ?? effectiveImageVminPct,
+      imageVmaxPct: contrastPreviewRef.current?.[1] ?? effectiveImageVmaxPct,
       imageDataRange: displayDataRange,
-      traitVmin, traitVmax, canvasSizes, smooth, alignment: gpuSliceParams,
+      traitVmin, traitVmax, canvasSizes, smooth,
+      alignment: {
+        rowShift: gpuSliceParams.rowShift,
+        colShift: gpuSliceParams.colShift,
+        segment: { start: liveObliqueRef.current.start, stop: liveObliqueRef.current.stop },
+      },
     };
   });
 
@@ -2548,20 +3239,24 @@ function Show3DSlices() {
     // the visible canvases keep the previous alignment. So does cmapReady: once
     // the GPU engine is ready the offscreens are drawn again on it, and without a
     // blit the panels kept the first (canvas path) paint until a page switch.
-  }, [panelFloats, colIndex, rowIndex, sliceIndex, obliqueAngle, numCols, numRows, numSlices, cmap, logScale, autoContrast, zooms, sliceDims, canvasSizes, imageVminPct, imageVmaxPct, smooth, flip, gpuSliceParams, cmapReady]);
+  }, [panelFloats, colIndex, rowIndex, sliceIndex, obliqueAngle, numCols, numRows, numSlices, cmap, logScale, autoContrast, zooms, sliceDims, canvasSizes, effectiveImageVminPct, effectiveImageVmaxPct, smooth, flip, gpuSliceParams, cmapReady]);
 
   // -------------------------------------------------------------------------
   // Render crosshair lines for the orthogonal slice intersections.
   // -------------------------------------------------------------------------
-  React.useEffect(() => {
+  const drawSliceOverlay = (axisFilter?: number) => {
     if (!panelFloats) return;
+    const liveSlice = liveSliceParamsRef.current;
+    const liveSeg = liveObliqueRef.current;
     const crossPositions: [number, number][] = [
-      [colIndex, rowIndex],
-      [(sliceDims[1]?.[1] ?? 1) / 2, sliceIndex],
+      [liveSlice.colIndex, liveSlice.rowIndex],
+      [(sliceDims[1]?.[1] ?? 1) / 2, liveSlice.sliceIndex],
     ];
     // Drawn in CSS pixels on a device-pixel backing store, so lines and handles stay sharp on HiDPI screens.
     const dpr = window.devicePixelRatio || 1;
+    const hoverTarget = obliqueHoverTargetRef.current;
     for (let axis = 0; axis < sliceDims.length; axis++) {
+      if (axisFilter !== undefined && axis !== axisFilter) continue;
       const overlay = overlayRefs.current[axis];
       if (!overlay) continue;
       const ctx = overlay.getContext("2d");
@@ -2576,13 +3271,13 @@ function Show3DSlices() {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, canvasW, displayH);
       if (axis === 0) {
-        const { start, stop } = obliqueSegment;
+        const { start, stop } = liveSeg;
         const startCanvas = dataPointToCanvas(axis, start.col, start.row);
         const stopCanvas = dataPointToCanvas(axis, stop.col, stop.row);
         ctx.save();
         ctx.strokeStyle = themeColors.accent;
         ctx.fillStyle = themeColors.accent;
-        ctx.lineWidth = obliqueHoverTarget === "line" || obliqueHandleDragRef.current?.mode === "line" ? 2.5 : 1.5;
+        ctx.lineWidth = hoverTarget === "line" || obliqueHandleDragRef.current?.mode === "line" ? 2.5 : 1.5;
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
         ctx.moveTo(startCanvas.x, startCanvas.y);
@@ -2590,7 +3285,7 @@ function Show3DSlices() {
         ctx.stroke();
         ctx.setLineDash([]);
         const drawHandle = (point: { x: number; y: number }) => {
-          const activeEndpoint = obliqueHoverTarget === "endpoint" || obliqueHandleDragRef.current?.mode === "endpoint";
+          const activeEndpoint = hoverTarget === "endpoint" || obliqueHandleDragRef.current?.mode === "endpoint";
           const radius = activeEndpoint ? 6 : 4;
           const x = clampNumber(point.x, radius + 2, canvasW - radius - 2);
           const y = clampNumber(point.y, radius + 2, displayH - radius - 2);
@@ -2622,7 +3317,7 @@ function Show3DSlices() {
         ctx.restore();
       }
       if (!showCrosshair) continue;
-      const view = zooms[axis];
+      const view = liveZoomsRef.current[axis];
       const [panelCol, panelRow] = crossPositions[axis];
       const centerX = canvasW / 2, centerY = displayH / 2;
       let canvasX = panelCol * scaleX;
@@ -2638,37 +3333,90 @@ function Show3DSlices() {
       ctx.beginPath(); ctx.moveTo(0, canvasY); ctx.lineTo(canvasW, canvasY); ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [panelFloats, colIndex, rowIndex, sliceIndex, obliqueAngle, obliqueSegment, obliqueHoverTarget, zooms, showCrosshair, themeColors, canvasSizes, sliceDims, numCols, numRows, dataPointToCanvas]);
+  };
+  const drawSliceOverlayRef = React.useRef(drawSliceOverlay);
+  drawSliceOverlayRef.current = drawSliceOverlay;
+  React.useEffect(() => {
+    drawSliceOverlay();
+  }, [panelFloats, colIndex, rowIndex, sliceIndex, obliqueAngle, obliqueSegment, zooms, showCrosshair, themeColors, canvasSizes, sliceDims, numCols, numRows, dataPointToCanvas]);
 
   // -------------------------------------------------------------------------
   // Scale bar (HiDPI UI overlay)
   // -------------------------------------------------------------------------
-  React.useEffect(() => {
+  const drawUiOverlay = (axisFilter?: number) => {
     const dpr = window.devicePixelRatio || 1;
-    const sampling = panelSampling(voxelSizeA, obliqueAngle);
+    const sampling = panelSampling(voxelSizeA, liveObliqueRef.current.angleDeg);
+    const activeZooms = liveZoomsRef.current;
     for (let axis = 0; axis < sliceDims.length; axis++) {
+      if (axisFilter !== undefined && axis !== axisFilter) continue;
       const uiCanvas = uiRefs.current[axis];
       if (!uiCanvas) continue;
       const { w: canvasW, displayH } = canvasSizes[axis];
-      uiCanvas.width = Math.round(canvasW * dpr);
-      uiCanvas.height = Math.round(displayH * dpr);
+      const backingW = Math.round(canvasW * dpr);
+      const backingH = Math.round(displayH * dpr);
+      if (uiCanvas.width !== backingW || uiCanvas.height !== backingH) {
+        uiCanvas.width = backingW;
+        uiCanvas.height = backingH;
+      } else {
+        const clearCtx = uiCanvas.getContext("2d");
+        clearCtx?.setTransform(1, 0, 0, 1, 0, 0);
+        clearCtx?.clearRect(0, 0, backingW, backingH);
+      }
       const uiCtx = uiCanvas.getContext("2d");
       if (!uiCtx) continue;
       if (showScaleBar) {
         const spacing = sampling[axis].col;
-        drawScaleBarHiDPI(uiCanvas, dpr, zooms[axis].zoom, spacing > 0 ? spacing : 1, spacing > 0 ? "Å" : "px", sliceDims[axis][1]);
+        drawScaleBarHiDPI(uiCanvas, dpr, activeZooms[axis].zoom, spacing > 0 ? spacing : 1, spacing > 0 ? "Å" : "px", sliceDims[axis][1]);
       }
       if (showColorbar) {
         const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
         // The window the slices are painted with, so the labels follow Flip.
-        const { vmin, vmax } = volumeDisplayWindow(displayDataRange, imageVminPct, imageVmaxPct, flip);
+        const { vmin, vmax } = volumeDisplayWindow(displayDataRange, effectiveImageVminPct, effectiveImageVmaxPct, flip);
         uiCtx.save();
         uiCtx.scale(dpr, dpr);
         drawColorbar(uiCtx, canvasW, displayH, lut, vmin, vmax, logScale);
         uiCtx.restore();
       }
     }
-  }, [voxelSizeA, showScaleBar, zooms, canvasSizes, sliceDims, showColorbar, cmap, displayDataRange, imageVminPct, imageVmaxPct, flip, obliqueAngle, themeInfo.theme]);
+  };
+  const drawUiOverlayRef = React.useRef(drawUiOverlay);
+  drawUiOverlayRef.current = drawUiOverlay;
+  React.useEffect(() => {
+    drawUiOverlay();
+  }, [voxelSizeA, showScaleBar, zooms, canvasSizes, sliceDims, showColorbar, cmap, displayDataRange, effectiveImageVminPct, effectiveImageVmaxPct, flip, logScale, obliqueAngle, themeInfo.theme]);
+
+  // -------------------------------------------------------------------------
+  // GPU-resident FFT engine lifecycle + computation
+  // -------------------------------------------------------------------------
+  React.useEffect(() => {
+    if (!showFft) {
+      disposeFftGpuEngines();
+      return;
+    }
+    const cmapEngine = gpuCmapRef.current;
+    if (!cmapReady || !cmapEngine) return;
+    let cancelled = false;
+    const engines: GPUFftDisplayEngine[] = [];
+    for (let axis = 0; axis < 2; axis++) {
+      let eng = fftGpuEnginesRef.current[axis];
+      if (!eng) {
+        eng = new GPUFftDisplayEngine(cmapEngine);
+        fftGpuEnginesRef.current[axis] = eng;
+      }
+      engines.push(eng);
+    }
+    Promise.all(engines.map((eng) => eng.ensureReady())).then((results) => {
+      if (cancelled) return;
+      if (results.some(Boolean)) {
+        setFftGpuReadyVersion((version) => version + 1);
+      }
+    }).catch(() => {
+      if (!cancelled) {
+        for (let axis = 0; axis < 2; axis++) setAxisFftGpuActive(axis, false);
+      }
+    });
+    return () => { cancelled = true; };
+  }, [showFft, cmapReady, disposeFftGpuEngines, setAxisFftGpuActive]);
 
   // -------------------------------------------------------------------------
   // FFT computation and caching (per-axis: only recompute changed axes)
@@ -2678,7 +3426,13 @@ function Show3DSlices() {
     panelFloats: VolumeArray | null;
     fftColormap: string; fftLogScale: boolean; fftAuto: boolean; fftWindow: boolean; fftPath: RenderPath | null;
     showFft: boolean;
-  }>({ sliceIndex: -1, panelFloats: null, fftColormap: "", fftLogScale: false, fftAuto: false, fftWindow: false, fftPath: null, showFft: false });
+    rowShift: number; colShift: number;
+    segKey: string; obliqueAngle: number;
+    fftGpuReadyVersion: number;
+  }>({
+    sliceIndex: -1, panelFloats: null, fftColormap: "", fftLogScale: false, fftAuto: false, fftWindow: false, fftPath: null,
+    showFft: false, rowShift: 0, colShift: 0, segKey: "", obliqueAngle: Number.NaN, fftGpuReadyVersion: -1,
+  });
 
   React.useEffect(() => {
     if (!showFft || !panelFloats || panelFloats.length === 0) {
@@ -2695,14 +3449,45 @@ function Show3DSlices() {
     }
 
     const prevFFT = prevFFTCacheRef.current;
+    const shift = currentAlignShift();
+    const segKey = `${obliqueSegment.start.col.toFixed(3)},${obliqueSegment.start.row.toFixed(3)}:${obliqueSegment.stop.col.toFixed(3)},${obliqueSegment.stop.row.toFixed(3)}`;
+    const alignChanged = shift.rowShift !== prevFFT.rowShift || shift.colShift !== prevFFT.colShift;
     const globalFFTChanged = panelFloats !== prevFFT.panelFloats || fftColormap !== prevFFT.fftColormap ||
       fftLogScale !== prevFFT.fftLogScale || fftAuto !== prevFFT.fftAuto ||
       fftWindow !== prevFFT.fftWindow ||
-      fftPath !== prevFFT.fftPath || !prevFFT.showFft;
+      fftPath !== prevFFT.fftPath || !prevFFT.showFft ||
+      fftGpuReadyVersion !== prevFFT.fftGpuReadyVersion;
+    const sideSegChanged = segKey !== prevFFT.segKey || obliqueAngle !== prevFFT.obliqueAngle;
     const fftAxisChanged = [
-      globalFFTChanged || sliceIndex !== prevFFT.sliceIndex,
-      true,
+      globalFFTChanged || sliceIndex !== prevFFT.sliceIndex || alignChanged,
+      globalFFTChanged || sideSegChanged || alignChanged,
     ];
+
+    const gpuHandled = [false, false];
+    if (fftPath !== "CPU") {
+      for (let axis = 0; axis < sliceDims.length; axis++) {
+        if (!fftAxisChanged[axis]) {
+          if (fftGpuActiveRef.current[axis]) gpuHandled[axis] = true;
+          continue;
+        }
+        const status = runAxisFftGpu(axis, sliceIndex, obliqueSegment, shift);
+        if (status !== "unavailable") gpuHandled[axis] = true;
+      }
+    }
+
+    const needCpuAxis = sliceDims.map((_, axis) => fftAxisChanged[axis] && !gpuHandled[axis]);
+    if (!needCpuAxis.some(Boolean)) {
+      prevFFTCacheRef.current = {
+        sliceIndex, panelFloats, fftColormap, fftLogScale, fftAuto, fftWindow, fftPath, showFft,
+        rowShift: shift.rowShift, colShift: shift.colShift, segKey, obliqueAngle, fftGpuReadyVersion,
+      };
+      drawFftOverlayRef.current?.();
+      return;
+    }
+
+    for (let axis = 0; axis < sliceDims.length; axis++) {
+      if (needCpuAxis[axis]) setAxisFftGpuActive(axis, false);
+    }
 
     const generation = ++fftComputeGenerationRef.current;
     let cancelled = false;
@@ -2715,13 +3500,13 @@ function Show3DSlices() {
       forceAll: boolean,
     ) => {
       const extractors = [
-        () => extractTopSlice(floats, numCols, numRows, numSlices, sliceIndex),
-        () => extractOblique(floats, numCols, numRows, numSlices, obliqueSegment.start, obliqueSegment.stop),
+        () => extractTopSlice(floats, numCols, numRows, numSlices, sliceIndex, shift),
+        () => extractOblique(floats, numCols, numRows, numSlices, obliqueSegment.start, obliqueSegment.stop, shift),
       ];
       for (let axis = 0; axis < sliceDims.length; axis++) {
-        if (!forceAll && !fftAxisChanged[axis]) continue;
+        if (!forceAll && !needCpuAxis[axis]) continue;
         const [sliceH, sliceW] = sliceDims[axis];
-        const cacheKey = makeFftResultCacheKey(axis, sliceIndex, obliqueSegment, sliceW, sliceH);
+        const cacheKey = makeFftResultCacheKey(axis, sliceIndex, obliqueSegment, sliceW, sliceH, shift);
         const cached = fftResultCacheRef.current.get(cacheKey);
         if (cached) {
           cached.lastUsed = ++fftResultCacheSeqRef.current;
@@ -2751,15 +3536,18 @@ function Show3DSlices() {
     };
 
     const computeAllFFTs = async () => {
-      const localMagCache = { current: fftMagCacheRefs.current.map((value, axis) => fftAxisChanged[axis] ? null : value) } as React.MutableRefObject<(Float32Array | null)[]>;
-      const localOffscreenCache = { current: fftOffscreenRefs.current.map((value, axis) => fftAxisChanged[axis] ? null : value) } as React.MutableRefObject<(HTMLCanvasElement | null)[]>;
-      const localImgDataCache = { current: fftImgDataRefs.current.map((value, axis) => fftAxisChanged[axis] ? null : value) } as React.MutableRefObject<(ImageData | null)[]>;
+      const localMagCache = { current: fftMagCacheRefs.current.map((value, axis) => needCpuAxis[axis] ? null : value) } as React.MutableRefObject<(Float32Array | null)[]>;
+      const localOffscreenCache = { current: fftOffscreenRefs.current.map((value, axis) => needCpuAxis[axis] ? null : value) } as React.MutableRefObject<(HTMLCanvasElement | null)[]>;
+      const localImgDataCache = { current: fftImgDataRefs.current.map((value, axis) => needCpuAxis[axis] ? null : value) } as React.MutableRefObject<(ImageData | null)[]>;
       await computeFFTsForVolume(panelFloats, localMagCache, localOffscreenCache, localImgDataCache, false);
       if (cancelled || generation !== fftComputeGenerationRef.current) return false;
       fftMagCacheRefs.current = localMagCache.current;
       fftOffscreenRefs.current = localOffscreenCache.current;
       fftImgDataRefs.current = localImgDataCache.current;
-      prevFFTCacheRef.current = { sliceIndex, panelFloats, fftColormap, fftLogScale, fftAuto, fftWindow, fftPath, showFft };
+      prevFFTCacheRef.current = {
+        sliceIndex, panelFloats, fftColormap, fftLogScale, fftAuto, fftWindow, fftPath, showFft,
+        rowShift: shift.rowShift, colShift: shift.colShift, segKey, obliqueAngle, fftGpuReadyVersion,
+      };
       return true;
     };
 
@@ -2774,12 +3562,26 @@ function Show3DSlices() {
       computeAllFFTs().then((committed) => { if (committed) setFftVersion((version) => version + 1); });
     }, debounceMs);
     return () => { cancelled = true; clearTimeout(timeoutId); };
-  }, [showFft, panelFloats, colIndex, rowIndex, sliceIndex, obliqueAngle, obliqueSegment, numCols, numRows, numSlices, sliceDims, fftColormap, fftLogScale, fftAuto, fftWindow, fftPath]);
+  }, [showFft, panelFloats, sliceIndex, obliqueAngle, obliqueSegment, numCols, numRows, numSlices, sliceDims, fftColormap, fftLogScale, fftAuto, fftWindow, fftPath, gpuSliceParams.rowShift, gpuSliceParams.colShift, fftGpuReadyVersion]);
 
   // Redraw cached FFT with zoom/pan (cheap -- no recomputation)
   React.useLayoutEffect(() => {
     if (!showFft) return;
     for (let axis = 0; axis < sliceDims.length; axis++) {
+      if (fftGpuActiveRef.current[axis]) {
+        const fftEngine = fftGpuEnginesRef.current[axis];
+        const { w: canvasW, h: canvasH } = canvasSizes[axis];
+        const gpuCtx = ensureFftGpuContext(axis, canvasW, canvasH);
+        if (fftEngine && fftEngine.isReady() && gpuCtx) {
+          const view = liveFftZoomsRef.current[axis];
+          const opts = buildFftDisplayOpts(view, canvasW, canvasH);
+          if (fftEngine.renderOnly(gpuCtx, opts, false)) {
+            const p = fftDisplayParamsRef.current;
+            gpuFftRenderKeyRef.current[axis] = `cmap=${p.fftColormap}|s=${p.smooth ? 1 : 0}|${canvasW}x${canvasH}|z=${view.zoom.toFixed(6)},${view.panX.toFixed(3)},${view.panY.toFixed(3)}`;
+            continue;
+          }
+        }
+      }
       const canvas = fftCanvasRefs.current[axis];
       const offscreen = fftOffscreenRefs.current[axis];
       if (!canvas || !offscreen) continue;
@@ -2791,22 +3593,32 @@ function Show3DSlices() {
   }, [showFft, fftZooms, canvasSizes, sliceDims, fftVersion, smooth]);
 
   // Render FFT overlays (reciprocal-space scale bars + d-spacing crosshair per axis)
-  React.useEffect(() => {
+  const drawFftOverlay = (axisFilter?: number) => {
     if (!showFft) return;
     const dpr = window.devicePixelRatio || 1;
-    const sampling = panelSampling(voxelSizeA, obliqueAngle);
+    const sampling = panelSampling(voxelSizeA, liveObliqueRef.current.angleDeg);
+    const activeZooms = liveFftZoomsRef.current;
     for (let axis = 0; axis < sliceDims.length; axis++) {
+      if (axisFilter !== undefined && axis !== axisFilter) continue;
       const overlay = fftOverlayRefs.current[axis];
       if (!overlay) continue;
       const { w: canvasW, h: canvasH, displayH } = canvasSizes[axis];
       const stretchY = displayH / canvasH;
-      overlay.width = Math.round(canvasW * dpr);
-      overlay.height = Math.round(displayH * dpr);
+      const backingW = Math.round(canvasW * dpr);
+      const backingH = Math.round(displayH * dpr);
+      if (overlay.width !== backingW || overlay.height !== backingH) {
+        overlay.width = backingW;
+        overlay.height = backingH;
+      } else {
+        const clearCtx = overlay.getContext("2d");
+        clearCtx?.setTransform(1, 0, 0, 1, 0, 0);
+        clearCtx?.clearRect(0, 0, backingW, backingH);
+      }
       const ctx = overlay.getContext("2d");
       if (!ctx) continue;
       if (sampling[axis].col > 0) {
         const paddedW = nextPow2(sliceDims[axis][1]);
-        drawFFTScaleBarHiDPI(overlay, dpr, fftZooms[axis].zoom, 1 / (paddedW * sampling[axis].col), paddedW, "Å⁻¹");
+        drawFFTScaleBarHiDPI(overlay, dpr, activeZooms[axis].zoom, 1 / (paddedW * sampling[axis].col), paddedW, "Å⁻¹");
       }
 
       if (fftClickInfo && fftClickInfo.axis === axis) {
@@ -2816,7 +3628,7 @@ function Show3DSlices() {
 
         ctx.save();
         ctx.scale(dpr, dpr);
-        const view = fftZooms[axis];
+        const view = activeZooms[axis];
         const centerX = canvasW / 2, centerY = displayH / 2;
         const rawX = fftClickInfo.col / fftW * canvasW;
         const rawY = fftClickInfo.row / fftH * displayH;
@@ -2850,6 +3662,10 @@ function Show3DSlices() {
         ctx.restore();
       }
     }
+  };
+  drawFftOverlayRef.current = drawFftOverlay;
+  React.useEffect(() => {
+    drawFftOverlay();
   }, [showFft, fftZooms, canvasSizes, sliceDims, voxelSizeA, obliqueAngle, fftClickInfo]);
 
   // -------------------------------------------------------------------------
@@ -2886,7 +3702,7 @@ function Show3DSlices() {
       }
       if (obliqueHeldRef.current) return;
       obliquePlaybackStateRef.current = { ...obliquePlaybackStateRef.current, current: value };
-      updateObliqueFromNormalOffset(value);
+      updateObliqueFromNormalOffset(value, false);
     };
 
     const advanceAllAxes = (): boolean => {
@@ -3004,12 +3820,26 @@ function Show3DSlices() {
   const drawFftDirect = (axis: number) => {
     const view = liveFftZoomsRef.current[axis];
     const { w: canvasW, h: canvasH } = canvasSizes[axis];
+    if (fftGpuActiveRef.current[axis]) {
+      const fftEngine = fftGpuEnginesRef.current[axis];
+      const gpuCtx = ensureFftGpuContext(axis, canvasW, canvasH);
+      if (fftEngine && fftEngine.isReady() && gpuCtx) {
+        const opts = buildFftDisplayOpts(view, canvasW, canvasH);
+        if (fftEngine.renderOnly(gpuCtx, opts, false)) {
+          const p = fftDisplayParamsRef.current;
+          gpuFftRenderKeyRef.current[axis] = `cmap=${p.fftColormap}|s=${p.smooth ? 1 : 0}|${canvasW}x${canvasH}|z=${view.zoom.toFixed(6)},${view.panX.toFixed(3)},${view.panY.toFixed(3)}`;
+          drawFftOverlayRef.current?.(axis);
+          return;
+        }
+      }
+    }
     const canvas = fftCanvasRefs.current[axis];
     const offscreen = fftOffscreenRefs.current[axis];
     if (!canvas || !offscreen) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     drawZoomedOffscreen(ctx, offscreen, canvasW, canvasH, view, smooth);
+    drawFftOverlayRef.current?.(axis);
   };
 
   // -------------------------------------------------------------------------
@@ -3057,6 +3887,7 @@ function Show3DSlices() {
       zoomRafRef.current = requestAnimationFrame(() => {
         zoomRafRef.current = 0;
         drawSliceDirect(axis);
+        drawSliceOverlayRef.current?.(axis);
       });
     }
     commitLiveZoomsSoon();
@@ -3076,9 +3907,8 @@ function Show3DSlices() {
   };
 
   // Synchronous click-detection ref: synthetic events (CDP, automation) fire
-  // mousedown→mouseup back-to-back before React commits setDragStart. The ref
-  // is always current, so handleMouseUp can detect a stationary click even
-  // when dragStart state hasn't been flushed yet.
+  // mousedown→mouseup back-to-back before React commits. The ref is always
+  // current, so handleMouseUp can detect a stationary click reliably.
   const clickStartRef = React.useRef<{ x: number; y: number; axis: number } | null>(null);
   const obliqueHandleDragRef = React.useRef<{
     mode: "endpoint";
@@ -3091,7 +3921,7 @@ function Show3DSlices() {
     start: ImagePoint;
     stop: ImagePoint;
   } | null>(null);
-  const obliquePositionDragRef = React.useRef<{
+  const obliquePositionBasisRef = React.useRef<{
     angleDeg: number;
     currentOffset: number;
     minOffset: number;
@@ -3099,7 +3929,6 @@ function Show3DSlices() {
     start: ImagePoint;
     stop: ImagePoint;
   } | null>(null);
-  const [liveObliqueOffset, setLiveObliqueOffset] = React.useState<number | null>(null);
   const [obliqueAngleBounds, setObliqueAngleBounds] = React.useState<[number, number] | null>(null);
   const [obliquePositionBounds, setObliquePositionBounds] = React.useState<[number, number] | null>(null);
   const imagePointFromEvent = (event: { clientX: number; clientY: number }, axis: number): ImagePoint | null => {
@@ -3154,65 +3983,157 @@ function Show3DSlices() {
       paintMask();
     });
   };
-  const updateObliqueCenter = (
-    centerCol: number,
-    centerRow: number,
-    angleDeg = obliqueAngle,
-    segment: { start: ImagePoint; stop: ImagePoint } = obliqueSegment,
+  const setPanelCursor = (axis: number, cursor: string) => {
+    const box = imageBoxRefs.current[axis];
+    if (box && box.style.cursor !== cursor) box.style.cursor = cursor;
+  };
+  const syncTopPanelCursor = () => {
+    if (obliqueHandleDragRef.current || slicePanDragRef.current?.axis === 0) {
+      setPanelCursor(0, "grabbing");
+    } else if (obliqueHoverTargetRef.current) {
+      setPanelCursor(0, "grab");
+    } else {
+      setPanelCursor(0, "crosshair");
+    }
+  };
+  const paintObliqueLiveNow = (
+    start: ImagePoint,
+    stop: ImagePoint,
+    angleDeg: number,
+    col: number,
+    row: number,
+    offset: number | null,
   ) => {
-    const nextCol = clampNumber(Math.round(centerCol), 0, numCols - 1);
-    const nextRow = clampNumber(Math.round(centerRow), 0, numRows - 1);
-    setColIndex(nextCol);
-    setRowIndex(nextRow);
+    const curSlice = liveSliceParamsRef.current.sliceIndex;
+    liveSliceParamsRef.current = { sliceIndex: curSlice, colIndex: col, rowIndex: row };
+    const paint = paintParamsRef.current;
+    if (paint?.alignment) {
+      paintParamsRef.current = {
+        ...paint,
+        alignment: { ...paint.alignment, segment: { start, stop } },
+      };
+    }
+    volumeRenderParamsRef.current = {
+      ...volumeRenderParamsRef.current,
+      colIndex: col,
+      rowIndex: row,
+      obliqueAngleDeg: angleDeg,
+      obliqueStartCol: start.col,
+      obliqueStartRow: start.row,
+      obliqueEndCol: stop.col,
+      obliqueEndRow: stop.row,
+    };
+    if (!directPaintPlane(1, 0)) previewCpuPlane(1, curSlice);
+    drawSliceOverlayRef.current?.(0);
+    drawSliceOverlayRef.current?.(1);
+    obliqueControlsRef.current?.syncLive({ start, stop, angleDeg, offset });
+    const curOffset = offset ?? Math.round(obliqueCenterOffset(numCols, numRows, angleDeg, start, stop));
+    const cs1 = canvasSizesRef.current[1];
+    if (cs1 && canvasRefs.current[1]) {
+      canvasRefs.current[1].setAttribute(
+        "aria-label",
+        `Oblique vertical slice at ${angleDeg.toFixed(1)} degrees, position ${Math.round(curOffset)}${title ? `: ${title}` : ""} (${cs1.w} by ${cs1.h} px)`,
+      );
+    }
+    renderVolumePlanesLive();
+    scheduleLiveFft([1], { segment: { start, stop } });
+  };
+  const scheduleObliqueLivePaint = (
+    start: ImagePoint,
+    stop: ImagePoint,
+    angleDeg: number,
+    col: number,
+    row: number,
+    offset: number | null,
+  ) => {
+    const nextCol = clampNumber(Math.round(col), 0, Math.max(0, numCols - 1));
+    const nextRow = clampNumber(Math.round(row), 0, Math.max(0, numRows - 1));
+    liveObliqueRef.current = { angleDeg, start, stop, explicit: true, offset };
+    liveObliqueDirtyRef.current = true;
+    const curSlice = liveSliceParamsRef.current.sliceIndex;
+    liveSliceParamsRef.current = { sliceIndex: curSlice, colIndex: nextCol, rowIndex: nextRow };
+    const paint = paintParamsRef.current;
+    if (paint?.alignment) {
+      paintParamsRef.current = {
+        ...paint,
+        alignment: { ...paint.alignment, segment: { start, stop } },
+      };
+    }
     volumeRenderParamsRef.current = {
       ...volumeRenderParamsRef.current,
       colIndex: nextCol,
       rowIndex: nextRow,
       obliqueAngleDeg: angleDeg,
-      obliqueStartCol: segment.start.col,
-      obliqueStartRow: segment.start.row,
-      obliqueEndCol: segment.stop.col,
-      obliqueEndRow: segment.stop.row,
+      obliqueStartCol: start.col,
+      obliqueStartRow: start.row,
+      obliqueEndCol: stop.col,
+      obliqueEndRow: stop.row,
     };
-    // Repaint the oblique panel straight from the resident GPU volume. The
-    // segment lives in anywidget model traits whose setters round-trip through
-    // the comm, and React batches those during a drag, so waiting for the render
-    // effect would only move the panel once the drag ENDS. Seeding the paint
-    // params with the segment we just computed keeps the panel live per frame.
-    const paint = paintParamsRef.current;
-    if (paint?.alignment) {
-      paintParamsRef.current = {
-        ...paint,
-        alignment: { ...paint.alignment, segment: { start: segment.start, stop: segment.stop } },
-      };
+    if (obliqueDragRafRef.current != null) return;
+    obliqueDragRafRef.current = requestAnimationFrame(() => {
+      obliqueDragRafRef.current = null;
+      const live = liveObliqueRef.current;
+      const sl = liveSliceParamsRef.current;
+      paintObliqueLiveNow(live.start, live.stop, live.angleDeg, sl.colIndex, sl.rowIndex, live.offset);
+    });
+  };
+  const commitObliqueGeometry = (
+    start: ImagePoint,
+    stop: ImagePoint,
+    angleDeg: number,
+    bounds: { angleBounds?: [number, number] | null; positionBounds?: [number, number] | null } = {},
+  ) => {
+    if (obliqueDragRafRef.current != null) {
+      cancelAnimationFrame(obliqueDragRafRef.current);
+      obliqueDragRafRef.current = null;
     }
-    directPaintPlane(1, 0);
+    const nextCol = clampNumber(Math.round((start.col + stop.col) / 2), 0, Math.max(0, numCols - 1));
+    const nextRow = clampNumber(Math.round((start.row + stop.row) / 2), 0, Math.max(0, numRows - 1));
+    liveObliqueDirtyRef.current = false;
+    liveObliqueRef.current = { angleDeg, start, stop, explicit: true, offset: null };
+    liveSliceParamsRef.current = { ...liveSliceParamsRef.current, colIndex: nextCol, rowIndex: nextRow };
+    setColIndex(nextCol);
+    setRowIndex(nextRow);
+    setObliqueAngle(angleDeg);
+    setObliqueProfileLine(profileLinePayload(start, stop));
+    if (bounds.angleBounds !== undefined) setObliqueAngleBounds(bounds.angleBounds);
+    if (bounds.positionBounds !== undefined) setObliquePositionBounds(bounds.positionBounds);
+    else setObliquePositionBounds(null);
+    paintObliqueLiveNow(start, stop, angleDeg, nextCol, nextRow, null);
     const renderer = volumeRendererRef.current;
     if (renderer && panelFloats && panelFloats.length > 0) {
       renderer.render(volumeRenderParamsRef.current, liveCameraRef.current, bgColorRef.current, { sliceStretch: sliceStretchRef.current, orthographic });
     }
   };
+  const commitPendingObliqueDragRef = React.useRef<() => void>(() => {});
+  commitPendingObliqueDragRef.current = () => {
+    if (!liveObliqueDirtyRef.current) return;
+    const live = liveObliqueRef.current;
+    commitObliqueGeometry(live.start, live.stop, live.angleDeg);
+  };
+  const applyObliqueAngle = (nextAngle: number) => {
+    const live = liveObliqueRef.current;
+    const geom = computeRotatedObliqueSegment(live.start, live.stop, nextAngle, numCols, numRows);
+    commitObliqueGeometry(geom.start, geom.stop, nextAngle);
+  };
   const updateObliqueFromEndpoints = (moving: ImagePoint, opposite: ImagePoint) => {
     const start = clampPointToImage(moving, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
     const stop = clampPointToImage(opposite, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
-    const centerCol = clampNumber(Math.round((start.col + stop.col) / 2), 0, numCols - 1);
-    const centerRow = clampNumber(Math.round((start.row + stop.row) / 2), 0, numRows - 1);
+    const centerCol = (start.col + stop.col) / 2;
+    const centerRow = (start.row + stop.row) / 2;
     const rawAngle = (Math.atan2(start.row - stop.row, start.col - stop.col) * 180) / Math.PI;
     const nextAngle = ((rawAngle % 180) + 180) % 180;
-    setObliqueAngle(nextAngle);
-    setObliqueProfileLine(profileLinePayload(start, stop));
-    setObliquePositionBounds(null);
-    updateObliqueCenter(centerCol, centerRow, nextAngle, { start, stop });
-    scheduleLiveFft([1], { segment: { start, stop } });
+    scheduleObliqueLivePaint(start, stop, nextAngle, centerCol, centerRow, null);
   };
-  const updateObliqueFromNormalOffset = (offset: number) => {
-    const dragBasis = obliquePositionDragRef.current;
-    const angleDeg = dragBasis?.angleDeg ?? obliqueAngle;
-    const baseStart = dragBasis?.start ?? obliqueSegment.start;
-    const baseStop = dragBasis?.stop ?? obliqueSegment.stop;
-    const currentOffset = dragBasis?.currentOffset ?? obliqueCenterOffset(numCols, numRows, angleDeg, baseStart, baseStop);
-    const [minDelta, maxDelta] = dragBasis
-      ? [dragBasis.minOffset - dragBasis.currentOffset, dragBasis.maxOffset - dragBasis.currentOffset]
+  const updateObliqueFromNormalOffset = (offset: number, commit = false) => {
+    const basis = obliquePositionBasisRef.current;
+    const live = liveObliqueRef.current;
+    const angleDeg = basis?.angleDeg ?? live.angleDeg;
+    const baseStart = basis?.start ?? live.start;
+    const baseStop = basis?.stop ?? live.stop;
+    const currentOffset = basis?.currentOffset ?? obliqueCenterOffset(numCols, numRows, angleDeg, baseStart, baseStop);
+    const [minDelta, maxDelta] = basis
+      ? [basis.minOffset - basis.currentOffset, basis.maxOffset - basis.currentOffset]
       : obliqueSegmentOffsetBounds(numCols, numRows, angleDeg, baseStart, baseStop, OBLIQUE_PROFILE_EDGE_INSET);
     const normal = obliqueNormal(angleDeg);
     const nextOffset = clampNumber(offset, currentOffset + minDelta, currentOffset + maxDelta);
@@ -3221,14 +4142,16 @@ function Show3DSlices() {
     const rowDelta = normal.row * delta;
     const start = clampPointToImage({ row: baseStart.row + rowDelta, col: baseStart.col + colDelta }, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
     const stop = clampPointToImage({ row: baseStop.row + rowDelta, col: baseStop.col + colDelta }, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
+    const roundedOffset = Math.round(nextOffset);
     obliquePlaybackStateRef.current = {
       ...obliquePlaybackStateRef.current,
-      current: Math.round(nextOffset),
+      current: roundedOffset,
     };
-    setLiveObliqueOffset(Math.round(nextOffset));
-    setObliqueProfileLine(profileLinePayload(start, stop));
-    updateObliqueCenter((start.col + stop.col) / 2, (start.row + stop.row) / 2, angleDeg, { start, stop });
-    scheduleLiveFft([1], { segment: { start, stop } });
+    if (commit) {
+      commitObliqueGeometry(start, stop, angleDeg);
+    } else {
+      scheduleObliqueLivePaint(start, stop, angleDeg, (start.col + stop.col) / 2, (start.row + stop.row) / 2, roundedOffset);
+    }
   };
   const updateObliqueFromLineDrag = (
     drag: {
@@ -3250,11 +4173,7 @@ function Show3DSlices() {
       numRows,
       OBLIQUE_PROFILE_EDGE_INSET,
     );
-    setLiveObliqueOffset(null);
-    setObliquePositionBounds(null);
-    setObliqueProfileLine(profileLinePayload(start, stop));
-    updateObliqueCenter((start.col + stop.col) / 2, (start.row + stop.row) / 2, drag.angleDeg, { start, stop });
-    scheduleLiveFft([1], { segment: { start, stop } });
+    scheduleObliqueLivePaint(start, stop, drag.angleDeg, (start.col + stop.col) / 2, (start.row + stop.row) / 2, null);
   };
   // What the pointer is over on the Top panel's oblique line: the nearer
   // endpoint handle (screen-space radius around the drawn, edge-clamped handle)
@@ -3267,7 +4186,7 @@ function Show3DSlices() {
     const rect = canvas.getBoundingClientRect();
     const mouseX = (event.clientX - rect.left) * (canvas.width / rect.width);
     const mouseY = (event.clientY - rect.top) * (canvas.height / rect.height);
-    const { start, stop } = obliqueSegment;
+    const { start, stop } = liveObliqueRef.current;
     const { w: hitW, displayH: hitH, scaleX, scaleY } = canvasSizes[axis];
     const view = liveZoomsRef.current[axis];
     const imageHitRadius = (screenPx: number) => screenPx / Math.max(1e-6, Math.min(scaleX, scaleY) * view.zoom);
@@ -3297,63 +4216,71 @@ function Show3DSlices() {
     if (axis === 0 && playing && (playbackAxis === 1 || playbackAxis === 3)) holdObliquePlayback();
     const hit = obliqueHitTest(event, axis);
     if (hit?.target) {
-      const { start, stop } = obliqueSegment;
+      const { start, stop, angleDeg } = liveObliqueRef.current;
       event.preventDefault();
       event.stopPropagation();
       holdObliquePlayback();
       if (hit.target === "line") {
-        obliquePositionDragRef.current = null;
-        setLiveObliqueOffset(null);
-        setObliquePositionBounds(null);
+        obliquePositionBasisRef.current = null;
         obliqueHandleDragRef.current = {
           mode: "line",
-          angleDeg: obliqueAngle,
+          angleDeg,
           origin: hit.point,
-          start,
-          stop,
+          start: { ...start },
+          stop: { ...stop },
         };
       } else {
         obliqueHandleDragRef.current = hit.target === "start"
-          ? { mode: "endpoint", handle: "start", opposite: stop }
-          : { mode: "endpoint", handle: "stop", opposite: start };
+          ? { mode: "endpoint", handle: "start", opposite: { ...stop } }
+          : { mode: "endpoint", handle: "stop", opposite: { ...start } };
       }
       clickStartRef.current = null;
-      setDragAxis(null);
-      setDragStart(null);
+      slicePanDragRef.current = null;
+      syncTopPanelCursor();
       return;
     }
     const view = liveZoomsRef.current[axis];
-    setDragAxis(axis);
-    setDragStart({ x: event.clientX, y: event.clientY, pX: view.panX, pY: view.panY });
+    slicePanDragRef.current = { axis, x: event.clientX, y: event.clientY, pX: view.panX, pY: view.panY };
     clickStartRef.current = { x: event.clientX, y: event.clientY, axis };
     liveZoomDirtyRef.current = true;
+    setPanelCursor(axis, "grabbing");
   };
   React.useEffect(() => () => {
     if (clickJumpTimerRef.current !== null) window.clearTimeout(clickJumpTimerRef.current);
+    if (obliqueDragRafRef.current !== null) cancelAnimationFrame(obliqueDragRafRef.current);
   }, []);
 
   const handleMouseMove = (event: React.MouseEvent, axis: number) => {
     // The document listener below moves the cut during a handle drag.
     if (axis === 0 && obliqueHandleDragRef.current) return;
-    if (axis === 0) {
+    if (axis === 0 && !slicePanDragRef.current) {
       const target = obliqueHitTest(event, axis)?.target ?? null;
-      setObliqueHoverTarget(target === "start" || target === "stop" ? "endpoint" : target);
-    } else if (obliqueHoverTarget !== null) {
-      setObliqueHoverTarget(null);
+      const nextHover = target === "start" || target === "stop" ? "endpoint" : target;
+      if (obliqueHoverTargetRef.current !== nextHover) {
+        obliqueHoverTargetRef.current = nextHover;
+        syncTopPanelCursor();
+        drawSliceOverlayRef.current?.(0);
+      }
+    } else if (axis !== 0 && obliqueHoverTargetRef.current !== null) {
+      obliqueHoverTargetRef.current = null;
+      syncTopPanelCursor();
+      drawSliceOverlayRef.current?.(0);
     }
-    if (dragAxis === axis && dragStart) {
+    const panDrag = slicePanDragRef.current;
+    if (panDrag && panDrag.axis === axis) {
       const canvas = canvasRefs.current?.[axis];
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      const deltaX = (event.clientX - dragStart.x) * (canvas.width / rect.width);
-      const deltaY = (event.clientY - dragStart.y) * (canvas.height / rect.height);
-      const newZoom = { ...liveZoomsRef.current[axis], panX: dragStart.pX + deltaX, panY: dragStart.pY + deltaY };
+      const deltaX = (event.clientX - panDrag.x) * (canvas.width / rect.width);
+      const deltaY = (event.clientY - panDrag.y) * (canvas.height / rect.height);
+      const newZoom = { ...liveZoomsRef.current[axis], panX: panDrag.pX + deltaX, panY: panDrag.pY + deltaY };
       const next = [...liveZoomsRef.current]; next[axis] = newZoom;
       liveZoomsRef.current = next;
       if (!zoomRafRef.current) {
         zoomRafRef.current = requestAnimationFrame(() => {
           zoomRafRef.current = 0;
           drawSliceDirect(axis);
+          drawSliceOverlayRef.current?.(axis);
         });
       }
       return;
@@ -3383,21 +4310,21 @@ function Show3DSlices() {
     } else {
       const denom = Math.max(1, sliceW - 1);
       const t = pixelCol / denom;
-      const sampleCol = obliqueSegment.start.col + (obliqueSegment.stop.col - obliqueSegment.start.col) * t;
-      const sampleRow = obliqueSegment.start.row + (obliqueSegment.stop.row - obliqueSegment.start.row) * t;
+      const seg = liveObliqueRef.current;
+      const sampleCol = seg.start.col + (seg.stop.col - seg.start.col) * t;
+      const sampleRow = seg.start.row + (seg.stop.row - seg.start.row) * t;
       value = sampleVolumeBilinear(panelFloats, numCols, numRows, numSlices, pixelRow, sampleCol, sampleRow);
     }
     setCursorInfoThrottled({
+      axis,
       row: pixelRow,
       col: pixelCol,
       value: Number.isFinite(value) ? value : Number.NaN,
-      view: PANEL_NAMES[axis] ?? "Slice",
     });
   };
 
   // A handle drag moves the cut from this document listener only, so it keeps
-  // going past the panel edge and each pointer move updates the cut once. The
-  // listener is bound once; the ref hands it this render's geometry.
+  // going past the panel edge and rAF-coalesces the live slice + volume render.
   const dragObliqueHandleRef = React.useRef<(event: MouseEvent) => void>(() => {});
   dragObliqueHandleRef.current = (event: MouseEvent) => {
     const drag = obliqueHandleDragRef.current;
@@ -3416,10 +4343,15 @@ function Show3DSlices() {
   React.useEffect(() => {
     const handleDocumentMove = (event: MouseEvent) => dragObliqueHandleRef.current(event);
     const handleDocumentUp = () => {
+      const wasDraggingCanvasOblique = obliqueHandleDragRef.current !== null;
       obliqueHandleDragRef.current = null;
-      obliquePositionDragRef.current = null;
-      setObliqueHoverTarget(null);
-      setLiveObliqueOffset(null);
+      obliquePositionBasisRef.current = null;
+      obliqueHoverTargetRef.current = null;
+      if (wasDraggingCanvasOblique) {
+        commitPendingObliqueDragRef.current();
+      }
+      syncTopPanelCursor();
+      drawSliceOverlayRef.current?.(0);
     };
     document.addEventListener("mousemove", handleDocumentMove);
     document.addEventListener("mouseup", handleDocumentUp);
@@ -3434,10 +4366,13 @@ function Show3DSlices() {
   const handleMouseUp = (event?: React.MouseEvent, axis?: number) => {
     if (zoomRafRef.current) { cancelAnimationFrame(zoomRafRef.current); zoomRafRef.current = 0; }
     commitLiveZoomsNow();
-    const wasDraggingObliqueHandle = obliqueHandleDragRef.current !== null;
+    const wasDraggingObliqueHandle = obliqueHandleDragRef.current !== null || liveObliqueDirtyRef.current;
     obliqueHandleDragRef.current = null;
-    setObliqueHoverTarget(null);
-    endObliquePositionDrag();
+    obliquePositionBasisRef.current = null;
+    obliqueHoverTargetRef.current = null;
+    if (wasDraggingObliqueHandle) {
+      commitPendingObliqueDragRef.current();
+    }
     const click = clickStartRef.current;
     if (!wasDraggingObliqueHandle && event && axis !== undefined && click && click.axis === axis) {
       const moved = Math.abs(event.clientX - click.x) + Math.abs(event.clientY - click.y);
@@ -3457,8 +4392,9 @@ function Show3DSlices() {
               } else {
                 const denom = Math.max(1, sliceW - 1);
                 const t = pixelCol / denom;
-                const sampleCol = obliqueSegment.start.col + (obliqueSegment.stop.col - obliqueSegment.start.col) * t;
-                const sampleRow = obliqueSegment.start.row + (obliqueSegment.stop.row - obliqueSegment.start.row) * t;
+                const seg = liveObliqueRef.current;
+                const sampleCol = seg.start.col + (seg.stop.col - seg.start.col) * t;
+                const sampleRow = seg.start.row + (seg.stop.row - seg.start.row) * t;
                 const nextCol = Math.round(sampleCol);
                 const nextRow = Math.round(sampleRow);
                 if (nextCol >= 0 && nextCol < numCols && nextRow >= 0 && nextRow < numRows) {
@@ -3474,33 +4410,42 @@ function Show3DSlices() {
       }
     }
     clickStartRef.current = null;
-    setDragAxis(null); setDragStart(null);
+    slicePanDragRef.current = null;
+    if (axis !== undefined) setPanelCursor(axis, "crosshair");
+    syncTopPanelCursor();
   };
   // Don't kill the drag when the cursor briefly leaves the panel - users routinely
   // drag past the edge while panning. Only clear the cursor readout overlay.
   const handleMouseLeave = () => {
     setCursorInfoThrottled(null);
-    if (!obliqueHandleDragRef.current) setObliqueHoverTarget(null);
+    if (!obliqueHandleDragRef.current && obliqueHoverTargetRef.current !== null) {
+      obliqueHoverTargetRef.current = null;
+      syncTopPanelCursor();
+      drawSliceOverlayRef.current?.(0);
+    }
   };
 
   // Global mouseup ensures drag ends even if the user releases the mouse outside
   // any slice or FFT canvas (e.g. they drag onto the volume panel and let go).
-  // Without this the dragAxis state stays pinned and the next mouseMove on ANY
-  // panel pans it - very confusing.
+  const globalPanEndRef = React.useRef<() => void>(() => {});
+  globalPanEndRef.current = () => {
+    if (slicePanDragRef.current === null && fftPanDragRef.current === null) return;
+    const prevAxis = slicePanDragRef.current?.axis;
+    if (zoomRafRef.current) { cancelAnimationFrame(zoomRafRef.current); zoomRafRef.current = 0; }
+    if (fftZoomRafRef.current) { cancelAnimationFrame(fftZoomRafRef.current); fftZoomRafRef.current = 0; }
+    commitLiveZoomsNow();
+    commitLiveFftZoomsNow();
+    slicePanDragRef.current = null;
+    fftPanDragRef.current = null;
+    fftClickStartRef.current = null;
+    if (prevAxis !== undefined) setPanelCursor(prevAxis, "crosshair");
+    syncTopPanelCursor();
+  };
   React.useEffect(() => {
-    if (dragAxis === null && fftDragAxis === null) return;
-    const onUp = () => {
-      if (zoomRafRef.current) { cancelAnimationFrame(zoomRafRef.current); zoomRafRef.current = 0; }
-      if (fftZoomRafRef.current) { cancelAnimationFrame(fftZoomRafRef.current); fftZoomRafRef.current = 0; }
-      commitLiveZoomsNow();
-      commitLiveFftZoomsNow();
-      setDragAxis(null); setDragStart(null);
-      setFftDragAxis(null); setFftDragStart(null);
-      fftClickStartRef.current = null;
-    };
+    const onUp = () => globalPanEndRef.current();
     document.addEventListener("mouseup", onUp);
     return () => document.removeEventListener("mouseup", onUp);
-  }, [dragAxis, fftDragAxis]);
+  }, []);
 
   const handleResetSlices = () => {
     const resetZooms = AXES.map(() => DEFAULT_ZOOM);
@@ -3534,7 +4479,7 @@ function Show3DSlices() {
         return;
       }
       const state = obliquePlaybackStateRef.current;
-      updateObliqueFromNormalOffset(clampNumber(state.current + delta, state.start, state.end));
+      updateObliqueFromNormalOffset(clampNumber(state.current + delta, state.start, state.end), true);
     };
     const jumpTransportAxis = (axis: number, toEnd: boolean) => {
       event.preventDefault();
@@ -3543,7 +4488,7 @@ function Show3DSlices() {
         return;
       }
       const state = obliquePlaybackStateRef.current;
-      updateObliqueFromNormalOffset(toEnd ? state.end : state.start);
+      updateObliqueFromNormalOffset(toEnd ? state.end : state.start, true);
     };
     switch (event.key) {
       case " ":
@@ -3610,19 +4555,19 @@ function Show3DSlices() {
   const handleFftMouseDown = (event: React.MouseEvent, axis: number) => {
     fftClickStartRef.current = { x: event.clientX, y: event.clientY, axis };
     const view = liveFftZoomsRef.current[axis];
-    setFftDragAxis(axis);
-    setFftDragStart({ x: event.clientX, y: event.clientY, pX: view.panX, pY: view.panY });
+    fftPanDragRef.current = { axis, x: event.clientX, y: event.clientY, pX: view.panX, pY: view.panY };
     liveFftZoomDirtyRef.current = true;
   };
 
   const handleFftMouseMove = (event: React.MouseEvent, axis: number) => {
-    if (fftDragAxis !== axis || !fftDragStart) return;
+    const panDrag = fftPanDragRef.current;
+    if (!panDrag || panDrag.axis !== axis) return;
     const canvas = fftCanvasRefs.current[axis];
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const deltaX = (event.clientX - fftDragStart.x) * (canvas.width / rect.width);
-    const deltaY = (event.clientY - fftDragStart.y) * (canvas.height / rect.height);
-    const newZoom = { ...liveFftZoomsRef.current[axis], panX: fftDragStart.pX + deltaX, panY: fftDragStart.pY + deltaY };
+    const deltaX = (event.clientX - panDrag.x) * (canvas.width / rect.width);
+    const deltaY = (event.clientY - panDrag.y) * (canvas.height / rect.height);
+    const newZoom = { ...liveFftZoomsRef.current[axis], panX: panDrag.pX + deltaX, panY: panDrag.pY + deltaY };
     const next = [...liveFftZoomsRef.current]; next[axis] = newZoom;
     liveFftZoomsRef.current = next;
     if (!fftZoomRafRef.current) {
@@ -3641,8 +4586,7 @@ function Show3DSlices() {
     fftClickStartRef.current = null;
     if (fftZoomRafRef.current) { cancelAnimationFrame(fftZoomRafRef.current); fftZoomRafRef.current = 0; }
     commitLiveFftZoomsNow();
-    setFftDragAxis(null);
-    setFftDragStart(null);
+    fftPanDragRef.current = null;
     if (!click || click.axis !== axis || Math.hypot(event.clientX - click.x, event.clientY - click.y) >= 3) return;
     const canvas = fftCanvasRefs.current[axis];
     if (!canvas) return;
@@ -3658,7 +4602,19 @@ function Show3DSlices() {
     let imgCol = ((mouseX - centerX - view.panX) / view.zoom + centerX) / canvasW * fftW;
     let imgRow = ((mouseY - centerY - view.panY) / view.zoom + centerY) / canvasH * fftH;
     if (imgCol < 0 || imgCol >= fftW || imgRow < 0 || imgRow >= fftH) return;
-    const cachedMag = fftMagCacheRefs.current[axis];
+    let cachedMag = fftMagCacheRefs.current[axis];
+    if (!cachedMag && fftGpuActiveRef.current[axis]) {
+      try {
+        const read = await fftGpuEnginesRef.current[axis]?.readMagnitudeAsync();
+        if (read && read.width === fftW && read.height === fftH) {
+          cachedMag = read.data;
+          fftMagCacheRefs.current[axis] = cachedMag;
+        }
+      } catch (error) {
+        console.error("[Show3DSlices] WebGPU FFT magnitude readback failed", error);
+        return;
+      }
+    }
     if (cachedMag) {
       let snapped: { row: number; col: number };
       try {
@@ -3766,11 +4722,7 @@ function Show3DSlices() {
   const sliceValuesRef = React.useRef(sliceValues);
   if (!playing) sliceValuesRef.current = sliceValues;
   const sliceMaxes = [numSlices - 1, numRows - 1, numCols - 1];
-  // Live thumb mirror: updates per drag-frame so the thumb tracks, WITHOUT touching
-  // the model traits (whose change re-runs the heavy render/layout/crosshair effects).
-  // Those effects key on the three indices, so during a drag (traits unchanged) they don't
-  // run - only the slider JSX re-renders + directPaintPlane paints the GPU image.
-  const [liveSlider, setLiveSlider] = React.useState<number[]>([sliceIndex, rowIndex, colIndex]);
+  // Live slice ref tracks active drag/playback indices without forcing root React commits.
   const liveSliderRef = React.useRef<number[]>([sliceIndex, rowIndex, colIndex]);
   const pendingPaintRef = React.useRef<Map<number, number>>(new Map());
   const sliderPaintRafRef = React.useRef<number | null>(null);
@@ -3784,7 +4736,7 @@ function Show3DSlices() {
     const next = liveSliderRef.current.map((value, axis) => (committed[axis] !== previous[axis] ? committed[axis] : value));
     committedSliceRef.current = committed;
     liveSliderRef.current = next;
-    setLiveSlider(next);
+    topSliceControlRef.current?.setLiveSlice(next[0]);
   }, [sliceIndex, rowIndex, colIndex]);
   React.useEffect(() => {
     return () => {
@@ -3792,10 +4744,9 @@ function Show3DSlices() {
       if (contrastPaintRafRef.current != null) cancelAnimationFrame(contrastPaintRafRef.current);
     };
   }, []);
-  // Without the WebGPU engine the drag paints the top plane on the CPU, with the
-  // steps of the committed paint (extract, log, flip, colormap, zoomed blit), so
-  // the slice follows the thumb instead of appearing on release. Its own
-  // offscreen keeps the committed one a cache of the committed slice.
+  // Without the WebGPU engine the drag paints on the CPU with the committed
+  // pipeline (extract, log, flip, colormap, zoomed blit), so the slice follows
+  // the pointer or thumb smoothly before release.
   const previewOffscreenRef = React.useRef<({ canvas: HTMLCanvasElement; image: ImageData } | undefined)[]>([]);
   const previewCpuPlane = (axis: number, topSliceIndex: number) => {
     const canvas = canvasRefs.current[axis];
@@ -3810,17 +4761,18 @@ function Show3DSlices() {
       preview = { canvas: offscreen, image: new ImageData(sliceW, sliceH) };
       previewOffscreenRef.current[axis] = preview;
     }
+    const seg = paint.alignment?.segment ?? liveObliqueRef.current;
     const slice = axis === 0
       ? extractTopSlice(panelFloats, numCols, numRows, numSlices, topSliceIndex, paint.alignment)
-      : extractOblique(panelFloats, numCols, numRows, numSlices, obliqueSegment.start, obliqueSegment.stop, paint.alignment);
+      : extractOblique(panelFloats, numCols, numRows, numSlices, seg.start, seg.stop, paint.alignment);
     const { vmin, vmax } = volumeDisplayWindow(paint.imageDataRange, paint.imageVminPct, paint.imageVmaxPct, paint.flip);
     renderToOffscreenReuse(maybeFlip(paint.logScale ? applyLogScale(slice) : slice, paint.flip), COLORMAPS[paint.cmap] || COLORMAPS.inferno, vmin, vmax, preview.canvas, preview.image);
     const { w: canvasW, h: canvasH } = paint.canvasSizes[axis];
     drawZoomedOffscreen(ctx, preview.canvas, canvasW, canvasH, liveZoomsRef.current[axis], paint.smooth);
   };
-  // DURING DRAG: only direct-paint (GPU, off React) - do NOT set the model trait,
-  // which would re-render the whole component per drag-frame (the 39->stuck cap).
-  // ON RELEASE (onChangeCommitted): set the trait once so crosshair/title/state sync.
+  // DURING DRAG: only direct-paint (GPU or preview CPU, off React) - do NOT
+  // set model traits or trigger root React commits on every drag-frame.
+  // ON RELEASE: commit the trait once so title/model state sync.
   const paintAndTrackRef = React.useRef<((axis: number, value: number) => void) | null>(null);
   paintAndTrackRef.current = (axis: number, value: number) => {
     if (liveSliderRef.current[axis] === value) return;
@@ -3831,9 +4783,17 @@ function Show3DSlices() {
     liveSliceParamsRef.current = { sliceIndex: next[0], rowIndex: next[1], colIndex: next[2] };
     volumeRenderParamsRef.current = { ...volumeRenderParamsRef.current, ...liveSliceParamsRef.current };
     if (axis === 0) {
+      topSliceControlRef.current?.setLiveSlice(next[0]);
+      const cs0 = canvasSizesRef.current[0];
+      if (cs0 && canvasRefs.current[0]) {
+        canvasRefs.current[0].setAttribute(
+          "aria-label",
+          `XY slice ${next[0] + 1} of ${numSlices} along ${axisLabels[0]} axis${title ? `: ${title}` : ""} (${cs0.w} by ${cs0.h} px)`,
+        );
+      }
       scheduleLiveFft([0], { sliceIndex: next[0] });
-    } else if (!obliqueSegment.explicit) {
-      const [rawStart, rawStop] = obliqueLineEndpoints(numCols, numRows, next[2], next[1], obliqueAngle);
+    } else if (!liveObliqueRef.current.explicit) {
+      const [rawStart, rawStop] = obliqueLineEndpoints(numCols, numRows, next[2], next[1], liveObliqueRef.current.angleDeg);
       const start = clampPointToImage(rawStart, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
       const stop = clampPointToImage(rawStop, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
       scheduleLiveFft([1], { segment: { start, stop } });
@@ -3846,12 +4806,12 @@ function Show3DSlices() {
       pendingPaintRef.current = new Map();
       for (const [pendingAxis, pendingValue] of pending) {
         if (!directPaintPlane(pendingAxis, pendingValue) && pendingAxis === 0) previewCpuPlane(0, pendingValue);
+        if (pendingAxis === 0) drawSliceOverlayRef.current?.(1);
       }
       renderVolumePlanesLive();
-      setLiveSlider(liveSliderRef.current);
     });
   };
-  const paintContrastRange = (min: number, max: number) => {
+  const paintContrastRange = React.useCallback((min: number, max: number) => {
     contrastPreviewRef.current = [min, max];
     if (contrastPaintRafRef.current != null) return;
     contrastPaintRafRef.current = requestAnimationFrame(() => {
@@ -3873,12 +4833,28 @@ function Show3DSlices() {
       }
       renderVolumePlanesLive();
     });
-  };
+  }, [directPaintPlane, renderVolumePlanesLive, sliceDims.length, volumeTextureRangeForPercent]);
+  const commitContrastRange = React.useCallback((min: number, max: number) => {
+    // User drag overrides Auto. Commit once on release so dragging stays local.
+    if (contrastPaintRafRef.current != null) {
+      cancelAnimationFrame(contrastPaintRafRef.current);
+      contrastPaintRafRef.current = null;
+    }
+    contrastPreviewRef.current = null;
+    keepRestoredAutoRef.current = false;
+    if (autoContrast) {
+      manualImageRangeBeforeAutoRef.current = null;
+      setAutoContrast(false);
+    }
+    setImageVminPct(min);
+    setImageVmaxPct(max);
+  }, [autoContrast, setAutoContrast, setImageVmaxPct, setImageVminPct]);
   commitSliceValuesRef.current = () => {
     const [liveSliceIndex, liveRowIndex, liveColIndex] = liveSliderRef.current;
     if (sliceIndex !== liveSliceIndex) setSliceIndex(liveSliceIndex);
     if (rowIndex !== liveRowIndex) setRowIndex(liveRowIndex);
     if (colIndex !== liveColIndex) setColIndex(liveColIndex);
+    commitPendingObliqueDragRef.current();
   };
   const stopPlaybackAndRewind = () => {
     setPlaying(false);
@@ -3893,21 +4869,23 @@ function Show3DSlices() {
       } else {
         const start = obliquePlaybackStateRef.current.start;
         obliquePlaybackStateRef.current = { ...obliquePlaybackStateRef.current, current: start };
-        updateObliqueFromNormalOffset(start);
+        updateObliqueFromNormalOffset(start, true);
       }
     }
     sliceValuesRef.current = next;
   };
-  const loopSliderValues = (axis: number) => {
-    return [loopStarts[axis], liveSlider[axis], effectiveLoopEnds[axis]];
-  };
-  const handleLoopSliderChange = (axis: number, values: number[]) => {
-    paintAndTrackRef.current?.(axis, values[1]);
-    if (values[0] === loopStartsRef.current[axis] && values[2] === loopEndsRef.current[axis]) return;
+  const handleTopLiveSlice = React.useCallback((value: number) => {
+    paintAndTrackRef.current?.(0, value);
+  }, []);
+  const handleTopCommitSlice = React.useCallback((value: number) => {
+    setSliceIndex(value);
+  }, [setSliceIndex]);
+  const handleTopLiveLoopRange = React.useCallback((start: number, end: number) => {
+    if (start === loopStartsRef.current[0] && end === loopEndsRef.current[0]) return;
     const nextStarts = [...loopStartsRef.current];
     const nextEnds = [...loopEndsRef.current];
-    nextStarts[axis] = values[0];
-    nextEnds[axis] = values[2];
+    nextStarts[0] = start;
+    nextEnds[0] = end;
     loopStartsRef.current = nextStarts;
     loopEndsRef.current = nextEnds;
     pendingLoopRangeRef.current = { starts: nextStarts, ends: nextEnds };
@@ -3921,51 +4899,81 @@ function Show3DSlices() {
         setLoopEnds(pending.ends);
       });
     }
-  };
-  const handleLoopSliderCommit = (axis: number, values: number[]) => {
+  }, [setLoopEnds, setLoopStarts]);
+  const handleTopCommitLoopRange = React.useCallback((start: number, value: number, end: number) => {
     if (loopRangeRafRef.current != null) {
       cancelAnimationFrame(loopRangeRafRef.current);
       loopRangeRafRef.current = null;
     }
-    const startsChanged = values[0] !== loopStartsRef.current[axis];
-    const endsChanged = values[2] !== loopEndsRef.current[axis];
+    const startsChanged = start !== loopStartsRef.current[0];
+    const endsChanged = end !== loopEndsRef.current[0];
     pendingLoopRangeRef.current = null;
     if (startsChanged || endsChanged) {
       const nextStarts = [...loopStartsRef.current];
       const nextEnds = [...loopEndsRef.current];
-      nextStarts[axis] = values[0];
-      nextEnds[axis] = values[2];
+      nextStarts[0] = start;
+      nextEnds[0] = end;
       loopStartsRef.current = nextStarts;
       loopEndsRef.current = nextEnds;
       setLoopStarts(nextStarts);
       setLoopEnds(nextEnds);
     }
-    [setSliceIndex, setRowIndex, setColIndex][axis](values[1]);
-  };
-  const handleLoopSliderPointerDownCapture = (axis: number, event: React.PointerEvent<HTMLSpanElement>) => {
-    if (event.button !== 0) return;
-    const max = sliceMaxes[axis];
-    trackSliderPress(event, (fraction) => Math.max(0, Math.min(max, Math.round(fraction * max))), (value, released) => {
-      paintAndTrackRef.current?.(axis, value);
-      if (released) [setSliceIndex, setRowIndex, setColIndex][axis](value);
-    });
-  };
+    paintAndTrackRef.current?.(0, value);
+    setSliceIndex(value);
+  }, [setLoopEnds, setLoopStarts, setSliceIndex]);
+  const scheduleObliqueLivePaintRef = React.useRef(scheduleObliqueLivePaint);
+  scheduleObliqueLivePaintRef.current = scheduleObliqueLivePaint;
+  const commitObliqueGeometryRef = React.useRef(commitObliqueGeometry);
+  commitObliqueGeometryRef.current = commitObliqueGeometry;
+  const handleObliqueLiveAngle = React.useCallback((
+    angle: number,
+    _bounds: [number, number] | null,
+    geom: { start: ImagePoint; stop: ImagePoint; colIndex: number; rowIndex: number },
+  ) => {
+    scheduleObliqueLivePaintRef.current(geom.start, geom.stop, angle, geom.colIndex, geom.rowIndex, null);
+  }, []);
+  const handleObliqueCommitAngle = React.useCallback((
+    angle: number,
+    bounds: [number, number] | null,
+    geom: { start: ImagePoint; stop: ImagePoint; colIndex: number; rowIndex: number },
+  ) => {
+    commitObliqueGeometryRef.current(geom.start, geom.stop, angle, { angleBounds: bounds, positionBounds: null });
+  }, []);
+  const handleObliqueLivePosition = React.useCallback((
+    offset: number,
+    bounds: [number, number] | null,
+    geom: { start: ImagePoint; stop: ImagePoint; colIndex: number; rowIndex: number },
+  ) => {
+    if (bounds) {
+      obliquePlaybackStateRef.current = {
+        ...obliquePlaybackStateRef.current,
+        current: offset,
+        start: bounds[0],
+        end: bounds[1],
+      };
+    }
+    scheduleObliqueLivePaintRef.current(geom.start, geom.stop, liveObliqueRef.current.angleDeg, geom.colIndex, geom.rowIndex, offset);
+  }, []);
+  const handleObliqueCommitPosition = React.useCallback((
+    _offset: number,
+    bounds: [number, number] | null,
+    geom: { start: ImagePoint; stop: ImagePoint; colIndex: number; rowIndex: number },
+  ) => {
+    commitObliqueGeometryRef.current(geom.start, geom.stop, liveObliqueRef.current.angleDeg, { positionBounds: bounds });
+  }, []);
+
   // Over-clip detection: user dragged hist thumbs past data peak → image goes black.
   // Compute effective vmin/vmax in data units, compare against 1st/99th percentile of histogram.
   // If vmin > 99% of data OR vmax < 1% of data, no visible content.
-  const imageClipBounds = React.useMemo(() => {
-    if (!imageHistogramData || imageHistogramData.length === 0) return null;
-    return percentileClip(imageHistogramData, 1, 99);
-  }, [imageHistogramData]);
   const isOverClipped = (() => {
     if (autoActive) return false;
-    if (imageVminPct <= 0 && imageVmaxPct >= 100) return false;
-    if (!imageClipBounds) return false;
+    if (effectiveImageVminPct <= 0 && effectiveImageVmaxPct >= 100) return false;
+    if (!currentHistStats) return false;
     const span = displayDataRange.max - displayDataRange.min;
     if (span <= 0) return false;
-    const vmin = displayDataRange.min + (imageVminPct / 100) * span;
-    const vmax = displayDataRange.min + (imageVmaxPct / 100) * span;
-    return vmin >= imageClipBounds.vmax || vmax <= imageClipBounds.vmin;
+    const vmin = displayDataRange.min + (effectiveImageVminPct / 100) * span;
+    const vmax = displayDataRange.min + (effectiveImageVmaxPct / 100) * span;
+    return vmin >= currentHistStats.p1_99.vmax || vmax <= currentHistStats.p1_99.vmin;
   })();
 
   // Few-slice layout: depth axis much smaller than lateral. Show the top panel
@@ -3981,33 +4989,11 @@ function Show3DSlices() {
   ];
   const obliqueAngleMinBound = clampNumber(rawObliqueAngleMinBound, obliqueAngleSliderMin, obliqueAngleSliderMax);
   const obliqueAngleMaxBound = clampNumber(rawObliqueAngleMaxBound, obliqueAngleMinBound, obliqueAngleSliderMax);
-  const boundedObliqueAngle = clampNumber(obliqueAngle, obliqueAngleMinBound, obliqueAngleMaxBound);
-  const obliqueAngleSliderValues = [
-    obliqueAngleMinBound,
-    boundedObliqueAngle,
-    obliqueAngleMaxBound,
-  ];
   const updateObliqueAngleWithinBounds = (angle: number, minBound = obliqueAngleMinBound, maxBound = obliqueAngleMaxBound) => {
     const nextAngle = clampNumber(angle, minBound, maxBound);
-    if (Math.round(nextAngle) !== Math.round(obliqueAngle)) applyObliqueAngle(nextAngle);
-  };
-  const handleObliqueAngleSliderChange = (values: number[]) => {
-    setObliqueAngleBounds([values[0], values[2]]);
-    updateObliqueAngleWithinBounds(values[1], values[0], values[2]);
-  };
-  const handleObliqueAnglePointerDownCapture = (event: React.PointerEvent<HTMLSpanElement>) => {
-    if (event.button !== 0) return;
-    holdObliquePlayback();
-    trackSliderPress(event, (fraction) => Math.round(clampNumber(
-      obliqueAngleSliderMin + fraction * (obliqueAngleSliderMax - obliqueAngleSliderMin), obliqueAngleMinBound, obliqueAngleMaxBound,
-    )), (value) => updateObliqueAngleWithinBounds(value));
+    if (Math.round(nextAngle) !== Math.round(liveObliqueRef.current.angleDeg)) applyObliqueAngle(nextAngle);
   };
   const obliqueCurrentOffset = obliqueCenterOffset(numCols, numRows, obliqueAngle, obliqueSegment.start, obliqueSegment.stop);
-  // Plane center in image coordinates. Position measures along the plane normal,
-  // which turns with Angle, so its number moves on rotation even when the cut
-  // does not; the center is stated in fixed image pixels instead.
-  const obliqueCenterCol = (obliqueSegment.start.col + obliqueSegment.stop.col) / 2;
-  const obliqueCenterRow = (obliqueSegment.start.row + obliqueSegment.stop.row) / 2;
   const [obliqueDeltaMin, obliqueDeltaMax] = obliqueSegmentOffsetBounds(
     numCols,
     numRows,
@@ -4018,78 +5004,29 @@ function Show3DSlices() {
   );
   const obliqueOffsetMin = Math.ceil(obliqueCurrentOffset + obliqueDeltaMin);
   const obliqueOffsetMax = Math.floor(obliqueCurrentOffset + obliqueDeltaMax);
-  const obliqueOffset = liveObliqueOffset ?? clampNumber(Math.round(obliqueCurrentOffset), obliqueOffsetMin, obliqueOffsetMax);
-  const beginObliquePositionDrag = () => {
-    holdObliquePlayback();
-    const currentOffset = obliqueCenterOffset(numCols, numRows, obliqueAngle, obliqueSegment.start, obliqueSegment.stop);
-    const [minDelta, maxDelta] = obliqueSegmentOffsetBounds(numCols, numRows, obliqueAngle, obliqueSegment.start, obliqueSegment.stop, OBLIQUE_PROFILE_EDGE_INSET);
-    obliquePositionDragRef.current = {
-      angleDeg: obliqueAngle,
-      currentOffset,
-      minOffset: Math.ceil(currentOffset + minDelta),
-      maxOffset: Math.floor(currentOffset + maxDelta),
-      start: { ...obliqueSegment.start },
-      stop: { ...obliqueSegment.stop },
-    };
-    setLiveObliqueOffset(Math.round(currentOffset));
-  };
-  const endObliquePositionDrag = () => {
-    obliquePositionDragRef.current = null;
-    setLiveObliqueOffset(null);
-  };
-  const obliquePositionSliderMin = obliquePositionDragRef.current?.minOffset ?? obliqueOffsetMin;
-  const obliquePositionSliderMax = obliquePositionDragRef.current?.maxOffset ?? obliqueOffsetMax;
+  const obliqueOffset = clampNumber(Math.round(obliqueCurrentOffset), obliqueOffsetMin, obliqueOffsetMax);
   const [rawObliquePositionMinBound, rawObliquePositionMaxBound] = obliquePositionBounds ?? [
-    obliquePositionSliderMin,
-    obliquePositionSliderMax,
+    obliqueOffsetMin,
+    obliqueOffsetMax,
   ];
   const obliquePositionMinBound = clampNumber(
     rawObliquePositionMinBound,
-    obliquePositionSliderMin,
-    obliquePositionSliderMax,
+    obliqueOffsetMin,
+    obliqueOffsetMax,
   );
   const obliquePositionMaxBound = clampNumber(
     rawObliquePositionMaxBound,
     obliquePositionMinBound,
-    obliquePositionSliderMax,
+    obliqueOffsetMax,
   );
   const boundedObliqueOffset = clampNumber(obliqueOffset, obliquePositionMinBound, obliquePositionMaxBound);
-  const obliquePositionSliderValues = [
-    obliquePositionMinBound,
-    boundedObliqueOffset,
-    obliquePositionMaxBound,
-  ];
-  obliquePlaybackStateRef.current = {
-    current: boundedObliqueOffset,
-    start: obliquePositionMinBound,
-    end: obliquePositionMaxBound,
-  };
-  const slicePanelCursor = (axis: number) => {
-    if (axis === 0) {
-      if (obliqueHandleDragRef.current || dragAxis === axis) return "grabbing";
-      if (obliqueHoverTarget === "endpoint" || obliqueHoverTarget === "line") return "grab";
-    }
-    return dragAxis === axis ? "grabbing" : "crosshair";
-  };
-  const handleObliquePositionChange = (values: number[]) => {
-    setObliquePositionBounds([values[0], values[2]]);
-    updateObliqueFromNormalOffset(clampNumber(values[1], values[0], values[2]));
-  };
-  const handleObliquePositionCommit = (values: number[]) => {
-    setObliquePositionBounds([values[0], values[2]]);
-    updateObliqueFromNormalOffset(clampNumber(values[1], values[0], values[2]));
-    endObliquePositionDrag();
-  };
-  const handleObliquePositionPointerDownCapture = (event: React.PointerEvent<HTMLSpanElement>) => {
-    beginObliquePositionDrag();
-    if (event.button !== 0) return;
-    trackSliderPress(event, (fraction) => Math.round(clampNumber(
-      obliquePositionSliderMin + fraction * (obliquePositionSliderMax - obliquePositionSliderMin), obliquePositionMinBound, obliquePositionMaxBound,
-    )), (value, released) => {
-      updateObliqueFromNormalOffset(value);
-      if (released) endObliquePositionDrag();
-    });
-  };
+  if (!liveObliqueDirtyRef.current) {
+    obliquePlaybackStateRef.current = {
+      current: boundedObliqueOffset,
+      start: obliquePositionMinBound,
+      end: obliquePositionMaxBound,
+    };
+  }
   const controlRowHeight = 28;
   const denseControlRow = {
     ...controlRow,
@@ -4523,7 +5460,7 @@ function Show3DSlices() {
               {/* displayH is the slice-stretched height on depth panels. */}
               <Box
                 ref={(el: HTMLDivElement | null) => { imageBoxRefs.current[axis] = el; }}
-                sx={{ ...container.imageBox, width: canvasW, height: displayH, cursor: slicePanelCursor(axis), borderColor: PLANE_COLORS[axis] }}
+                sx={{ ...container.imageBox, width: canvasW, height: displayH, cursor: "crosshair", borderColor: PLANE_COLORS[axis] }}
                 onMouseDown={(event) => handleMouseDown(event, axis)}
                 onMouseMove={(event) => handleMouseMove(event, axis)}
                 onMouseUp={(event) => handleMouseUp(event, axis)}
@@ -4539,7 +5476,7 @@ function Show3DSlices() {
                   style={{ width: canvasW, height: displayH, imageRendering: smooth ? "auto" : "pixelated" }}
                   role="img"
                   aria-label={axis === 0
-                    ? `XY slice ${liveSlider[0] + 1} of ${numSlices} along ${axisLabels[0]} axis${title ? `: ${title}` : ""} (${canvasW} by ${canvasH} px)`
+                    ? `XY slice ${liveSliderRef.current[0] + 1} of ${numSlices} along ${axisLabels[0]} axis${title ? `: ${title}` : ""} (${canvasW} by ${canvasH} px)`
                     : `Oblique vertical slice at ${obliqueAngle.toFixed(1)} degrees, position ${Math.round(obliqueCurrentOffset)}${title ? `: ${title}` : ""} (${canvasW} by ${canvasH} px)`}
                 />
                 <canvas
@@ -4552,15 +5489,15 @@ function Show3DSlices() {
                   style={{ position: "absolute", top: 0, left: 0, width: canvasW, height: displayH, pointerEvents: "none" }}
                   aria-hidden="true"
                 />
-                {cursorInfo && cursorInfo.view === panelName && (
-                  <Box sx={{ position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}>
-                    <Typography sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}>
-                      ({cursorInfo.row}, {cursorInfo.col}) {formatNumber(axis === 0 && panelFloats
-                        ? panelFloats[liveSlider[0] * numRows * numCols + cursorInfo.row * numCols + cursorInfo.col]
-                        : cursorInfo.value)}
-                    </Typography>
-                  </Box>
-                )}
+                <Box
+                  ref={(el: HTMLDivElement | null) => { cursorBoxRefs.current[axis] = el; }}
+                  sx={{ display: "none", position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}
+                >
+                  <Typography
+                    ref={(el: HTMLElement | null) => { cursorTextRefs.current[axis] = el; }}
+                    sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}
+                  />
+                </Box>
                 {axis === 0 && maskEnabled && <div
                   ref={maskBox} aria-label="XY mask" title="Drag to move. Drag a corner to resize."
                   style={{ position: "absolute", boxSizing: "border-box", outline: "1px solid rgba(255,255,255,.65)", cursor: "move", touchAction: "none" }}
@@ -4599,7 +5536,7 @@ function Show3DSlices() {
                 <Box sx={{ mt: `${SPACING.SM}px` }}>
                   <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: `${SPACING.XS}px`, height: 20 }}>
                     <Stack direction="row" alignItems="center" sx={{ overflow: "hidden" }}>
-                      <Typography variant="caption" sx={{ ...typography.label, fontSize: 10, flexShrink: 0 }}>
+                      <Typography ref={(el) => { fftCaptionRefs.current[axis] = el; }} variant="caption" sx={{ ...typography.label, fontSize: 10, flexShrink: 0 }}>
                         {`FFT ${axis === 0 ? "Top" : `oblique ${obliqueAngle.toFixed(1)}°`}${fftPath === "CPU" ? " (CPU fallback)" : ""}`}
                       </Typography>
                       {fftClickInfo && fftClickInfo.axis === axis && (
@@ -4619,7 +5556,7 @@ function Show3DSlices() {
                     onMouseDown={(event) => handleFftMouseDown(event, axis)}
                     onMouseMove={(event) => handleFftMouseMove(event, axis)}
                     onMouseUp={(event) => handleFftMouseUp(event, axis)}
-                    onMouseLeave={() => { fftClickStartRef.current = null; setFftDragAxis(null); setFftDragStart(null); }}
+                    onMouseLeave={() => { fftClickStartRef.current = null; fftPanDragRef.current = null; }}
                     onWheel={(event) => handleFftWheel(event, axis)}
                     onDoubleClick={() => handleFftDoubleClick(axis)}
                   >
@@ -4628,9 +5565,15 @@ function Show3DSlices() {
                       ref={(el) => { fftCanvasRefs.current[axis] = el; }}
                       width={canvasW}
                       height={canvasH}
-                      style={{ width: canvasW, height: displayH, imageRendering: smooth ? "auto" : "pixelated" }}
+                      style={{ width: canvasW, height: displayH, imageRendering: smooth ? "auto" : "pixelated", opacity: fftGpuActive[axis] ? 0 : 1 }}
                       role="img"
                       aria-label={`FFT power spectrum of ${panelName} slice (reciprocal space, ${canvasW} by ${canvasH} px)`}
+                    />
+                    <canvas
+                      ref={(el) => { fftGpuCanvasRefs.current[axis] = el; }}
+                      data-quantem-fft-webgpu={fftGpuActive[axis] ? "true" : "false"}
+                      style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none", opacity: fftGpuActive[axis] ? 1 : 0 }}
+                      aria-hidden="true"
                     />
                     <canvas
                       ref={(el) => { fftOverlayRefs.current[axis] = el; }}
@@ -4642,111 +5585,43 @@ function Show3DSlices() {
               )}
               <Box sx={{ ...controlRow, mt: `${SPACING.SM}px`, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg, width: canvasW, maxWidth: canvasW, boxSizing: "border-box", ...(axis === 1 ? { flexDirection: "column", alignItems: "stretch", gap: `${SPACING.XS}px` } : {}) }}>
                 {axis === 1 ? (
-                  <>
-                    <Box sx={{ display: "flex", alignItems: "center", gap: `${SPACING.SM}px`, minHeight: 18 }}>
-                      <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0, minWidth: 42 }}>Angle</Typography>
-                      <Slider
-                        value={obliqueAngleSliderValues}
-                        min={obliqueAngleSliderMin}
-                        max={obliqueAngleSliderMax}
-                        step={1}
-                        onPointerDownCapture={handleObliqueAnglePointerDownCapture}
-                        onChange={(_, value) => handleObliqueAngleSliderChange(value as number[])}
-                        onChangeCommitted={(_, value) => handleObliqueAngleSliderChange(value as number[])}
-                        disableSwap
-                        size="small"
-                        sx={rangeSliderSx}
-                        aria-label={`Oblique plane angle ${Math.round(boundedObliqueAngle)} degrees within ${obliqueAngleMinBound} to ${obliqueAngleMaxBound}`}
-                        valueLabelDisplay="off"
-                        valueLabelFormat={(value) => `${value as number}°`}
-                      />
-                      <Typography sx={{ ...typography.value, color: themeColors.textMuted, minWidth: 36, textAlign: "right", flexShrink: 0 }}>
-                        {Math.round(boundedObliqueAngle)}°
-                      </Typography>
-                    </Box>
-                    <Box sx={{ display: "flex", alignItems: "center", gap: `${SPACING.SM}px`, minHeight: 18 }}>
-                      <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0, minWidth: 42 }}>Position</Typography>
-                      <Slider
-                        value={obliquePositionSliderValues}
-                        min={obliquePositionSliderMin}
-                        max={obliquePositionSliderMax}
-                        step={1}
-                        onPointerDownCapture={handleObliquePositionPointerDownCapture}
-                        onChange={(_, value) => handleObliquePositionChange(value as number[])}
-                        onChangeCommitted={(_, value) => {
-                          handleObliquePositionCommit(value as number[]);
-                        }}
-                        disableSwap
-                        size="small"
-                        sx={rangeSliderSx}
-                        aria-label={`Oblique plane position ${boundedObliqueOffset} within ${obliquePositionMinBound} to ${obliquePositionMaxBound}`}
-                        valueLabelDisplay="off"
-                        valueLabelFormat={(value) => `${value as number}`}
-                      />
-                      <Typography sx={{ ...typography.value, color: themeColors.textMuted, minWidth: 36, textAlign: "right", flexShrink: 0 }}>
-                        {boundedObliqueOffset}
-                      </Typography>
-                    </Box>
-                    {/* Position is measured along the plane normal, an axis that
-                        turns with Angle, so it shifts on rotation even when the cut
-                        has not moved. The center reports the same plane in fixed
-                        image pixels. It holds steady while a rotation leaves the
-                        chord inside the image; near an edge the endpoint clamp in
-                        applyObliqueAngle shortens the segment and does move
-                        the midpoint, so the center shifts there too. */}
-                    <Box sx={{ display: "flex", alignItems: "center", gap: `${SPACING.SM}px`, minHeight: 14 }}>
-                      <Typography
-                        sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0, minWidth: 42 }}
-                        title="Plane center (row, col) in image px. Steady under rotation unless the cut is clamped at an image edge."
-                      >
-                        Center
-                      </Typography>
-                      <Typography sx={{ ...typography.value, color: themeColors.textMuted, flexShrink: 0 }}>
-                        {`(${Math.round(obliqueCenterRow)}, ${Math.round(obliqueCenterCol)})`}
-                      </Typography>
-                    </Box>
-                  </>
-                ) : (
-                  <>
-                <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>{axisLabels[0]}</Typography>
-                {loop ? (
-                  <Slider
-                    value={loopSliderValues(axis)}
-                    onPointerDownCapture={(event) => handleLoopSliderPointerDownCapture(axis, event)}
-                    onChange={(_, value) => {
-                      handleLoopSliderChange(axis, value as number[]);
-                    }}
-                    onChangeCommitted={(_, value) => {
-                      handleLoopSliderCommit(axis, value as number[]);
-                    }}
-                    disableSwap
-                    min={0}
-                    max={sliceMaxes[axis]}
-                    size="small"
-                    valueLabelDisplay="off"
-                    sx={rangeSliderSx}
-                    aria-label={`Loop range and current top slice (${liveSlider[axis] + 1} of ${sliceMaxes[axis] + 1}, loop ${loopStarts[axis] + 1} to ${effectiveLoopEnds[axis] + 1})`}
-                    valueLabelFormat={(value) => `${value as number}`}
+                  <ObliqueControlsPanel
+                    ref={obliqueControlsRef}
+                    numCols={numCols}
+                    numRows={numRows}
+                    angleDeg={obliqueAngle}
+                    angleBounds={obliqueAngleBounds}
+                    start={obliqueSegment.start}
+                    stop={obliqueSegment.stop}
+                    positionBounds={obliquePositionBounds}
+                    rangeSliderSx={rangeSliderSx}
+                    controlLabelSx={controlLabel}
+                    valueSx={typography.value}
+                    textMutedColor={themeColors.textMuted}
+                    onHoldPlayback={holdObliquePlayback}
+                    onLiveAngle={handleObliqueLiveAngle}
+                    onCommitAngle={handleObliqueCommitAngle}
+                    onLivePosition={handleObliqueLivePosition}
+                    onCommitPosition={handleObliqueCommitPosition}
                   />
                 ) : (
-                  <Slider
-                    value={liveSlider[axis]}
-                    min={0}
+                  <TopSliceControl
+                    ref={topSliceControlRef}
+                    axisLabel={axisLabels[0]}
+                    sliceIndex={sliceIndex}
                     max={sliceMaxes[axis]}
-                    onChange={(_, value) => paintAndTrackRef.current!(0, value as number)}
-                    onChangeCommitted={(_, value) => setSliceIndex(value as number)}
-                    size="small"
-                    sx={{ ...sliderStyles.small, flex: 1, minWidth: 40 }}
-                    aria-label={`Top slice ${liveSlider[axis] + 1} of ${sliceMaxes[axis] + 1}`}
-                    valueLabelDisplay="off"
-                    valueLabelFormat={(value) => `${value as number}`}
+                    loop={loop}
+                    loopStart={loopStarts[axis]}
+                    loopEnd={effectiveLoopEnds[axis]}
+                    rangeSliderSx={rangeSliderSx}
+                    controlLabelSx={controlLabel}
+                    valueSx={typography.value}
+                    textMutedColor={themeColors.textMuted}
+                    onLiveSlice={handleTopLiveSlice}
+                    onCommitSlice={handleTopCommitSlice}
+                    onLiveLoopRange={handleTopLiveLoopRange}
+                    onCommitLoopRange={handleTopCommitLoopRange}
                   />
-                )}
-                {/* Slices count from 1 here, as in the slider's accessible name; the slice_index trait stays 0-based. */}
-                <Typography sx={{ ...typography.value, color: themeColors.textMuted, minWidth: 28, textAlign: "right", flexShrink: 0 }}>
-                  {liveSlider[axis] + 1}/{sliceMaxes[axis] + 1}
-                </Typography>
-                  </>
                 )}
               </Box>
             </Box>
@@ -4942,22 +5817,13 @@ function Show3DSlices() {
           <Box sx={{ display: "flex", flexDirection: "row", gap: `${SPACING.SM}px`, alignItems: "flex-start", justifyContent: "flex-start" }}>
             <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end", justifyContent: "flex-start" }}>
               <Histogram
-                data={imageHistogramData}
-                vminPct={imageVminPct}
-                vmaxPct={imageVmaxPct}
-                onRangeChange={(min, max) => {
-                  paintContrastRange(min, max);
-                }}
-                onRangeCommit={(min, max) => {
-                  // User drag overrides Auto. Commit once on release so dragging stays local.
-                  contrastPreviewRef.current = null;
-                  if (autoContrast) {
-                    manualImageRangeBeforeAutoRef.current = null;
-                    setAutoContrast(false);
-                  }
-                  setImageVminPct(min);
-                  setImageVmaxPct(max);
-                }}
+                data={null}
+                bins={currentHistStats?.bins256 ?? null}
+                vminPct={effectiveImageVminPct}
+                vmaxPct={effectiveImageVmaxPct}
+                onRangeChange={commitContrastRange}
+                onRangePreview={paintContrastRange}
+                onRangeCommit={commitContrastRange}
                 width={histogramW}
                 height={histogramH}
                 theme={themeInfo.theme === "dark" ? "dark" : "light"}

@@ -50,8 +50,8 @@ fn scaled(value: f32) -> f32 {
 }
 @compute @workgroup_size(256)
 fn reduce(@builtin(local_invocation_index) lane: u32) {
-  var lo = 1.0e38;
-  var hi = -1.0e38;
+  var lo = 3.4e38;
+  var hi = -3.4e38;
   for (var index = lane; index < config.groups; index += 256u) {
     lo = min(lo, partials[index].x);
     hi = max(hi, partials[index].y);
@@ -133,8 +133,8 @@ var<workgroup> sMax: array<f32, 256>;
 
 @compute @workgroup_size(256)
 fn reduce(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
-  var local_min = 1.0e38;
-  var local_max = -1.0e38;
+  var local_min = 3.4e38;
+  var local_max = -3.4e38;
   let stride = range_stride();
   let steps = range_steps(stride);
   for (var step = 0u; step < steps; step = step + 1u) {
@@ -187,8 +187,8 @@ fn read_u8(index: u32) -> f32 {
 
 @compute @workgroup_size(256)
 fn reduce(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
-  var local_min = 1.0e38;
-  var local_max = -1.0e38;
+  var local_min = 3.4e38;
+  var local_max = -3.4e38;
   let stride = range_stride();
   let steps = range_steps(stride);
   for (var step = 0u; step < steps; step = step + 1u) {
@@ -392,9 +392,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (params.log_scale == 1u) {
     if (val >= 0.0) { val = log(1.0 + val); } else { val = -log(1.0 - val); }
   }
-  let span = range_in.vmax - range_in.vmin;
-  let vmin = range_in.vmin + span * (params.vmin_pct / 100.0);
-  let vmax = range_in.vmin + span * (params.vmax_pct / 100.0);
+  let half_span = range_in.vmax * 0.5 - range_in.vmin * 0.5;
+  let vmin = range_in.vmin + half_span * (2.0 * clamp(params.vmin_pct, 0.0, 100.0) / 100.0);
+  let vmax = range_in.vmin + half_span * (2.0 * clamp(params.vmax_pct, 0.0, 100.0) / 100.0);
   let t = display_normalize(val, vmin, vmax);
   let lutIdx = min(u32(t * 255.0), 255u);
   let rgb = lut[lutIdx];

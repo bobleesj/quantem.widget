@@ -594,8 +594,8 @@ class GPUDisplayFilterEngine {
 
   /** _bin2 stage: 0.5x bilinear down, optional smooth, bilinear back up. */
   stageBin2(plane: GPUPlane, sigma: number | null): GPUPlane {
-    const outW = pythonRound(plane.width * 0.5);
-    const outH = pythonRound(plane.height * 0.5);
+    const outW = Math.max(1, pythonRound(plane.width * 0.5));
+    const outH = Math.max(1, pythonRound(plane.height * 0.5));
     let binned = this.stageResample(plane, outW, outH);
     if (sigma !== null) binned = this.stageGaussian(binned, Math.max(1.0, sigma / 2.5));
     return this.stageResample(binned, plane.width, plane.height);

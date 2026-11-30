@@ -42,7 +42,12 @@ import { useTheme, WIDGET_UI_FONT as SHOW4DSTEM_UI_FONT, WIDGET_TYPOGRAPHY as ty
 import { SPACING, controlRow, compactButton, switchStyles, upwardMenuProps, controlPanel, reorderBadgeSx, panelStarButtonSx } from "../controlStyles";
 import { COLORMAPS, COLORMAP_NAMES, GPUColormapEngine, applyColormap, reverseLut } from "../display/colormaps";
 import { DisplayFFT, getDisplayFFT, fft2dAsync, fftshift, computeMagnitude, autoEnhanceFFT, nextPow2, applyHannWindow2D, fftClickReadout, zeroPadTopLeft } from "../display/fft";
+import { GPUFftDisplayEngine, type FftDisplayOptions } from "../display/fftDisplay";
 import { cropMaskedRegion, findFFTPeakBrowser, sampleLineProfileBrowser } from "../display/geometry";
+import { computePaddedIdpcGpuBuffer, isPow2Dims } from "./idpcPadded";
+import { reduceComputeFramesByMode, type ScanChunkBuffer } from "./scanRoiReduce";
+import { resolveFftClickSnap } from "./fftClickSnap";
+import { computeRowColumnMetrics, computeViCanvasSizePx } from "./layoutSizing";
 import {
   buildDetectorMask,
   buildFullDetectorMask,
@@ -52,7 +57,7 @@ import {
 import { isRansBatch, type RansDetectorCompute } from "../.generated/engine/detector/webgpu/rans";
 import { RansResidentSeries } from "../.generated/engine/detector/webgpu/rans-series";
 import { qemHttpFiles, type QemByteFile } from "../.generated/engine/detector/webgpu/qem-source";
-import { currentGPUDevice, getGPUDevice } from "../display/device";
+import { currentGPUDevice, getGPUDevice, onGPULost } from "../display/device";
 import { readH5MasterInfo, readH5Volume } from "../.generated/engine/io/hdf5/webgpu/h5reader";
 import { decodeBslz4Batch, type Bslz4Spec } from "../.generated/engine/io/hdf5/webgpu/bslz4";
 import {
@@ -3052,6 +3057,7 @@ function Show4DSTEM() {
       positionRequests.clear();
       scanPositionOptimisticRef.current = null;
       scanPositionPendingRef.current = null;
+      scanPositionLiveRef.current = null;
       if (scanPositionRafRef.current !== null) cancelAnimationFrame(scanPositionRafRef.current);
       scanPositionRafRef.current = null;
       scanPositionCurrentRef.current = [Number(model.get("pos_row")), Number(model.get("pos_col"))];
@@ -3071,6 +3077,8 @@ function Show4DSTEM() {
       model.off("comm_live_update comm:close destroy", stop);
     };
   }, [model, positionRequests]);
+  const scanPositionLiveRef = React.useRef<[number, number] | null>(null);
+  const drawViUiNowRef = React.useRef<(() => void) | null>(null);
   const writeQueuedScanPosition = React.useCallback(() => {
     const pending = scanPositionPendingRef.current;
     if (!pending) return;
@@ -3081,6 +3089,8 @@ function Show4DSTEM() {
       return;
     }
     scanPositionCurrentRef.current = [row, col];
+    scanPositionLiveRef.current = [row, col];
+    drawViUiNowRef.current?.();
     setLocalPosRow(row);
     setLocalPosCol(col);
     if (!model.get("offline") && positionRequests.request(row, col)) return;
@@ -3134,7 +3144,11 @@ function Show4DSTEM() {
         : scanPositionOptimisticRef.current ?? scanPositionCurrentRef.current);
     if (current && current[0] === row && current[1] === col) return;
     scanPositionPendingRef.current = [row, col];
-    if (!visitProbeKey) scanPositionOptimisticRef.current = [row, col];
+    if (!visitProbeKey) {
+      scanPositionOptimisticRef.current = [row, col];
+      scanPositionLiveRef.current = [row, col];
+      drawViUiNowRef.current?.();
+    }
     if (scanPositionRafRef.current === null) {
       scanPositionRafRef.current = requestAnimationFrame(() => {
         scanPositionRafRef.current = null;
@@ -3428,8 +3442,23 @@ function Show4DSTEM() {
   const rawVirtualImageVersionRef = React.useRef(0);
   const viGpuColormapRef = React.useRef<GPUColormapEngine | null>(null);
   const viGpuColormapDeviceRef = React.useRef<GPUDevice | null>(null);
+  const viPersistentSlotBufRef = React.useRef<{ buffer: GPUBuffer; device: GPUDevice; byteLength: number } | null>(null);
+  const viSlotSourceBufferRef = React.useRef<{ buffer: GPUBuffer; width: number; height: number; source: ViGpuSource } | null>(null);
+  const viGpuRenderNowRef = React.useRef<(() => boolean) | null>(null);
+  const fftGpuEngineRef = React.useRef<GPUFftDisplayEngine | null>(null);
+  const fftGpuReadyRef = React.useRef(false);
+  const [fftGpuReady, setFftGpuReady] = React.useState(false);
   const ensureViGpuColormap = React.useCallback((device: GPUDevice): GPUColormapEngine => {
     if (!viGpuColormapRef.current || viGpuColormapDeviceRef.current !== device) {
+      fftGpuEngineRef.current?.dispose();
+      fftGpuEngineRef.current = null;
+      fftGpuReadyRef.current = false;
+      setFftGpuReady(false);
+      if (viPersistentSlotBufRef.current) {
+        try { viPersistentSlotBufRef.current.buffer.destroy(); } catch {}
+        viPersistentSlotBufRef.current = null;
+      }
+      viSlotSourceBufferRef.current = null;
       viGpuColormapRef.current?.destroy();
       viGpuColormapRef.current = new GPUColormapEngine(device);
       viGpuColormapDeviceRef.current = device;
@@ -3437,6 +3466,7 @@ function Show4DSTEM() {
     return viGpuColormapRef.current;
   }, []);
   const clearViGpuDisplay = React.useCallback(() => {
+    viSlotSourceBufferRef.current = null;
     if (!viGpuImageRef.current) return;
     viGpuImageRef.current = null;
     setViGpuVersion(version => version + 1);
@@ -3444,6 +3474,14 @@ function Show4DSTEM() {
 
   React.useEffect(() => () => {
     viGpuImageRef.current = null;
+    viSlotSourceBufferRef.current = null;
+    if (viPersistentSlotBufRef.current) {
+      try { viPersistentSlotBufRef.current.buffer.destroy(); } catch {}
+      viPersistentSlotBufRef.current = null;
+    }
+    fftGpuEngineRef.current?.dispose();
+    fftGpuEngineRef.current = null;
+    fftGpuReadyRef.current = false;
     viGpuColormapRef.current?.destroy();
     viGpuColormapRef.current = null;
     viGpuColormapDeviceRef.current = null;
@@ -3459,16 +3497,46 @@ function Show4DSTEM() {
   const [offline] = useModelState<boolean>("offline");
   // The scan region moves in one compound message, so the kernel never reduces
   // a half-moved region (new row, old column). A live kernel acknowledges each
-  // region through vi_roi_receipt and the local center holds until then; the
-  // offline backend has no receipt and reduces every move on WebGPU.
+  // region through vi_roi_receipt and the local center holds until then; in
+  // offline mode we coalesce pointer moves per animation frame cleanly.
+  const scanRegionPendingRef = React.useRef<[number, number] | null>(null);
+  const scanRegionRafRef = React.useRef<number | null>(null);
+  const writeQueuedScanRegion = React.useCallback(() => {
+    const pending = scanRegionPendingRef.current;
+    if (!pending) return;
+    scanRegionPendingRef.current = null;
+    model.set("vi_roi_center", [pending[0], pending[1]]);
+    model.save_changes();
+  }, [model]);
+  const flushScanRegion = React.useCallback(() => {
+    if (scanRegionRafRef.current !== null) {
+      cancelAnimationFrame(scanRegionRafRef.current);
+      scanRegionRafRef.current = null;
+    }
+    writeQueuedScanRegion();
+  }, [writeQueuedScanRegion]);
+  React.useEffect(() => () => {
+    if (scanRegionRafRef.current !== null) {
+      cancelAnimationFrame(scanRegionRafRef.current);
+      scanRegionRafRef.current = null;
+    }
+    scanRegionPendingRef.current = null;
+  }, []);
   const requestScanRegion = React.useCallback((row: number, col: number) => {
     if (offline) {
-      model.set("vi_roi_center", [row, col]);
-      model.save_changes();
+      const pending = scanRegionPendingRef.current;
+      if (pending && pending[0] === row && pending[1] === col) return;
+      scanRegionPendingRef.current = [row, col];
+      if (scanRegionRafRef.current === null) {
+        scanRegionRafRef.current = requestAnimationFrame(() => {
+          scanRegionRafRef.current = null;
+          writeQueuedScanRegion();
+        });
+      }
     } else {
       regionRequests.request(row, col);
     }
-  }, [model, offline, regionRequests]);
+  }, [offline, regionRequests, writeQueuedScanRegion]);
   const [offlineBackendLoading, setOfflineBackendLoading] = React.useState(false);
   const [offlineBackendStatus, setOfflineBackendStatus] = React.useState("");
   const [offlineBackendError, setOfflineBackendError] = React.useState("");
@@ -3585,6 +3653,44 @@ function Show4DSTEM() {
       const gunzip = async (compressed: Uint8Array) => new Uint8Array(await new Response(new Blob([compressed as BlobPart]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
       let compute: DetectorCompute | null = null;
       let cpuStack: Uint8Array | null = null;  // full decompressed stack for the per-frame probe (single-chunk only)
+      const gpuChunksByCompute = new WeakMap<DetectorCompute, readonly ScanChunkBuffer[]>();
+      const writeToPersistentViSlot = (
+        engine: GPUColormapEngine,
+        source: ViGpuSource,
+        srcBuffer: GPUBuffer,
+        destroySrcAfterCopy: boolean,
+      ): GPUBuffer => {
+        const device = engine.getDevice();
+        const byteLength = Math.max(4, scanRows * scanCols * 4);
+        let slotEntry = viPersistentSlotBufRef.current;
+        if (!slotEntry || slotEntry.device !== device || slotEntry.byteLength !== byteLength) {
+          if (slotEntry) {
+            try { slotEntry.buffer.destroy(); } catch {}
+          }
+          const persistentBuf = device.createBuffer({
+            size: byteLength,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+          });
+          slotEntry = { buffer: persistentBuf, device, byteLength };
+          viPersistentSlotBufRef.current = slotEntry;
+        }
+        const enc = device.createCommandEncoder();
+        enc.copyBufferToBuffer(srcBuffer, 0, slotEntry.buffer, 0, byteLength);
+        device.queue.submit([enc.finish()]);
+        if (destroySrcAfterCopy) srcBuffer.destroy();
+        if (viSlotSourceBufferRef.current?.buffer !== slotEntry.buffer
+            || viSlotSourceBufferRef.current.width !== scanCols
+            || viSlotSourceBufferRef.current.height !== scanRows) {
+          engine.adoptBuffer(VI_GPU_SLOT, slotEntry.buffer, scanCols, scanRows, "borrowed");
+        }
+        viSlotSourceBufferRef.current = {
+          buffer: slotEntry.buffer,
+          width: scanCols,
+          height: scanRows,
+          source,
+        };
+        return slotEntry.buffer;
+      };
       // Multi-VOLUME (5D): several datasets, decoded LAZILY (decode-on-scrub) with a
       // small LRU of resident volumes. Only the viewed dataset (plus a few recent)
       // lives in VRAM, so it runs on a laptop regardless of how many h5 files - and
@@ -3869,7 +3975,10 @@ function Show4DSTEM() {
             throw event;
           }
           const created = device ? DetectorCompute.fromGpuChunks(device, gpuChunks, scanRows * scanCols, detectorSize, computeMode) : null;
-          if (created && h5BadPx.length) created.badPx = h5BadPx;
+          if (created) {
+            gpuChunksByCompute.set(created, gpuChunks);
+            if (h5BadPx.length) created.badPx = h5BadPx;
+          }
           if (!disposed) setOfflineBackendStatus(`${label} ready`);
           return created;
         }
@@ -4089,7 +4198,33 @@ function Show4DSTEM() {
         backend: DetectorCompute,
         source: DpcGpuSource,
       ): Promise<Float32Array> => {
-        if (source === "iDPC") return await backend.maskedIDpc(dpcMask, detectorCols, scanRows, scanCols, 0, false);
+        if (source === "iDPC") {
+          if (isPow2Dims(scanRows, scanCols)) {
+            return await backend.maskedIDpc(dpcMask, detectorCols, scanRows, scanCols, 0, false);
+          }
+          const rowRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "row");
+          const colRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "col");
+          try {
+            if (rowRes.n === 0 || colRes.n === 0) return new Float32Array(scanRows * scanCols);
+            const paddedBuf = await computePaddedIdpcGpuBuffer(
+              backend.getDevice(),
+              rowRes.buffer,
+              colRes.buffer,
+              scanRows,
+              scanCols,
+            );
+            try {
+              return await readGpuFloatBuffer(backend.getDevice(), paddedBuf, scanRows * scanCols);
+            } finally {
+              paddedBuf.destroy();
+            }
+          } finally {
+            rowRes.cleanup?.();
+            colRes.cleanup?.();
+            rowRes.buffer.destroy();
+            colRes.buffer.destroy();
+          }
+        }
         return await backend.maskedDpc(dpcMask, detectorCols, source === "DPC_row" ? "row" : "col");
       };
       type WarmRoiPresetName = "bf" | "abf" | "adf";
@@ -4179,6 +4314,56 @@ function Show4DSTEM() {
         if (!cached || cached.source !== source || cached.data.length !== scanRows * scanCols) {
           return false;
         }
+        const device = compute?.getDevice() ?? currentGPUDevice();
+        if (device) {
+          const engine = ensureViGpuColormap(device);
+          const byteLength = Math.max(4, scanRows * scanCols * 4);
+          let slotEntry = viPersistentSlotBufRef.current;
+          if (!slotEntry || slotEntry.device !== device || slotEntry.byteLength !== byteLength) {
+            if (slotEntry) {
+              try { slotEntry.buffer.destroy(); } catch {}
+            }
+            slotEntry = {
+              buffer: device.createBuffer({
+                size: byteLength,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+              }),
+              device,
+              byteLength,
+            };
+            viPersistentSlotBufRef.current = slotEntry;
+          }
+          device.queue.writeBuffer(
+            slotEntry.buffer,
+            0,
+            cached.data.buffer as ArrayBuffer,
+            cached.data.byteOffset,
+            cached.data.byteLength,
+          );
+          if (viSlotSourceBufferRef.current?.buffer !== slotEntry.buffer
+              || viSlotSourceBufferRef.current.width !== scanCols
+              || viSlotSourceBufferRef.current.height !== scanRows) {
+            engine.adoptBuffer(VI_GPU_SLOT, slotEntry.buffer, scanCols, scanRows, "borrowed");
+          }
+          viSlotSourceBufferRef.current = {
+            buffer: slotEntry.buffer,
+            width: scanCols,
+            height: scanRows,
+            source,
+          };
+          viGpuImageRef.current = {
+            source,
+            slot: VI_GPU_SLOT,
+            width: scanCols,
+            height: scanRows,
+            rangeMode: isDpcGpuSource(source) ? "cpu" : "gpu",
+            rawVersionAfter: rawVirtualImageVersionRef.current + 1,
+          };
+          publishVirtualImageBytes(dataViewForFloat32(cached.data));
+          setViGpuVersion(version => version + 1);
+          viGpuRenderNowRef.current?.();
+          return true;
+        }
         clearViGpuDisplay();
         publishVirtualImageBytes(dataViewForFloat32(cached.data));
         return true;
@@ -4194,20 +4379,45 @@ function Show4DSTEM() {
       ): Promise<{ values: Promise<Float32Array> } | null> => {
         const run = async (): Promise<{ values: Promise<Float32Array> } | null> => {
           const engine = ensureViGpuColormap(backend.getDevice());
-          const result: { buffer: GPUBuffer; n: number; cleanup?: () => void } = source === "iDPC"
-            ? await backend.maskedIDpcBuffer(dpcMask, detectorCols, scanRows, scanCols, 0, false)
-            : backend.maskedDpcBuffer(dpcMask, detectorCols, source === "DPC_row" ? "row" : "col");
-          const { buffer, n, cleanup } = result;
-          // WebGPU keeps buffers alive for work already submitted, so the
-          // temporaries go without waiting for the queue to drain.
-          cleanup?.();
-          if (n === 0) {
-            buffer.destroy();
-            return null;
+          let buffer: GPUBuffer;
+          let n = 0;
+          if (source === "iDPC" && !isPow2Dims(scanRows, scanCols)) {
+            const rowRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "row");
+            const colRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "col");
+            try {
+              n = Math.min(rowRes.n, colRes.n);
+              if (n === 0) return null;
+              buffer = await computePaddedIdpcGpuBuffer(
+                backend.getDevice(),
+                rowRes.buffer,
+                colRes.buffer,
+                scanRows,
+                scanCols,
+              );
+            } finally {
+              rowRes.cleanup?.();
+              colRes.cleanup?.();
+              rowRes.buffer.destroy();
+              colRes.buffer.destroy();
+            }
+          } else {
+            const result: { buffer: GPUBuffer; n: number; cleanup?: () => void } = source === "iDPC"
+              ? await backend.maskedIDpcBuffer(dpcMask, detectorCols, scanRows, scanCols, 0, false)
+              : backend.maskedDpcBuffer(dpcMask, detectorCols, source === "DPC_row" ? "row" : "col");
+            buffer = result.buffer;
+            n = result.n;
+            // WebGPU keeps buffers alive for work already submitted, so the
+            // temporaries go without waiting for the queue to drain.
+            result.cleanup?.();
+            if (n === 0) {
+              buffer.destroy();
+              return null;
+            }
           }
-          engine.adoptBuffer(VI_GPU_SLOT, buffer, scanCols, scanRows);
-          // Record the copy before any later image can replace (and destroy) this buffer.
-          const values = readGpuFloatBuffer(engine.getDevice(), buffer, scanRows * scanCols);
+          const persistentBuf = writeToPersistentViSlot(engine, source, buffer, true);
+          // Record the copy before any later image can replace this buffer.
+          const values = readGpuFloatBuffer(engine.getDevice(), persistentBuf, scanRows * scanCols);
+          values.catch(() => {});
           viGpuImageRef.current = {
             source,
             slot: VI_GPU_SLOT,
@@ -4233,16 +4443,22 @@ function Show4DSTEM() {
           buffer.destroy();
           return false;
         }
-        engine.adoptBuffer(VI_GPU_SLOT, buffer, scanCols, scanRows);
+        writeToPersistentViSlot(engine, "roi", buffer, true);
         viGpuImageRef.current = {
           source: "roi",
           slot: VI_GPU_SLOT,
           width: scanCols,
           height: scanRows,
           rangeMode: "gpu",
-          rawVersionAfter: rawVirtualImageVersionRef.current + 1,
+          rawVersionAfter: dpRoiInteractiveRef.current
+            ? rawVirtualImageVersionRef.current
+            : rawVirtualImageVersionRef.current + 1,
         };
-        setViGpuVersion(version => version + 1);
+        if (dpRoiInteractiveRef.current && viGpuRenderNowRef.current) {
+          viGpuRenderNowRef.current();
+        } else {
+          setViGpuVersion(version => version + 1);
+        }
         return true;
       };
       const readGpuFloatBuffer = async (
@@ -4285,6 +4501,7 @@ function Show4DSTEM() {
           product.buffer.destroy();
           return null;
         }
+        viSlotSourceBufferRef.current = null;
         ensureViGpuColormap(product.device).adoptBuffer(VI_GPU_SLOT, product.buffer, product.scanCols, product.scanRows);
         viGpuImageRef.current = {
           source: "roi",
@@ -4300,63 +4517,70 @@ function Show4DSTEM() {
       let viRecomputeGen = 0;
       const recomputeVI = async () => {
         const generation = ++viRecomputeGen;
-        const source = model.get("vi_source");
-        // In multiple view the grid owns each .qem acquisition's ROI image; the
-        // hidden single image would sum the same resident image under another
-        // mask and break the exact deltas of the visible panels.
-        if (qemSeries && source === "roi" && model.get("view_mode") === "multiple"
-            && Number(model.get("n_frames")) > 1) return;
-        const product = viProductFrameView(model, scanRows, scanCols, source);
-        if (product) {
-          if (disposed || generation !== viRecomputeGen) return;
-          clearViGpuDisplay();
-          publishVirtualImageBytes(product);
-          return;
-        }
-        if (isDpcGpuSource(source)) {
-          if (serveWarmCacheEntry(dpcWarmCacheKey(source), source)) {
+        try {
+          const source = model.get("vi_source");
+          // In multiple view the grid owns each .qem acquisition's ROI image; the
+          // hidden single image would sum the same resident image under another
+          // mask and break the exact deltas of the visible panels.
+          if (qemSeries && source === "roi" && model.get("view_mode") === "multiple"
+              && Number(model.get("n_frames")) > 1) return;
+          const product = viProductFrameView(model, scanRows, scanCols, source);
+          if (product) {
+            if (disposed || generation !== viRecomputeGen) return;
+            clearViGpuDisplay();
+            publishVirtualImageBytes(product);
             return;
           }
-          if (!compute) return;
-          const displayed = await computeDpcBufferImage(compute, source);
+          if (isDpcGpuSource(source)) {
+            if (serveWarmCacheEntry(dpcWarmCacheKey(source), source)) {
+              return;
+            }
+            if (!compute) return;
+            const displayed = await computeDpcBufferImage(compute, source);
+            if (disposed || generation !== viRecomputeGen) return;
+            if (!displayed) clearViGpuDisplay();
+            const dpc = displayed ? await displayed.values : await computeDpcImage(compute, source);
+            if (disposed || generation !== viRecomputeGen) return;
+            setWarmCacheEntry({ source, data: dpc, key: dpcWarmCacheKey(source) });
+            publishVirtualImageBytes(new DataView(dpc.buffer));
+            return;
+          }
+          const mask = buildDetectorMask(model, detectorRows, detectorCols);
+          const roiKey = roiWarmCacheKey(currentRoiGeometry());
+          if (serveWarmCacheEntry(roiKey, "roi")) {
+            return;
+          }
+          // While a single local HDF5 volume is still loading, its masked sum
+          // streams from the files.
+          if (!compute) {
+            const h5Product = await computeH5ProductFirstRoi(mask, generation);
+            if (disposed || generation !== viRecomputeGen || !h5Product) return;
+            setWarmCacheEntry({ source: "roi", data: h5Product, key: roiKey });
+            publishVirtualImageBytes(new DataView(h5Product.buffer));
+            return;
+          }
+          const displayed = computeRoiBufferImage(compute, mask);
+          if (!displayed) {
+            clearViGpuDisplay();
+          }
           if (disposed || generation !== viRecomputeGen) return;
-          if (!displayed) clearViGpuDisplay();
-          const dpc = displayed ? await displayed.values : await computeDpcImage(compute, source);
+          if (displayed && dpRoiInteractiveRef.current) {
+            return;
+          }
+          const virtualImage = await compute!.maskedSum(mask);
           if (disposed || generation !== viRecomputeGen) return;
-          setWarmCacheEntry({ source, data: dpc, key: dpcWarmCacheKey(source) });
-          publishVirtualImageBytes(new DataView(dpc.buffer));
-          return;
+          setWarmCacheEntry({
+            source: "roi",
+            data: virtualImage,
+            key: roiKey,
+          });
+          publishVirtualImageBytes(new DataView(virtualImage.buffer));
+        } catch (error) {
+          if (!disposed) {
+            clearViGpuDisplay();
+            console.warn("Virtual image computation failed", error);
+          }
         }
-        const mask = buildDetectorMask(model, detectorRows, detectorCols);
-        const roiKey = roiWarmCacheKey(currentRoiGeometry());
-        if (serveWarmCacheEntry(roiKey, "roi")) {
-          return;
-        }
-        // While a single local HDF5 volume is still loading, its masked sum
-        // streams from the files.
-        if (!compute) {
-          const h5Product = await computeH5ProductFirstRoi(mask, generation);
-          if (disposed || generation !== viRecomputeGen || !h5Product) return;
-          setWarmCacheEntry({ source: "roi", data: h5Product, key: roiKey });
-          publishVirtualImageBytes(new DataView(h5Product.buffer));
-          return;
-        }
-        const displayed = computeRoiBufferImage(compute, mask);
-        if (!displayed) {
-          clearViGpuDisplay();
-        }
-        if (disposed || generation !== viRecomputeGen) return;
-        if (displayed && dpRoiInteractiveRef.current) {
-          return;
-        }
-        const virtualImage = await compute!.maskedSum(mask);
-        if (disposed || generation !== viRecomputeGen) return;
-        setWarmCacheEntry({
-          source: "roi",
-          data: virtualImage,
-          key: roiKey,
-        });
-        publishVirtualImageBytes(new DataView(virtualImage.buffer));
       };
       const warmStandardViCache = async () => {
         // A .qem panel keeps one resident image per acquisition; warming other
@@ -4702,12 +4926,29 @@ function Show4DSTEM() {
           await recomputeVisibleVirtualImages();
         })().catch(error => { if (!disposed) setOfflineBackendError(String(error)); });
       };
+      let dpRecomputeGen = 0;
       const recomputeDP = async () => {
-        const mode = model.get("vi_roi_mode");
-        if (!mode || mode === "off") { model.set("vi_roi_dp_bytes", new DataView(new ArrayBuffer(0))); return; }
-        if (!compute) { model.set("vi_roi_dp_bytes", new DataView(new ArrayBuffer(0))); return; }
-        const dp = await compute!.reduceFrames(buildScanMask(model, scanRows, scanCols), model.get("vi_roi_reduce") !== "sum");
-        model.set("vi_roi_dp_bytes", new DataView(dp.buffer));
+        const generation = ++dpRecomputeGen;
+        try {
+          const mode = model.get("vi_roi_mode");
+          if (!mode || mode === "off") { model.set("vi_roi_dp_bytes", new DataView(new ArrayBuffer(0))); return; }
+          if (!compute) { model.set("vi_roi_dp_bytes", new DataView(new ArrayBuffer(0))); return; }
+          const reduceMode = String(model.get("vi_roi_reduce") || "mean");
+          const dp = await reduceComputeFramesByMode(
+            compute,
+            buildScanMask(model, scanRows, scanCols),
+            reduceMode,
+            {
+              cpuStack,
+              gpuChunks: gpuChunksByCompute.get(compute) ?? null,
+              device: compute.getDevice(),
+            },
+          );
+          if (disposed || generation !== dpRecomputeGen) return;
+          model.set("vi_roi_dp_bytes", new DataView(dp.buffer));
+        } catch (error) {
+          if (!disposed) console.warn("Scan ROI DP reduction failed", error);
+        }
       };
       // Pointing at a scan position normally asks the kernel for that position's raw
       // diffraction pattern (frame_bytes). With no kernel we slice it straight out of
@@ -4792,7 +5033,15 @@ function Show4DSTEM() {
         void recomputeDP();
         void recomputeFrame();
       };
-      const onPos = () => { void recomputeFrame(); };
+      let posUpdateQueued = false;
+      const onPos = () => {
+        if (posUpdateQueued) return;
+        posUpdateQueued = true;
+        queueMicrotask(() => {
+          posUpdateQueued = false;
+          if (!disposed) recomputeFrame();
+        });
+      };
       const onCompareFrameSource = () => { frameQueue.invalidate(); void recomputeFrame(); };
       const onCompareGridSource = () => { frameQueue.invalidate(); void recomputeCompareVI(); void recomputeFrame(); };
       const activateCurrentVolume = async () => {
@@ -5390,21 +5639,30 @@ function Show4DSTEM() {
   // A callback ref: the row appears only once data arrives (a streaming viewer mounts while waiting).
   const [mainRowNode, mainRowRef] = React.useState<HTMLDivElement | null>(null);
   const [mainRowWidth, setMainRowWidth] = React.useState(0);
+  const [viewportHeight, setViewportHeight] = React.useState(() => (typeof window !== "undefined" ? window.innerHeight : 900));
   React.useLayoutEffect(() => {
     if (!mainRowNode || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(([entry]) => setMainRowWidth(Math.floor(entry.contentRect.width)));
     observer.observe(mainRowNode);
     return () => observer.disconnect();
   }, [mainRowNode]);
-  const sideBySideLimit = React.useMemo(() => {
-    if (!mainRowWidth) return Infinity;
-    const panels = fftDocked ? 3 : 2;
-    return Math.max(SIDE_BY_SIDE_MIN, Math.floor((mainRowWidth - panelGap * (panels - 1)) / panels));
-  }, [mainRowWidth, fftDocked, panelGap]);
-  const fittedDpWidth = Math.min(dpPanelWidthPx || panelWidthPx || DP_DEFAULT_SIZE, sideBySideLimit);
-  const sharedImageRoom = mainRowWidth > 0
-    ? Math.max(SIDE_BY_SIDE_MIN, Math.floor((mainRowWidth - fittedDpWidth - panelGap * (fftDocked ? 2 : 1)) / (fftDocked ? 2 : 1)))
-    : CANVAS_SIZE;
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setViewportHeight(window.innerHeight || 900);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const { sideBySideLimit, fittedDpWidth, sharedImageRoom } = React.useMemo(
+    () => computeRowColumnMetrics({
+      mainRowWidth,
+      dpPreferredWidth: dpPanelWidthPx || panelWidthPx || DP_DEFAULT_SIZE,
+      fftDocked,
+      panelGap,
+      defaultSize: CANVAS_SIZE,
+      minSize: SIDE_BY_SIDE_MIN,
+    }),
+    [mainRowWidth, dpPanelWidthPx, panelWidthPx, fftDocked, panelGap],
+  );
   const compareGridFit = mainRowWidth > 0
     ? Math.max(SIDE_BY_SIDE_MIN, mainRowWidth - fittedDpWidth * (fftDocked ? 2 : 1) - panelGap * (fftDocked ? 2 : 1))
     : COMPARE_GRID_DEFAULT_WIDTH;
@@ -5515,12 +5773,23 @@ function Show4DSTEM() {
     setCanvasSize(fittedDpWidth);
   }, [fittedDpWidth]);
   React.useEffect(() => {
-    // The image fills what the diffraction pattern leaves (shared with the FFT); a set width caps it.
+    // Keep unconfigured initial desktop loads bounded vertically so VI controls, histogram,
+    // and resize grip stay visible above the fold inside a 900 px viewport.
     const cap = viPanelWidthPx || panelWidthPx;
-    // Linked panels share the row; an independent image keeps its own width (up to the row) and wraps below.
-    const room = (syncResize || liveStream) ? sharedImageRoom : Math.max(sharedImageRoom, mainRowWidth || CANVAS_SIZE);
-    setViCanvasSize(cap ? Math.min(cap, room) : sharedImageRoom);
-  }, [viPanelWidthPx, panelWidthPx, mainRowWidth, sharedImageRoom, syncResize, liveStream]);
+    setViCanvasSize(computeViCanvasSizePx({
+      cap,
+      sharedImageRoom,
+      mainRowWidth,
+      syncResize,
+      liveStream,
+      shapeRows,
+      shapeCols,
+      viewportHeight,
+      defaultSize: CANVAS_SIZE,
+      minSize: SIDE_BY_SIDE_MIN,
+      dpDefaultSize: DP_DEFAULT_SIZE,
+    }));
+  }, [viPanelWidthPx, panelWidthPx, mainRowWidth, sharedImageRoom, syncResize, liveStream, shapeRows, shapeCols, viewportHeight]);
   const [isResizingCanvas, setIsResizingCanvas] = React.useState(false);
   const [resizeCanvasStart, setResizeCanvasStart] = React.useState<{
     x: number; y: number; size: number; minSize: number; maxSize: number; panel: "dp" | "vi";
@@ -5929,15 +6198,46 @@ function Show4DSTEM() {
     return () => clearInterval(timer);
   }, [compareMode, framePlaying, nFrames, frameFps, frameLoop, frameReverse, frameBoomerang, setFrameIdx, setFramePlaying, streaming]);
 
-  // Initialize WebGPU FFT on mount
+  // Initialize WebGPU FFT & GPU display engine cleanly on mount / GPU loss
   React.useEffect(() => {
+    let disposed = false;
     getDisplayFFT().then(fft => {
-      if (fft) {
+      if (!disposed && fft) {
         gpuFFTRef.current = fft;
         setGpuReady(true);
       }
+    }).catch(() => {});
+    const initFftDisplay = (device: GPUDevice | null) => {
+      if (disposed || !device) return;
+      const cmapEngine = ensureViGpuColormap(device);
+      if (!fftGpuEngineRef.current) {
+        fftGpuEngineRef.current = new GPUFftDisplayEngine(cmapEngine);
+      }
+      void fftGpuEngineRef.current.ensureReady().then((ok) => {
+        if (!disposed && ok) {
+          fftGpuReadyRef.current = true;
+          setFftGpuReady(true);
+        }
+      }).catch(() => {});
+    };
+    const dev = currentGPUDevice();
+    if (dev) {
+      initFftDisplay(dev);
+    } else {
+      void getGPUDevice().then(initFftDisplay).catch(() => {});
+    }
+    const stopLoss = onGPULost(() => {
+      if (disposed) return;
+      fftGpuEngineRef.current?.dispose();
+      fftGpuEngineRef.current = null;
+      fftGpuReadyRef.current = false;
+      setFftGpuReady(false);
     });
-  }, []);
+    return () => {
+      disposed = true;
+      stopLoss();
+    };
+  }, [ensureViGpuColormap]);
 
   // Root element ref (theme-aware styling handled via CSS variables)
   const rootRef = React.useRef<HTMLDivElement>(null);
@@ -6080,6 +6380,7 @@ function Show4DSTEM() {
       if (Math.round(posRow) !== optimistic[0] || Math.round(posCol) !== optimistic[1]) return;
       scanPositionOptimisticRef.current = null;
     }
+    scanPositionLiveRef.current = null;
     setLocalPosRow(posRow);
     setLocalPosCol(posCol);
   }, [posRow, posCol, isDraggingVI]);
@@ -6125,6 +6426,26 @@ function Show4DSTEM() {
   const paintLiveRegion = React.useRef<((image: RegionImage) => void) | null>(null);
   const viImageDataRef = React.useRef<ImageData | null>(null);
   const fftCanvasRef = React.useRef<HTMLCanvasElement>(null);
+  const fftGpuCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const fftGpuContextRef = React.useRef<{ engine: GPUColormapEngine; context: GPUCanvasContext; w: number; h: number } | null>(null);
+  const fftGpuActiveRef = React.useRef(false);
+  const [fftGpuActive, setFftGpuActiveState] = React.useState(false);
+  const setFftGpuActive = React.useCallback((active: boolean) => {
+    fftGpuActiveRef.current = active;
+    setFftGpuActiveState(prev => (prev === active ? prev : active));
+  }, []);
+  const attachFftGpuCanvas = React.useCallback((canvas: HTMLCanvasElement | null) => {
+    if (fftGpuCanvasRef.current !== canvas) {
+      fftGpuContextRef.current?.context.unconfigure();
+      fftGpuContextRef.current = null;
+      fftGpuCanvasRef.current = canvas;
+    }
+  }, []);
+  const [fftHistogramBins, setFftHistogramBins] = React.useState<Uint32Array | number[] | null>(null);
+  const fftRangeTokenRef = React.useRef(0);
+  const fftRetainTimerRef = React.useRef(0);
+  const fftGpuInputKeyRef = React.useRef("");
+  const fftGpuScaleKeyRef = React.useRef("");
   const fftOverlayRef = React.useRef<HTMLCanvasElement>(null);
   const fftOffscreenRef = React.useRef<HTMLCanvasElement | null>(null);
   const fftImageDataRef = React.useRef<ImageData | null>(null);
@@ -6153,8 +6474,15 @@ function Show4DSTEM() {
   const dpColorbarVminRef = React.useRef(0);
   const dpColorbarVmaxRef = React.useRef(1);
 
-  // Device pixel ratio for high-DPI UI overlays
+  // Device pixel ratio for high-DPI UI overlays and docked FFT backing resolution
   const DPR = useDevicePixelRatio();
+  const fftLogicalWidth = fftCropDims?.fftWidth ?? nextPow2(Math.max(2, shapeCols));
+  const fftLogicalHeight = fftCropDims?.fftHeight ?? nextPow2(Math.max(2, shapeRows));
+  const fftRenderWidth = Math.max(fftLogicalWidth, Math.round(viCanvasWidth * DPR));
+  const fftRenderHeight = Math.max(fftLogicalHeight, Math.round(viCanvasHeight * DPR));
+  React.useEffect(() => () => {
+    if (fftRetainTimerRef.current) window.clearTimeout(fftRetainTimerRef.current);
+  }, []);
 
   // ─────────────────────────────────────────────────────────────────────────
   // Effects: Canvas Rendering & Animation
@@ -6248,6 +6576,7 @@ function Show4DSTEM() {
       const engine = ensureViGpuColormap(device);
       const raw = new Float32Array(displayedVirtualImageBytes.buffer,
         displayedVirtualImageBytes.byteOffset, shapeRows * shapeCols);
+      viSlotSourceBufferRef.current = null;
       engine.uploadData(VI_GPU_SLOT, raw, shapeCols, shapeRows, undefined, true);
       viGpuImageRef.current = {
         source: "roi", slot: VI_GPU_SLOT, width: shapeCols, height: shapeRows,
@@ -6272,7 +6601,7 @@ function Show4DSTEM() {
 
   React.useEffect(() => {
     const raw = rawVirtualImageRef.current;
-    if (compareMode || !raw) return;
+    if (dpRoiInteractiveRef.current || compareMode || !raw) return;
     let cancelled = false;
     // A small histogram is all the UI needs. Avoid another full image copy
     // and a main-thread binning pass when the scalar image is on WebGPU.
@@ -6825,7 +7154,8 @@ function Show4DSTEM() {
     }
     const render = () => {
       let rendered = false;
-      if (vmin != null && vmax != null) {
+      const interactiveLiveRange = dpRoiInteractiveRef.current && gpuImage.rangeMode === "gpu";
+      if (!interactiveLiveRange && vmin != null && vmax != null) {
         rendered = engine.renderPanelSlotsDirectToCanvas(
           [gpuImage.slot], { vmin, vmax }, viScaleMode === "log", target.context,
           { width: shapeCols, height: shapeRows, panelCount: 1, cols: 1, rows: 1,
@@ -6841,8 +7171,12 @@ function Show4DSTEM() {
       }
       return rendered;
     };
+    viGpuRenderNowRef.current = render;
     virtualGpuCaptureRef.current = () => captureGpuCanvas(engine.getDevice(), target.context, render);
     setViGpuRetainedReady(render());
+    return () => {
+      if (viGpuRenderNowRef.current === render) viGpuRenderNowRef.current = null;
+    };
   }, [
     activeViSource,
     compareMode,
@@ -6911,14 +7245,233 @@ function Show4DSTEM() {
   // What one animation frame draws while positions arrive: the detector image as it is now.
   drawLiveImageRef.current = streaming && !compareMode && !hoverPresetImage ? () => drawViOffscreen(true) : null;
 
-  // Compute FFT (expensive and async: only re-run on data/GPU changes)
+  // Compute FFT (GPU-resident via GPUFftDisplayEngine when docked & ready; CPU/2D fallback otherwise)
   const fftSpectrumRef = React.useRef<{ real: Float32Array; imag: Float32Array;
     width: number; height: number; pixelSize: number; hasGaps: boolean } | null>(null);
   const fftRunSeqRef = React.useRef(0);
   const [fftVersion, setFftVersion] = React.useState(0);
 
+  React.useLayoutEffect(() => {
+    if (!showFft) {
+      setFftGpuActive(false);
+      fftGpuInputKeyRef.current = "";
+      return;
+    }
+    const fftEngine = fftGpuEngineRef.current;
+    const cmapEngine = viGpuColormapRef.current;
+    const gpuCanvas = fftGpuCanvasRef.current;
+    if (!fftDocked || !fftGpuReady || !fftEngine || !fftEngine.isReady() || !cmapEngine || !gpuCanvas) {
+      setFftGpuActive(false);
+      return;
+    }
+    if (!rawVirtualImageRef.current || rawVirtualImageRef.current.length !== shapeCols * shapeRows) {
+      return;
+    }
+
+    let ctxTarget = fftGpuContextRef.current;
+    if (!ctxTarget || ctxTarget.engine !== cmapEngine || ctxTarget.w !== fftRenderWidth || ctxTarget.h !== fftRenderHeight) {
+      ctxTarget?.context.unconfigure();
+      const context = cmapEngine.configureCanvas(gpuCanvas, fftRenderWidth, fftRenderHeight);
+      if (!context) {
+        setFftGpuActive(false);
+        return;
+      }
+      ctxTarget = { engine: cmapEngine, context, w: fftRenderWidth, h: fftRenderHeight };
+      fftGpuContextRef.current = ctxTarget;
+    }
+
+    const cropCenterRow = localViRoiCenterRow ?? viRoiCenterRow;
+    const cropCenterCol = localViRoiCenterCol ?? viRoiCenterCol;
+    const inputKey = [
+      rawVirtualImageVersionRef.current,
+      viGpuVersion,
+      activeViSource,
+      shapeCols,
+      shapeRows,
+      roiFftActive ? `${viRoiMode}:${Math.round(cropCenterRow * 10) / 10},${Math.round(cropCenterCol * 10) / 10},${viRoiRadius},${viRoiWidth}x${viRoiHeight}` : "full",
+      fftWindow ? "win" : "nowin",
+      unvisited?.length ?? 0,
+    ].join("|");
+
+    const lutName = COLORMAPS[fftColormap] ? fftColormap : "inferno";
+    const lut = COLORMAPS[lutName] || COLORMAPS.inferno;
+    const fftOpts: Omit<FftDisplayOptions, "srcWidth" | "srcHeight" | "fftWidth" | "fftHeight"> = {
+      canvasW: fftRenderWidth,
+      canvasH: fftRenderHeight,
+      hannWindow: fftWindow,
+      logScale: fftScaleMode === "log",
+      autoContrast: fftAuto,
+      dcMaskRadius: 1,
+      smooth: false,
+      bgRgb: 0,
+      zoom: fftZoom,
+      panX: fftPanX,
+      panY: fftPanY,
+      vminPct: fftVminPct,
+      vmaxPct: fftVmaxPct,
+      lutName,
+      lut,
+    };
+
+    const sync2dFallback = (allowOffscreenSync: boolean) => {
+      const fallbackCanvas = fftCanvasRef.current;
+      const fallbackCtx = fallbackCanvas?.getContext("2d");
+      if (fallbackCanvas && fallbackCtx) {
+        fallbackCtx.imageSmoothingEnabled = false;
+        fallbackCtx.clearRect(0, 0, fallbackCanvas.width, fallbackCanvas.height);
+        fallbackCtx.drawImage(gpuCanvas, 0, 0, fallbackCanvas.width, fallbackCanvas.height);
+      }
+      if (allowOffscreenSync && fftZoom === 1 && fftPanX === 0 && fftPanY === 0) {
+        const off = fftOffscreenRef.current ?? (fftOffscreenRef.current = document.createElement("canvas"));
+        if (off.width !== gpuCanvas.width || off.height !== gpuCanvas.height) {
+          off.width = gpuCanvas.width;
+          off.height = gpuCanvas.height;
+          fftImageDataRef.current = null;
+        }
+        const offCtx = off.getContext("2d");
+        if (offCtx) {
+          offCtx.imageSmoothingEnabled = false;
+          offCtx.clearRect(0, 0, off.width, off.height);
+          offCtx.drawImage(gpuCanvas, 0, 0, off.width, off.height);
+        }
+      }
+    };
+
+    const scheduleRangeReadback = () => {
+      const token = ++fftRangeTokenRef.current;
+      void fftEngine.readRangeAndHistAsync().then((res) => {
+        if (!res || token !== fftRangeTokenRef.current) return;
+        setFftHistogramData(null);
+        setFftHistogramBins(res.bins);
+        setFftDataMin(res.displayMin);
+        setFftDataMax(res.displayMax);
+        setFftStats([res.displayMin, res.displayMin, res.displayMax, 0]);
+      }).catch(() => {});
+    };
+
+    const scaleKey = `${fftScaleMode}|${fftAuto}`;
+    if (fftGpuInputKeyRef.current !== inputKey) {
+      const slotSrc = viSlotSourceBufferRef.current;
+      const canUseSlotBuffer = !roiFftActive
+        && slotSrc !== null
+        && slotSrc.source === activeViSource
+        && slotSrc.width === shapeCols
+        && slotSrc.height === shapeRows
+        && (!unvisited || unvisited.length === 0);
+
+      let dims: { fftW: number; fftH: number } | null = null;
+      let hasGaps = false;
+      let origCropW = 0;
+      let origCropH = 0;
+
+      if (canUseSlotBuffer && slotSrc) {
+        dims = fftEngine.computeFromBufferAndRender(
+          ctxTarget.context,
+          slotSrc.buffer,
+          shapeCols,
+          shapeRows,
+          fftOpts,
+        );
+      } else {
+        let srcData = rawVirtualImageRef.current;
+        let srcW = shapeCols;
+        let srcH = shapeRows;
+        if (roiFftActive) {
+          const crop = cropMaskedRegion(srcData, shapeCols, shapeRows, {
+            row: cropCenterRow,
+            col: cropCenterCol,
+            shape: viRoiMode === "rect" ? "rectangle" : viRoiMode,
+            radius: viRoiRadius,
+            width: viRoiWidth,
+            height: viRoiHeight,
+          });
+          if (crop) {
+            srcData = crop.cropped;
+            srcW = crop.cropW;
+            srcH = crop.cropH;
+            origCropW = crop.cropW;
+            origCropH = crop.cropH;
+          }
+        }
+        let cleanData = srcData;
+        for (let i = 0; i < srcData.length; i++) {
+          if (!Number.isFinite(srcData[i])) {
+            if (cleanData === srcData) cleanData = srcData.slice();
+            cleanData[i] = 0;
+            hasGaps = true;
+          }
+        }
+        dims = fftEngine.computeAndRender(ctxTarget.context, cleanData, srcW, srcH, fftOpts);
+      }
+
+      if (!dims) {
+        setFftGpuActive(false);
+        return;
+      }
+      fftGpuInputKeyRef.current = inputKey;
+      fftGpuScaleKeyRef.current = scaleKey;
+      fftMagCacheRef.current = null;
+      fftSpectrumRef.current = {
+        real: new Float32Array(0),
+        imag: new Float32Array(0),
+        width: dims.fftW,
+        height: dims.fftH,
+        pixelSize,
+        hasGaps,
+      };
+      if (origCropW > 0) {
+        setFftCropDims({ cropWidth: origCropW, cropHeight: origCropH, fftWidth: dims.fftW, fftHeight: dims.fftH });
+      } else if (dims.fftW !== shapeCols || dims.fftH !== shapeRows) {
+        setFftCropDims({ cropWidth: shapeCols, cropHeight: shapeRows, fftWidth: dims.fftW, fftHeight: dims.fftH });
+      } else {
+        setFftCropDims(null);
+      }
+      setFftGpuActive(true);
+      setFftVersion(v => v + 1);
+      sync2dFallback(true);
+      scheduleRangeReadback();
+      return;
+    }
+
+    const recomputeRange = fftGpuScaleKeyRef.current !== scaleKey;
+    if (recomputeRange) fftGpuScaleKeyRef.current = scaleKey;
+    const rendered = fftEngine.renderOnly(ctxTarget.context, fftOpts, recomputeRange);
+    if (!rendered) {
+      setFftGpuActive(false);
+      return;
+    }
+    setFftGpuActive(true);
+    if (recomputeRange) {
+      scheduleRangeReadback();
+    }
+    if (fftRetainTimerRef.current) {
+      window.clearTimeout(fftRetainTimerRef.current);
+      fftRetainTimerRef.current = 0;
+    }
+    if (!isDraggingFFT) {
+      sync2dFallback(recomputeRange);
+    } else {
+      fftRetainTimerRef.current = window.setTimeout(() => {
+        fftRetainTimerRef.current = 0;
+        const currentCanvas = fftGpuCanvasRef.current;
+        const currentCtx = fftGpuContextRef.current;
+        if (currentCanvas && currentCtx && fftEngine.isReady()) {
+          if (fftEngine.renderOnly(currentCtx.context, fftOpts, false)) {
+            sync2dFallback(false);
+          }
+        }
+      }, 80);
+    }
+  }, [
+    showFft, fftDocked, fftGpuReady, shapeRows, shapeCols, pixelSize, activeViSource, displayedVirtualImageBytes,
+    viGpuVersion, roiFftActive, viRoiMode, viRoiCenterRow, viRoiCenterCol, localViRoiCenterRow, localViRoiCenterCol,
+    viRoiRadius, viRoiWidth, viRoiHeight, fftWindow, unvisited, fftColormap, fftScaleMode, fftAuto, fftZoom, fftPanX,
+    fftPanY, fftVminPct, fftVmaxPct, fftRenderWidth, fftRenderHeight, isDraggingFFT, setFftCropDims, setFftGpuActive,
+  ]);
+
   React.useEffect(() => {
     if (!rawVirtualImageRef.current || !showFft) { setFftCropDims(null); return; }
+    if (fftDocked && fftGpuReady && fftGpuEngineRef.current?.isReady() && fftGpuCanvasRef.current) return;
     const runSeq = ++fftRunSeqRef.current;
     let cancelled = false;
     let width = shapeCols;
@@ -7014,12 +7567,13 @@ function Show4DSTEM() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [displayedVirtualImageBytes, shapeRows, shapeCols, pixelSize, gpuReady, showFft, roiFftActive, viRoiMode, viRoiCenterRow, viRoiCenterCol, localViRoiCenterRow, localViRoiCenterCol, viRoiRadius, viRoiWidth, viRoiHeight, fftWindow]);
+  }, [displayedVirtualImageBytes, shapeRows, shapeCols, pixelSize, gpuReady, fftGpuReady, fftDocked, showFft, roiFftActive, viRoiMode, viRoiCenterRow, viRoiCenterCol, localViRoiCenterRow, localViRoiCenterCol, viRoiRadius, viRoiWidth, viRoiHeight, fftWindow]);
 
-  // Expensive: FFT magnitude + histogram + colormap → cached offscreen canvas
+  // Expensive: FFT magnitude + histogram + colormap → cached offscreen canvas (CPU/inset fallback)
   React.useEffect(() => {
     const spectrum = fftSpectrumRef.current;
-    if (!showFft || !spectrum) return;
+    if (!showFft || !spectrum || (fftDocked && fftGpuActiveRef.current)) return;
+    if (spectrum.real.length === 0 || spectrum.imag.length === 0) return;
     // Keep the last spectrum at its own dimensions while a differently shaped scan starts.
     const { width, height, real, imag } = spectrum;
     const lut = COLORMAPS[fftColormap] || COLORMAPS.inferno;
@@ -7047,6 +7601,7 @@ function Show4DSTEM() {
     } else {
       ({ min: displayMin, max: displayMax } = findDataRange(magnitude));
     }
+    setFftHistogramBins(null);
     setFftDataMin(displayMin);
     setFftDataMax(displayMax);
     const magStats = computeStats(magnitude);
@@ -7068,11 +7623,11 @@ function Show4DSTEM() {
     applyColormap(magnitude, imgData.data, lut, vmin, vmax);
     offCtx.putImageData(imgData, 0, 0);
     setFftOffscreenVersion(version => version + 1);
-  }, [showFft, fftVersion, fftScaleMode, fftAuto, fftVminPct, fftVmaxPct, fftColormap]);
+  }, [showFft, fftDocked, fftVersion, fftScaleMode, fftAuto, fftVminPct, fftVmaxPct, fftColormap]);
 
   // The docked canvas is recreated after returning from the inset. Repaint it from the cached spectrum.
   React.useLayoutEffect(() => {
-    if (!fftCanvasRef.current) return;
+    if (!fftCanvasRef.current || fftGpuActiveRef.current) return;
     const canvas = fftCanvasRef.current;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
@@ -7092,7 +7647,7 @@ function Show4DSTEM() {
     ctx.scale(fftZoom, fftZoom);
     ctx.drawImage(offscreen, 0, 0, fftW, fftH, 0, 0, canvasW, canvasH);
     ctx.restore();
-  }, [fftDocked, fftOffscreenVersion, fftZoom, fftPanX, fftPanY, shapeCols, shapeRows]);
+  }, [fftDocked, fftOffscreenVersion, fftZoom, fftPanX, fftPanY, fftRenderWidth, fftRenderHeight, shapeCols, shapeRows]);
 
   // Render FFT overlay with d-spacing crosshair marker
   React.useEffect(() => {
@@ -7109,14 +7664,15 @@ function Show4DSTEM() {
       // Forward mapping: image col/row → canvas x/y (matches stretched drawImage).
       const screenX = fftPanX + fftZoom * (fftClickInfo.col * canvas.width / fftW);
       const screenY = fftPanY + fftZoom * (fftClickInfo.row * canvas.height / fftH);
+      const overlayScale = Math.max(1, Math.min(canvas.width, canvas.height) / Math.max(1, Math.min(viCanvasWidth, viCanvasHeight)));
       ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
       ctx.shadowColor = "rgba(0, 0, 0, 0.6)";
-      ctx.shadowBlur = 2;
-      ctx.lineWidth = 1.5;
-      // Scale crosshair size relative to canvas (not zoom-dependent)
-      const armLength = 8 * Math.max(fftW, fftH) / 450;
-      const gap = 3 * Math.max(fftW, fftH) / 450;
-      const dotRadius = 4 * Math.max(fftW, fftH) / 450;
+      ctx.shadowBlur = 2 * overlayScale;
+      ctx.lineWidth = Math.max(1.5, 1.5 * overlayScale);
+      // Scale crosshair size relative to HiDPI display pixels (never blurry 48px scan text).
+      const armLength = 8 * overlayScale;
+      const gap = 3 * overlayScale;
+      const dotRadius = 4 * overlayScale;
       ctx.beginPath();
       ctx.moveTo(screenX - armLength, screenY); ctx.lineTo(screenX - gap, screenY);
       ctx.moveTo(screenX + gap, screenY); ctx.lineTo(screenX + armLength, screenY);
@@ -7128,16 +7684,16 @@ function Show4DSTEM() {
       ctx.stroke();
       if (fftClickInfo.dSpacing != null) {
         const label = `d = ${formatDSpacing(fftClickInfo.dSpacing, scanUnit)}`;
-        const fontSize = Math.max(10, Math.round(11 * Math.max(fftW, fftH) / 450));
+        const fontSize = Math.max(10, Math.round(12 * overlayScale));
         ctx.font = `bold ${fontSize}px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
         ctx.fillStyle = "white";
         ctx.textAlign = "left";
         ctx.textBaseline = "bottom";
-        ctx.fillText(label, screenX + armLength + 4, screenY - gap);
+        ctx.fillText(label, screenX + armLength + 4 * overlayScale, screenY - gap);
       }
       ctx.restore();
     }
-  }, [fftDocked, fftZoom, fftPanX, fftPanY, showFft, fftClickInfo, scanUnit, fftVersion, shapeCols, shapeRows]);
+  }, [fftDocked, fftZoom, fftPanX, fftPanY, showFft, fftClickInfo, scanUnit, fftVersion, fftRenderWidth, fftRenderHeight, viCanvasWidth, viCanvasHeight, shapeCols, shapeRows]);
 
   // Clear FFT click info when virtual image changes (scan position, VI ROI, etc.)
   React.useEffect(() => {
@@ -7205,7 +7761,7 @@ function Show4DSTEM() {
   React.useEffect(() => drawDpUi(), [drawDpUi]);
   
   // VI scale bar + crosshair + ROI + profile lines (high-DPI)
-  React.useEffect(() => {
+  const paintViUi = React.useCallback(() => {
     if (!viUiRef.current) return;
     const canvas = viUiRef.current;
     const ctx = canvas.getContext("2d");
@@ -7214,7 +7770,10 @@ function Show4DSTEM() {
     if (showScaleBar) drawScaleBarHiDPI(canvas, DPR, viZoom, pixelSize || 1, scanUnit, shapeCols);
     // Draw crosshair only when ROI is off (ROI replaces the crosshair)
     if (!viRoiMode || viRoiMode === "off") {
-      drawViPositionMarker(viUiRef.current, DPR, localPosRow, localPosCol, viZoom, viPanX, viPanY, shapeCols, shapeRows, isDraggingVI);
+      const livePos = scanPositionLiveRef.current;
+      const drawRow = !visitProbeKey && isDraggingVI && livePos ? livePos[0] : localPosRow;
+      const drawCol = !visitProbeKey && isDraggingVI && livePos ? livePos[1] : localPosCol;
+      drawViPositionMarker(viUiRef.current, DPR, drawRow, drawCol, viZoom, viPanX, viPanY, shapeCols, shapeRows, isDraggingVI);
     } else {
       drawViRoiOverlayHiDPI(
         viUiRef.current, DPR, viRoiMode,
@@ -7226,9 +7785,13 @@ function Show4DSTEM() {
     if (viProfileActive && viProfilePoints.length > 0) {
       drawProfileOverlay(canvas, DPR, viProfilePoints, 1, viZoom, viPanX, viPanY, shapeCols, shapeRows, themeColors.accent);
     }
-  }, [compareMode, viZoom, viPanX, viPanY, pixelSize, scanUnit, showScaleBar, shapeRows, shapeCols, localPosRow, localPosCol, isDraggingVI,
+  }, [viZoom, viPanX, viPanY, pixelSize, scanUnit, showScaleBar, shapeRows, shapeCols, localPosRow, localPosCol, visitProbeKey, isDraggingVI,
       viRoiMode, localViRoiCenterRow, localViRoiCenterCol, viRoiRadius, viRoiWidth, viRoiHeight,
-      isDraggingViRoi, isDraggingViRoiResize, isHoveringViRoiResize, viCanvasSize, viProfileActive, viProfilePoints, themeColors.accent, DPR]);
+      isDraggingViRoi, isDraggingViRoiResize, isHoveringViRoiResize, viProfileActive, viProfilePoints, themeColors.accent, DPR]);
+  drawViUiNowRef.current = paintViUi;
+  React.useEffect(() => {
+    paintViUi();
+  }, [paintViUi, compareMode, viCanvasSize]);
 
   // A drag and the stream can both change a profile. Only the latest pending
   // sample needs a GPU submission, and a retired image cannot update its replacement.
@@ -8025,6 +8588,7 @@ function Show4DSTEM() {
   const handleViMouseUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
     if (panelPan.vi.active) { panelPan.vi.release(event); return; }
     flushScanPosition();
+    flushScanRegion();
     if (draggingViProfileEndpoint !== null || isDraggingViProfileLine) {
       setDraggingViProfileEndpoint(null);
       setIsDraggingViProfileLine(false);
@@ -8295,11 +8859,34 @@ function Show4DSTEM() {
     let imgCol = ((canvasX - fftPanX) / fftZoom) * (fftW / canvas.width);
     let imgRow = ((canvasY - fftPanY) / fftZoom) * (fftH / canvas.height);
     if (imgCol < 0 || imgCol >= fftW || imgRow < 0 || imgRow >= fftH) return;
-    // Snap to nearest peak in FFT magnitude
-    if (fftMagCacheRef.current) {
+    let magForSnap = fftMagCacheRef.current;
+    if (!magForSnap && fftGpuActiveRef.current && fftGpuEngineRef.current) {
+      try {
+        const magRes = await fftGpuEngineRef.current.readMagnitudeAsync();
+        if (fftSpectrumRef.current !== spectrum) return;
+        if (magRes && magRes.width === fftW && magRes.height === fftH) {
+          magForSnap = magRes.data;
+          fftMagCacheRef.current = magForSnap;
+        }
+      } catch (error) {
+        console.error("[Show4DSTEM] WebGPU FFT magnitude readback failed", error);
+        return;
+      }
+    }
+    // Snap to nearest peak in FFT magnitude, excluding the central DC spike
+    if (magForSnap) {
       let snapped: { row: number; col: number };
       try {
-        snapped = await findFFTPeakBrowser(fftMagCacheRef.current, fftW, fftH, imgCol, imgRow, FFT_SNAP_RADIUS);
+        snapped = await resolveFftClickSnap(
+          magForSnap,
+          fftW,
+          fftH,
+          imgRow,
+          imgCol,
+          FFT_SNAP_RADIUS,
+          findFFTPeakBrowser,
+          1.5,
+        );
       } catch (error) {
         console.error("[Show4DSTEM] WebGPU FFT peak refinement failed", error);
         return;
@@ -8827,12 +9414,12 @@ function Show4DSTEM() {
   const renderPathInHelp = compareMode || (embedded && (streaming
     || displayedTitle.startsWith("Live · ") || displayedTitle === "Waiting for acquisition"));
   const titleHeading = React.useMemo(() => (
-    showTitle && <Typography variant="h6" sx={{ ...themedTypography.title, mb: `${SPACING.SM}px`, display: "flex", flexWrap: liveFrameTitle ? "wrap" : "nowrap", alignItems: "center", minWidth: 0 }}>
+    showTitle && <Typography variant="h6" sx={{ ...themedTypography.title, mb: `${SPACING.SM}px`, display: "flex", flexWrap: "wrap", rowGap: "2px", alignItems: "center", minWidth: 0 }}>
       <Box component="span" title={[displayedTitle, displayedSource].filter(Boolean).join("\n")}
         sx={liveFrameTitle
           ? { fontSize: 13, fontWeight: 500, lineHeight: "20px", color: themeColors.textMuted,
               fontVariantNumeric: "tabular-nums", minWidth: 0, overflowWrap: "anywhere" }
-          : { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          : { minWidth: 0, whiteSpace: "normal", overflowWrap: "anywhere" }}>
         {liveFrameTitle ? <>
           {"Live · frame "}
           <Box component="span" sx={{ display: "inline-block", minWidth: "4ch" }}>{liveFrameTitle.frame}</Box>
@@ -9257,7 +9844,7 @@ function Show4DSTEM() {
       alignItems="center"
       useFlexGap
       justifyContent="flex-end"
-      sx={{ flexWrap: "nowrap", flexShrink: 0, whiteSpace: "nowrap" }}
+      sx={{ flexWrap: "wrap", rowGap: "2px", minWidth: 0, maxWidth: "100%" }}
     >
       {compareMode && <>
         <Typography sx={{ ...themedTypography.label, fontSize: 10 }}>Cols</Typography>
@@ -9799,7 +10386,7 @@ function Show4DSTEM() {
         {/* SECOND COLUMN: VI Panel */}
         <Box sx={{ width: regionMapSize ? `min(${viCanvasSize}px, 100%)` : viPanelWidth, maxWidth: "100%", ...mobilePanelSx }}>
           {/* VI Header */}
-          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ ...panelHeaderSx, flexWrap: "nowrap", ...hideBetweenPanelsOnMobileSx }}>
+          <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ ...panelHeaderSx, ...hideBetweenPanelsOnMobileSx }}>
             <Stack direction="row" alignItems="center" spacing={`${SPACING.SM}px`} sx={{ minWidth: 0, flexWrap: "nowrap" }}>
               <Typography noWrap title={`${compareMode ? "Multiple " : ""}${imageSourceLabel}${viFactor > 1 ? ` upsampled ${viFactor}×` : ""} | ${viGridLabel}`}
                 sx={{ ...themedTypography.label, color: themeColors.textMuted, minWidth: 0 }}>
@@ -10183,7 +10770,7 @@ function Show4DSTEM() {
               </Box>
               {!embedded && scanChoiceRows}
               {showDirectCalibrationPanel && (
-                <Box sx={{ mt: `${SPACING.XS}px`, width: "100%", maxWidth: viCanvasWidth, boxSizing: "border-box" }}>
+                <Box sx={{ mt: `${SPACING.XS}px`, width: "100%", maxWidth: viCanvasWidth, boxSizing: "border-box", ...mobileImageBoxSx }}>
                   <Button
                     size="small"
                     onClick={() => setDirectCalOpen(!directCalOpen)}
@@ -10346,7 +10933,7 @@ function Show4DSTEM() {
 
         {/* THIRD COLUMN: FFT Panel (conditionally shown) */}
         {fftDocked && (
-          <Box sx={{ width: viPanelWidth, maxWidth: "100%" }}>
+          <Box sx={{ width: viPanelWidth, maxWidth: "100%", ...mobilePanelSx }}>
             {/* FFT Header */}
             <Stack direction="row" justifyContent="space-between" alignItems="center" sx={panelHeaderSx}>
               <Typography variant="caption" sx={{ ...themedTypography.label, color: roiFftActive && fftCropDims ? accentGreen : themeColors.textMuted }}>{roiFftActive && fftCropDims ? `ROI FFT (${fftCropDims.cropWidth}\u00D7${fftCropDims.cropHeight})` : "FFT"}</Typography>
@@ -10360,9 +10947,17 @@ function Show4DSTEM() {
             <Box sx={{ ...container.imageBox, width: "100%", maxWidth: viCanvasWidth, aspectRatio: `${shapeCols} / ${shapeRows}`, height: "auto", touchAction: "none", ...mobileImageBoxSx }}>
               <canvas data-quantem-scientific-output="show4dstem-fft"
                 title={fftSpectrumRef.current?.hasGaps ? "Unmeasured pixels are zero for the FFT." : undefined}
-                ref={fftCanvasRef} width={shapeCols} height={shapeRows} style={{ position: "absolute", width: "100%", height: "100%", imageRendering: "pixelated" }} />
+                ref={fftCanvasRef} width={fftRenderWidth} height={fftRenderHeight} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", imageRendering: "pixelated", opacity: fftGpuActive ? 0 : 1 }} />
               <canvas
-                ref={fftOverlayRef} width={shapeCols} height={shapeRows}
+                ref={attachFftGpuCanvas}
+                data-quantem-fft-webgpu={fftGpuActive ? "true" : "false"}
+                width={fftRenderWidth}
+                height={fftRenderHeight}
+                style={{ position: "absolute", inset: 0, width: "100%", height: "100%", imageRendering: "pixelated", pointerEvents: "none", opacity: fftGpuActive ? 1 : 0 }}
+                aria-hidden="true"
+              />
+              <canvas
+                ref={fftOverlayRef} width={fftRenderWidth} height={fftRenderHeight}
                 onMouseDown={handleFftMouseDown} onMouseMove={handleFftMouseMove}
                 onMouseUp={handleFftMouseUp} onMouseLeave={handleFftMouseLeave}
                 onWheel={createZoomHandler(setFftZoom, setFftPanX, setFftPanY, fftViewRef, fftOverlayRef)}
@@ -10446,8 +11041,8 @@ function Show4DSTEM() {
                     </Box>
                     {/* Right: Histogram spanning both rows */}
                     <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", flex: "0 0 auto", maxWidth: "100%" }}>
-                      {fftHistogramData && (
-                        <Histogram data={fftHistogramData} vminPct={fftVminPct} vmaxPct={fftVmaxPct} onRangeChange={(min, max) => { setFftVminPct(min); setFftVmaxPct(max); }} width={110} height={40} sliderInset={6} theme={themeInfo.theme} dataMin={fftDataMin} dataMax={fftDataMax} />
+                      {(fftHistogramData || fftHistogramBins) && (
+                        <Histogram data={fftHistogramData} bins={fftHistogramBins} vminPct={fftVminPct} vmaxPct={fftVmaxPct} onRangeChange={(min, max) => { setFftVminPct(min); setFftVmaxPct(max); }} width={110} height={40} sliderInset={6} theme={themeInfo.theme} dataMin={fftDataMin} dataMax={fftDataMax} />
                       )}
                     </Box>
                   </Box>

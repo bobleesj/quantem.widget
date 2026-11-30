@@ -13,13 +13,13 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { percentileClip, signedLog1p, sliderRange } from "../display/stats";
 
 const painted = vi.hoisted(() => [] as { length: number; vmin: number; vmax: number }[]);
-const colorbars = vi.hoisted(() => [] as { vmin: number; vmax: number }[]);
+const colorbars = vi.hoisted(() => [] as { vmin: number; vmax: number; logScale: boolean }[]);
 vi.mock("../figure", async (importOriginal) => {
   const original = await importOriginal<typeof import("../figure")>();
   return {
     ...original,
-    drawColorbar: (_ctx: unknown, _w: number, _h: number, _lut: Uint8Array, vmin: number, vmax: number) => {
-      colorbars.push({ vmin, vmax });
+    drawColorbar: (_ctx: unknown, _w: number, _h: number, _lut: Uint8Array, vmin: number, vmax: number, logScale?: boolean) => {
+      colorbars.push({ vmin, vmax, logScale: Boolean(logScale) });
     },
   };
 });
@@ -175,7 +175,7 @@ it("labels the colorbar with the flipped window the slices are painted with", as
   // Flip negates the displayed values: the window runs from -vmax to -vmin.
   expect(last.vmax).toBeLessThan(0);
   expect(colorbars.length).toBeGreaterThanOrEqual(1);
-  expect(colorbars[colorbars.length - 1]).toEqual({ vmin: last.vmin, vmax: last.vmax });
+  expect(colorbars[colorbars.length - 1]).toEqual({ vmin: last.vmin, vmax: last.vmax, logScale: false });
 });
 
 it("names every switch for assistive technology", async () => {
@@ -233,4 +233,45 @@ it("paints the dragged depth slice before release without WebGPU", async () => {
   act(() => { document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 200, clientY: 5 })); });
   await settle();
   expect(model.get("slice_index")).toBe(2);
+});
+
+it("redraws the colorbar with logScale when Log toggles", async () => {
+  model.values.show_colorbar = true;
+  act(() => { cleanup = show3dslices.render({ model, el } as never) as (() => void) | undefined; });
+  await settle();
+  const initialCount = colorbars.length;
+  expect(initialCount).toBeGreaterThanOrEqual(1);
+  expect(colorbars[initialCount - 1].logScale).toBe(false);
+
+  act(() => model.set("log_scale", true));
+  await settle();
+  expect(colorbars.length).toBeGreaterThan(initialCount);
+  expect(colorbars[colorbars.length - 1].logScale).toBe(true);
+});
+
+it("toggles Log, Flip, and Colormap quickly on a large synthetic volume", async () => {
+  const z = 8, y = 128, x = 128; // 131,072 voxels (> 65,536 histogram sample cap)
+  const big = Float32Array.from({ length: z * y * x }, (_, i) => ((i * 73) % 997) / 10);
+  model.values.volume_bytes = new DataView(big.buffer);
+  model.values.volume_shape = [z, y, x];
+  model.values.slice_index = 2;
+  model.values.row_index = 64;
+  model.values.col_index = 64;
+  model.values.show_colorbar = true;
+
+  act(() => { cleanup = show3dslices.render({ model, el } as never) as (() => void) | undefined; });
+  await settle();
+  colorbars.length = 0;
+
+  act(() => model.set("log_scale", true));
+  await settle();
+  expect(colorbars[colorbars.length - 1].logScale).toBe(true);
+
+  act(() => model.set("flip", true));
+  await settle();
+  expect(colorbars[colorbars.length - 1].vmax).toBeLessThanOrEqual(0);
+
+  act(() => model.set("cmap", "viridis"));
+  await settle();
+  expect(colorbars.length).toBeGreaterThanOrEqual(3);
 });

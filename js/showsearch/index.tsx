@@ -410,6 +410,11 @@ function ShowSearch() {
   const [size, setSize] = useModelState<ViewSize>("size");
   const objectLink = useViewLink();  // wheel zoom, drag pan and double-click reset on the shown projection
   const [root, rootWidth] = useWidth(1000);
+  const rootElRef = React.useRef<HTMLDivElement | null>(null);
+  const setRootRef = React.useCallback((element: HTMLDivElement | null) => {
+    rootElRef.current = element;
+    root(element);
+  }, [root]);
   const STRIP_TILE = bySize(size, 76, 78, 102);  // a badge (a triangle and five decimals) needs about 74 px
   let SHOWN = Math.min(bySize(size, 160, 260, Math.max(230, Math.floor((rootWidth - Math.min(500, rootWidth * 0.46) - 40) / 2.5))), Math.max(110, Math.floor((rootWidth - 40) / 2)));  // the shown projection and probe; at large beside the grid; half the width on a phone
   const [hovered, setHovered] = React.useState<string | null>(null);
@@ -522,7 +527,7 @@ function ShowSearch() {
   // its workers and gives its GPU memory back, and says so under the cell.
   const [stopping, setStopping] = React.useState("");
   const stop = () => {
-    const panel = root.current?.closest(".jp-NotebookPanel");
+    const panel = rootElRef.current?.closest(".jp-NotebookPanel");
     const interrupt = panel?.querySelector('[data-command="notebook:interrupt-kernel"]') as HTMLElement | null;
     if (interrupt) { interrupt.click(); setStopping("stopping…"); }
     else setStopping("use the toolbar's ■ (interrupt) to stop");
@@ -530,7 +535,7 @@ function ShowSearch() {
 
   return (
     <Engine.Provider value={engine}>
-      <div ref={root} style={{ fontFamily: WIDGET_UI_FONT, fontSize: 12, color: colors.text, background: colors.bg, border: `1px solid ${colors.border}`,
+      <div ref={setRootRef} style={{ fontFamily: WIDGET_UI_FONT, fontSize: 12, color: colors.text, background: colors.bg, border: `1px solid ${colors.border}`,
         padding: GAP, borderRadius: 4, maxWidth: "100%", boxSizing: "border-box", fontVariantNumeric: "tabular-nums" }}>
         <div style={{ lineHeight: "18px", overflowWrap: "anywhere" }}>
           <span style={{ float: "right", marginLeft: GAP, display: "inline-flex", alignItems: "center", gap: GAP }}>

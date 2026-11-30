@@ -34,6 +34,29 @@ vi.mock("../display/geometry", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../display/geometry")>()),
   findFFTPeakBrowser: peakRefinement.findFFTPeakBrowser,
 }));
+const fftCalls = vi.hoisted(() => [] as { data: Float32Array; width: number; height: number }[]);
+const wrappedFftSingletons = vi.hoisted(() => new WeakSet<object>());
+vi.mock("../display/fft", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../display/fft")>();
+  return {
+    ...original,
+    getDisplayFFT: async () => {
+      const disp = await original.getDisplayFFT();
+      if (!disp || wrappedFftSingletons.has(disp)) return disp;
+      wrappedFftSingletons.add(disp);
+      const origFft2d = disp.fft2D.bind(disp);
+      disp.fft2D = async (real: Float32Array, imag: Float32Array, width: number, height: number, inverse?: boolean) => {
+        fftCalls.push({ data: Float32Array.from(real), width, height });
+        return origFft2d(real, imag, width, height, inverse);
+      };
+      return disp;
+    },
+    fft2d: (real: Float32Array, imag: Float32Array, width: number, height: number, inverse: boolean) => {
+      fftCalls.push({ data: Float32Array.from(real), width, height });
+      return original.fft2d(real, imag, width, height, inverse);
+    },
+  };
+});
 
 const { default: show3dslices } = await import("./index");
 const { estimateSliceAlignment } = await import("./sliceAlignment");
@@ -82,6 +105,7 @@ function mouse(target: EventTarget, type: string, clientX: number, clientY: numb
 const slicePanel = () => el.querySelector<HTMLCanvasElement>('canvas[data-quantem-scientific-output="show3dslices-slice-0"]')!;
 
 beforeEach(() => {
+  fftCalls.length = 0;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.stubGlobal("ImageData", class { constructor(readonly width: number, readonly height: number) {} });
@@ -110,7 +134,12 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it("moves the oblique cut once per pointer move of a handle drag", async () => {
+it("coalesces oblique handle drags via rAF and commits once on release", async () => {
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frames.push(callback);
+    return frames.length;
+  });
   mount();
   await settle();
   // 16 x 12 voxels on a 480 x 360 canvas (30 px per voxel); the default cut runs
@@ -118,13 +147,23 @@ it("moves the oblique cut once per pointer move of a handle drag", async () => {
   const canvas = slicePanel();
   act(() => mouse(canvas, "mousedown", 30, 180));
   model.writes.length = 0;
-  act(() => mouse(canvas, "mousemove", 90, 120));
-  expect(model.writes.filter(key => key === "oblique_profile_line")).toHaveLength(1);
-  act(() => mouse(document, "mousemove", 120, 60));
-  expect(model.writes.filter(key => key === "oblique_profile_line")).toHaveLength(2);
+  painted.length = 0;
+  frames.length = 0;
+  act(() => {
+    mouse(canvas, "mousemove", 90, 120);
+    mouse(document, "mousemove", 120, 60);
+  });
+  expect(model.writes.filter(key => key === "oblique_profile_line")).toHaveLength(0);
+  expect(painted).toHaveLength(0);
+  act(() => frames.splice(0).forEach(callback => callback(0)));
+  // Only the side (oblique) panel previews inside rAF; the top panel is untouched.
+  expect(painted).toHaveLength(1);
+  expect(painted[0].height).toBe(NUM_SLICES);
+  expect(model.writes.filter(key => key === "oblique_profile_line")).toHaveLength(0);
   act(() => mouse(document, "mouseup", 120, 60, 0));
   await settle();
-  // The released handle sits where the pointer let go: column 4, row 2.
+  // Single model commit on release, placing the handle at column 4, row 2.
+  expect(model.writes.filter(key => key === "oblique_profile_line")).toHaveLength(1);
   expect(model.get("oblique_profile_line")).toEqual([{ row: 2, col: 4 }, { row: 6, col: 14 }]);
 });
 
@@ -279,4 +318,108 @@ it("redraws the slices it painted when the page opened, not blank copies", async
   expect(paintedCanvases.has(drawnFrom.get(slicePanel()) as object)).toBe(true);
   const side = el.querySelector<HTMLCanvasElement>('canvas[data-quantem-scientific-output="show3dslices-slice-1"]')!;
   expect(paintedCanvases.has(drawnFrom.get(side) as object)).toBe(true);
+});
+
+it("coalesces Angle and Position slider drags via rAF and commits once on release", async () => {
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frames.push(callback);
+    return frames.length;
+  });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this instanceof HTMLCanvasElement) {
+      return { left: 0, top: 0, width: this.width, height: this.height, right: this.width, bottom: this.height, x: 0, y: 0, toJSON: () => ({}) };
+    }
+    return { left: 0, top: 0, width: 300, height: 10, right: 300, bottom: 10, x: 0, y: 0, toJSON: () => ({}) };
+  });
+  mount();
+  await settle();
+  const angleSlider = el.querySelector("input[aria-label^='Oblique plane angle']")!.closest(".MuiSlider-root")!;
+  model.writes.length = 0;
+  painted.length = 0;
+  frames.length = 0;
+  act(() => {
+    mouse(angleSlider, "mousedown", 75, 5);
+    mouse(document, "mousemove", 120, 5);
+    mouse(document, "mousemove", 150, 5);
+  });
+  expect(model.writes.filter(key => key === "oblique_angle" || key === "oblique_profile_line")).toHaveLength(0);
+  act(() => frames.splice(0).forEach(callback => callback(0)));
+  expect(painted).toHaveLength(1);
+  expect(painted[0].height).toBe(NUM_SLICES);
+  expect(model.writes.filter(key => key === "oblique_angle" || key === "oblique_profile_line")).toHaveLength(0);
+  act(() => mouse(document, "mouseup", 150, 5, 0));
+  await settle();
+  expect(model.writes.filter(key => key === "oblique_angle")).toHaveLength(1);
+  expect(model.get("oblique_angle") as number).toBeGreaterThan(0);
+
+  const posSlider = el.querySelector("input[aria-label^='Oblique plane position']")!.closest(".MuiSlider-root")!;
+  model.writes.length = 0;
+  painted.length = 0;
+  frames.length = 0;
+  act(() => {
+    mouse(posSlider, "mousedown", 100, 5);
+    mouse(document, "mousemove", 200, 5);
+  });
+  expect(model.writes.filter(key => key === "oblique_profile_line")).toHaveLength(0);
+  act(() => frames.splice(0).forEach(callback => callback(0)));
+  expect(painted).toHaveLength(1);
+  expect(model.writes.filter(key => key === "oblique_profile_line")).toHaveLength(0);
+  act(() => mouse(document, "mouseup", 200, 5, 0));
+  await settle();
+  expect(model.writes.filter(key => key === "oblique_profile_line")).toHaveLength(1);
+});
+
+it("does not repaint slices or mutate model traits during pointer hover", async () => {
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frames.push(callback);
+    return frames.length;
+  });
+  mount();
+  await settle();
+  model.writes.length = 0;
+  painted.length = 0;
+  const canvas = slicePanel();
+  act(() => {
+    mouse(canvas, "mousemove", 60, 60, 0);
+    mouse(canvas, "mousemove", 120, 90, 0);
+  });
+  act(() => frames.splice(0).forEach(callback => callback(0)));
+  expect(model.writes).toEqual([]);
+  expect(painted).toEqual([]);
+});
+
+it("skips Side FFT recomputation when only Z slice index changes and aligns Side FFT", async () => {
+  Object.assign(model.values, {
+    show_fft: true,
+    volume_bytes: new DataView(leaningVolume(1).buffer),
+    slice_alignment: "auto",
+    slice_alignment_cached: true,
+    row_shift_px_per_slice: 0,
+    col_shift_px_per_slice: -1,
+    panel_shifts_px_per_slice: [{ row: 0, col: -1 }],
+  });
+  mount();
+  await settle();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+  await settle();
+  // Initial compute runs Top (16x16) and aligned Side (16x4).
+  const initialTop = fftCalls.filter(c => c.width === 16 && c.height === 16);
+  const initialSide = fftCalls.filter(c => c.width === 16 && c.height === 4);
+  expect(initialTop).toHaveLength(1);
+  expect(initialSide).toHaveLength(1);
+  // Every slice row in Side FFT should be straightened to columns 7 and 8 (values 0.5, 0.5)
+  // along segment col 1..14 => indices 6, 7.
+  const sideRow0 = Array.from(initialSide[0].data.subarray(0, 14));
+  expect(sideRow0[6]).toBeCloseTo(0.5, 5);
+  expect(sideRow0[7]).toBeCloseTo(0.5, 5);
+
+  fftCalls.length = 0;
+  act(() => model.set("slice_index", 1));
+  await settle();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+  await settle();
+  expect(fftCalls.filter(c => c.width === 16 && c.height === 16)).toHaveLength(1);
+  expect(fftCalls.filter(c => c.width === 16 && c.height === 4)).toHaveLength(0);
 });

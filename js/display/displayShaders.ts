@@ -414,8 +414,8 @@ ${FULLSCREEN_VERTEX_WGSL}
   }
   var val: f32;
   if (params.smooth_sample == 1u) {
-    let src_fx = clamp((image_x + 0.5) * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
-    let src_fy = clamp((image_y + 0.5) * f32(params.src_height) / out_h - 0.5, 0.0, f32(params.src_height - 1u));
+    let src_fx = clamp(image_x * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
+    let src_fy = clamp(image_y * f32(params.src_height) / out_h - 0.5, 0.0, f32(params.src_height - 1u));
     let x0_local = u32(floor(src_fx));
     let y0 = u32(floor(src_fy));
     let x1_local = min(x0_local + 1u, region_w - 1u);
@@ -496,8 +496,8 @@ ${FULLSCREEN_VERTEX_WGSL}
   }
   var val: f32;
   if (params.smooth_sample == 1u) {
-    let src_fx = clamp((image_x + 0.5) * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
-    let src_fy = clamp((image_y + 0.5) * f32(params.src_height) / out_h - 0.5, 0.0, f32(params.src_height - 1u));
+    let src_fx = clamp(image_x * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
+    let src_fy = clamp(image_y * f32(params.src_height) / out_h - 0.5, 0.0, f32(params.src_height - 1u));
     let x0_local = u32(floor(src_fx));
     let y0 = u32(floor(src_fy));
     let x1_local = min(x0_local + 1u, region_w - 1u);
@@ -524,9 +524,9 @@ ${FULLSCREEN_VERTEX_WGSL}
   if (params.log_scale == 1u) {
     if (val >= 0.0) { val = log(1.0 + val); } else { val = -log(1.0 - val); }
   }
-  let span = range_in.vmax - range_in.vmin;
-  let vmin = range_in.vmin + span * clamp(params.vmin_pct, 0.0, 100.0) / 100.0;
-  let vmax = range_in.vmin + span * clamp(params.vmax_pct, 0.0, 100.0) / 100.0;
+  let half_span = range_in.vmax * 0.5 - range_in.vmin * 0.5;
+  let vmin = range_in.vmin + half_span * (2.0 * clamp(params.vmin_pct, 0.0, 100.0) / 100.0);
+  let vmax = range_in.vmin + half_span * (2.0 * clamp(params.vmax_pct, 0.0, 100.0) / 100.0);
   let t = display_normalize(val, vmin, vmax);
   let lut_idx = min(u32(t * 255.0), 255u);
   return unpack_rgb(lut[lut_idx]);
@@ -744,8 +744,8 @@ fn texel(x: u32, y: u32) -> vec3f {
   }
   var color: vec3f;
   if (params.smooth_sample == 1u) {
-    let src_fx = clamp((image_x + 0.5) * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
-    let src_fy = clamp((image_y + 0.5) * f32(params.src_height) / out_h - 0.5, 0.0, f32(params.src_height - 1u));
+    let src_fx = clamp(image_x * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
+    let src_fy = clamp(image_y * f32(params.src_height) / out_h - 0.5, 0.0, f32(params.src_height - 1u));
     let x0_local = u32(floor(src_fx));
     let y0 = u32(floor(src_fy));
     let x1_local = min(x0_local + 1u, region_w - 1u);

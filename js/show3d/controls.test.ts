@@ -478,3 +478,74 @@ it("decouples shrunk side-by-side controls into an uncrushed full-width band wit
   expect(mainControls).not.toBeNull();
   expect(parseFloat(getComputedStyle(mainControls!).maxWidth)).toBeGreaterThanOrEqual(740);
 });
+
+it("computes standalone ROI intensity curve from a browser-resident stack", async () => {
+  const w = 16;
+  const h = 16;
+  const frames = 4;
+  const stack = new Float32Array(frames * w * h);
+  for (let f = 0; f < frames; f++) {
+    stack.fill((f + 1) * 5, f * w * h, (f + 1) * w * h);
+  }
+  const model = new Model({
+    width: w,
+    height: h,
+    n_slices: frames,
+    _offline_float_stack: new DataView(stack.buffer),
+    roi_active: true,
+    roi_selected_idx: 0,
+    roi_list: [{ row: 8, col: 8, shape: "circle", radius: 3, radius_inner: 1, width: 6, height: 6 }],
+  });
+  await mount(model);
+  await settle();
+  const roiCanvas = el.querySelector<HTMLCanvasElement>('canvas[aria-label="ROI mean intensity over frames"]');
+  expect(roiCanvas).not.toBeNull();
+});
+
+it("shows column snap dropdown when Profile is active and snaps off-center endpoints onto lattice peaks", async () => {
+  const size = 48;
+  const stack = new Float32Array(2 * size * size);
+  const p0 = { row: 16, col: 16 };
+  const p1 = { row: 32, col: 32 };
+  for (let f = 0; f < 2; f++) {
+    for (let r = 0; r < size; r++) {
+      for (let c = 0; c < size; c++) {
+        const d0 = (r - p0.row) ** 2 + (c - p0.col) ** 2;
+        const d1 = (r - p1.row) ** 2 + (c - p1.col) ** 2;
+        const d2 = (r - 16) ** 2 + (c - 32) ** 2;
+        const d3 = (r - 32) ** 2 + (c - 16) ** 2;
+        stack[f * size * size + r * size + c] =
+          10 * Math.exp(-d0 / 4.5) +
+          10 * Math.exp(-d1 / 4.5) +
+          10 * Math.exp(-d2 / 4.5) +
+          10 * Math.exp(-d3 / 4.5);
+      }
+    }
+  }
+  const model = new Model({
+    width: size,
+    height: size,
+    n_slices: 2,
+    _offline_float_stack: new DataView(stack.buffer),
+    profile_line: [{ row: 14.4, col: 17.3 }, { row: 33.2, col: 30.8 }],
+  });
+  await mount(model);
+  const snapBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Column snap options"]')!;
+  expect(snapBtn).not.toBeNull();
+  expect(snapBtn.textContent).toContain("Snap");
+
+  act(() => { snapBtn.click(); });
+  await settle();
+  const snapToggle = document.querySelector<HTMLInputElement>('input[aria-label="Toggle snap to atomic columns"]')!;
+  expect(snapToggle).not.toBeNull();
+
+  model.writes = [];
+  act(() => { snapToggle.click(); });
+  await settle();
+
+  const writes = model.written("profile_line");
+  expect(writes.length).toBeGreaterThanOrEqual(1);
+  const snapped = writes[writes.length - 1] as { row: number; col: number }[];
+  expect(Math.hypot(snapped[0].row - p0.row, snapped[0].col - p0.col)).toBeLessThan(0.3);
+  expect(Math.hypot(snapped[1].row - p1.row, snapped[1].col - p1.col)).toBeLessThan(0.3);
+});

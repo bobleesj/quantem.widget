@@ -7,7 +7,7 @@
  * spectrum cropped back to the image size is not the image's DFT.
  */
 import { getHardwareGPUDevice, onGPULost, requireHardwareGPUDevice, type RenderPath } from "./device";
-import { FFT_2D_SHADER } from "./fftShader";
+import { FFT_2D_SHADER, FFT_SHARED_ROW_SHADER, FFT_TRANSPOSE_SHADER } from "./fftShader";
 
 // ============================================================================
 // CPU FFT reference
@@ -199,10 +199,32 @@ function deinterleaveComplex(complexData: Float32Array): { real: Float32Array; i
   return { real, imag };
 }
 
+type SharedPassUniforms = {
+  row1: GPUBuffer;
+  trans1: GPUBuffer;
+  row2: GPUBuffer;
+  trans2: GPUBuffer;
+};
+
+type SharedPassBindGroups = {
+  scratch: GPUBuffer;
+  row1: GPUBindGroup;
+  trans1: GPUBindGroup;
+  row2: GPUBindGroup;
+  trans2: GPUBindGroup;
+};
+
 export class WebGPUFFT implements DisplayFFT {
   readonly path = "WebGPU" as const;
   private device: GPUDevice;
   private pipelines2D: { bitReverseRows: GPUComputePipeline; bitReverseCols: GPUComputePipeline; butterflyRows: GPUComputePipeline; butterflyCols: GPUComputePipeline; normalize: GPUComputePipeline };
+  private sharedRowPipeline: GPUComputePipeline | null = null;
+  private sharedTransposePipeline: GPUComputePipeline | null = null;
+  private sharedScratchBuffer: GPUBuffer | null = null;
+  private sharedScratchBytes = 0;
+  private sharedUniformCache = new Map<string, SharedPassUniforms>();
+  private sharedBindCache = new WeakMap<GPUBuffer, Map<string, SharedPassBindGroups>>();
+  private fallbackPassCache = new Map<string, { buffer: GPUBuffer; passes: { pipeline: GPUComputePipeline; offset: number }[] }>();
   private interleavedWorkspace: {
     width: number; height: number; inverse: boolean; busy: boolean;
     data: GPUBuffer; read: GPUBuffer;
@@ -218,11 +240,126 @@ export class WebGPUFFT implements DisplayFFT {
     };
   }
 
+  private canUseSharedFFT(width: number, height: number): boolean {
+    const maxSmem = this.device.limits.maxComputeWorkgroupStorageSize;
+    const maxInvocations = this.device.limits.maxComputeInvocationsPerWorkgroup;
+    return width <= 2048
+      && height <= 2048
+      && typeof maxSmem === "number"
+      && maxSmem >= 16384
+      && typeof maxInvocations === "number"
+      && maxInvocations >= 256;
+  }
+
+  private ensureSharedPipelines(): { row: GPUComputePipeline; transpose: GPUComputePipeline } {
+    this.sharedRowPipeline ??= this.device.createComputePipeline({
+      layout: "auto",
+      compute: { module: this.device.createShaderModule({ code: FFT_SHARED_ROW_SHADER }), entryPoint: "main" },
+    });
+    this.sharedTransposePipeline ??= this.device.createComputePipeline({
+      layout: "auto",
+      compute: { module: this.device.createShaderModule({ code: FFT_TRANSPOSE_SHADER }), entryPoint: "main" },
+    });
+    return { row: this.sharedRowPipeline, transpose: this.sharedTransposePipeline };
+  }
+
+  private ensureSharedScratch(byteSize: number): GPUBuffer {
+    if (this.sharedScratchBuffer && this.sharedScratchBytes >= byteSize) {
+      return this.sharedScratchBuffer;
+    }
+    const nextBytes = Math.max(byteSize, Math.ceil(this.sharedScratchBytes * 1.5), 4096);
+    this.sharedScratchBuffer?.destroy();
+    this.sharedScratchBuffer = this.device.createBuffer({
+      size: nextBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    this.sharedScratchBytes = nextBytes;
+    return this.sharedScratchBuffer;
+  }
+
+  private getSharedUniforms(width: number, height: number, inverse: boolean): SharedPassUniforms {
+    const key = `${width}x${height}x${inverse ? 1 : 0}`;
+    const existing = this.sharedUniformCache.get(key);
+    if (existing) return existing;
+
+    const makeUniform = (u0: number, u1: number, u2: number, f3: number, f2 = false) => {
+      const buf = new ArrayBuffer(16);
+      const u32 = new Uint32Array(buf);
+      const f32 = new Float32Array(buf);
+      u32[0] = u0;
+      u32[1] = u1;
+      if (f2) f32[2] = u2; else u32[2] = u2;
+      if (f2) u32[3] = 0; else f32[3] = f3;
+      const gpuBuf = this.device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      this.device.queue.writeBuffer(gpuBuf, 0, buf);
+      return gpuBuf;
+    };
+
+    const dir = inverse ? 1.0 : -1.0;
+    const scale = inverse ? 1.0 / (width * height) : 1.0;
+    const entry: SharedPassUniforms = {
+      row1: makeUniform(width, height, Math.log2(width), dir, false),
+      trans1: makeUniform(width, height, 1.0, 0, true),
+      row2: makeUniform(height, width, Math.log2(height), dir, false),
+      trans2: makeUniform(height, width, scale, 0, true),
+    };
+    this.sharedUniformCache.set(key, entry);
+    return entry;
+  }
+
+  private getSharedBindGroups(dataBuffer: GPUBuffer, width: number, height: number, inverse: boolean): SharedPassBindGroups {
+    const { row, transpose } = this.ensureSharedPipelines();
+    const byteSize = width * height * 8;
+    const scratch = this.ensureSharedScratch(byteSize);
+    const key = `${width}x${height}x${inverse ? 1 : 0}`;
+    let map = this.sharedBindCache.get(dataBuffer);
+    if (!map) {
+      map = new Map();
+      this.sharedBindCache.set(dataBuffer, map);
+    }
+    const existing = map.get(key);
+    if (existing && existing.scratch === scratch) return existing;
+
+    const u = this.getSharedUniforms(width, height, inverse);
+    const groups: SharedPassBindGroups = {
+      scratch,
+      row1: this.device.createBindGroup({
+        layout: row.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u.row1 } },
+          { binding: 1, resource: { buffer: dataBuffer } },
+        ],
+      }),
+      trans1: this.device.createBindGroup({
+        layout: transpose.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u.trans1 } },
+          { binding: 1, resource: { buffer: dataBuffer } },
+          { binding: 2, resource: { buffer: scratch } },
+        ],
+      }),
+      row2: this.device.createBindGroup({
+        layout: row.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u.row2 } },
+          { binding: 1, resource: { buffer: scratch } },
+        ],
+      }),
+      trans2: this.device.createBindGroup({
+        layout: transpose.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u.trans2 } },
+          { binding: 1, resource: { buffer: scratch } },
+          { binding: 2, resource: { buffer: dataBuffer } },
+        ],
+      }),
+    };
+    map.set(key, groups);
+    return groups;
+  }
+
   /**
-   * Uniform parameters of every pass of one 2D FFT, one aligned slot per pass:
-   * bit reversal and log2(width) butterfly stages along rows, the same along
-   * columns, then the 1/N normalization of an inverse transform. Images of one
-   * size share it, so a batch writes it once.
+   * Uniform parameters of the fallback global-memory 2D FFT for sizes > 2048.
    */
   private fftPassParams(width: number, height: number, inverse: boolean): { buffer: GPUBuffer; passes: { pipeline: GPUComputePipeline; offset: number }[] } {
     const pipelines = this.pipelines2D;
@@ -246,15 +383,53 @@ export class WebGPUFFT implements DisplayFFT {
     return { buffer, passes: passes.map(({ pipeline }, index) => ({ pipeline, offset: index * slot })) };
   }
 
+  private getFallbackPassParams(width: number, height: number, inverse: boolean): { buffer: GPUBuffer; passes: { pipeline: GPUComputePipeline; offset: number }[] } {
+    const key = `${width}x${height}x${inverse ? 1 : 0}`;
+    let cached = this.fallbackPassCache.get(key);
+    if (!cached) {
+      cached = this.fftPassParams(width, height, inverse);
+      this.fallbackPassCache.set(key, cached);
+    }
+    return cached;
+  }
+
   /**
-   * Record every pass of one in-place 2D FFT on `dataBuffer` into one compute
-   * pass. Dispatches in a pass run in order and each sees the previous one's
-   * writes, so the whole transform is one submit instead of one per stage.
+   * Encode an in-place 2D FFT on `dataBuffer` into `encoder`. For sizes <= 2048,
+   * runs 4 coalesced workgroup-shared passes (row FFT -> tiled transpose -> row FFT ->
+   * tiled transpose) inside one compute pass with zero per-call allocations.
    */
-  private encodeFFT2D(
-    encoder: GPUCommandEncoder, dataBuffer: GPUBuffer, width: number, height: number,
-    params: { buffer: GPUBuffer; passes: { pipeline: GPUComputePipeline; offset: number }[] },
+  encodeFFT2D(
+    encoder: GPUCommandEncoder,
+    dataBuffer: GPUBuffer,
+    width: number,
+    height: number,
+    inverse: boolean = false,
+    fallbackParams?: { buffer: GPUBuffer; passes: { pipeline: GPUComputePipeline; offset: number }[] },
   ): void {
+    requirePow2(width, height);
+    if (this.canUseSharedFFT(width, height)) {
+      const { row, transpose } = this.ensureSharedPipelines();
+      const bg = this.getSharedBindGroups(dataBuffer, width, height, inverse);
+      const tx1 = Math.ceil(width / 16);
+      const ty1 = Math.ceil(height / 16);
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(row);
+      pass.setBindGroup(0, bg.row1);
+      pass.dispatchWorkgroups(height, 1, 1);
+      pass.setPipeline(transpose);
+      pass.setBindGroup(0, bg.trans1);
+      pass.dispatchWorkgroups(tx1, ty1, 1);
+      pass.setPipeline(row);
+      pass.setBindGroup(0, bg.row2);
+      pass.dispatchWorkgroups(width, 1, 1);
+      pass.setPipeline(transpose);
+      pass.setBindGroup(0, bg.trans2);
+      pass.dispatchWorkgroups(ty1, tx1, 1);
+      pass.end();
+      return;
+    }
+
+    const params = fallbackParams ?? this.getFallbackPassParams(width, height, inverse);
     const pass = encoder.beginComputePass();
     for (const { pipeline, offset } of params.passes) {
       pass.setPipeline(pipeline);
@@ -273,16 +448,19 @@ export class WebGPUFFT implements DisplayFFT {
     const dataBuffer = this.device.createBuffer({ size: complexData.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
     this.device.queue.writeBuffer(dataBuffer, 0, complexData);
     const readBuffer = this.device.createBuffer({ size: complexData.byteLength, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const params = this.fftPassParams(width, height, inverse);
     const encoder = this.device.createCommandEncoder();
-    this.encodeFFT2D(encoder, dataBuffer, width, height, params);
+    this.encodeFFT2D(encoder, dataBuffer, width, height, inverse);
     encoder.copyBufferToBuffer(dataBuffer, 0, readBuffer, 0, complexData.byteLength);
     this.device.queue.submit([encoder.finish()]);
-    dataBuffer.destroy(); params.buffer.destroy();
-    await readBuffer.mapAsync(GPUMapMode.READ);
-    const spectrum = deinterleaveComplex(new Float32Array(readBuffer.getMappedRange()));
-    readBuffer.unmap(); readBuffer.destroy();
-    return spectrum;
+    dataBuffer.destroy();
+    try {
+      await readBuffer.mapAsync(GPUMapMode.READ);
+      const spectrum = deinterleaveComplex(new Float32Array(readBuffer.getMappedRange()));
+      readBuffer.unmap();
+      return spectrum;
+    } finally {
+      readBuffer.destroy();
+    }
   }
 
   async fft2DInterleaved(complexData: Float32Array, width: number, height: number, inverse: boolean = false): Promise<Float32Array> {
@@ -302,7 +480,6 @@ export class WebGPUFFT implements DisplayFFT {
         read: this.device.createBuffer({ size: byteSize, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }),
         params: this.fftPassParams(width, height, inverse),
       };
-      // Keep one latest idle workspace. Overlapping callers own independent buffers.
       if (!this.interleavedWorkspace) this.interleavedWorkspace = workspace;
     }
     workspace.busy = true;
@@ -310,7 +487,7 @@ export class WebGPUFFT implements DisplayFFT {
     try {
       this.device.queue.writeBuffer(workspace.data, 0, complexData.buffer, complexData.byteOffset, byteSize);
       const encoder = this.device.createCommandEncoder();
-      this.encodeFFT2D(encoder, workspace.data, width, height, workspace.params);
+      this.encodeFFT2D(encoder, workspace.data, width, height, inverse, workspace.params);
       encoder.copyBufferToBuffer(workspace.data, 0, workspace.read, 0, byteSize);
       this.device.queue.submit([encoder.finish()]);
       await workspace.read.mapAsync(GPUMapMode.READ);
@@ -330,28 +507,18 @@ export class WebGPUFFT implements DisplayFFT {
 
   /**
    * In-place 2D FFT on a caller-owned GPU buffer of interleaved complex data.
-   *
-   * `fft2D` owns its buffers: it uploads, dispatches, reads back, and destroys
-   * on every call, so a multi-stage pipeline built on it round-trips the whole
-   * array to the CPU at every stage boundary. This entry point does only the
-   * dispatches, letting a caller chain FFTs with other compute passes and read
-   * back once at the end. Width and height must already be powers of two and
-   * the buffer must hold width*height*2 floats.
    */
   async fft2DResident(
     buffer: GPUBuffer, width: number, height: number, inverse: boolean = false,
   ): Promise<void> {
     requirePow2(width, height);
-    const params = this.fftPassParams(width, height, inverse);
     const encoder = this.device.createCommandEncoder();
-    this.encodeFFT2D(encoder, buffer, width, height, params);
+    this.encodeFFT2D(encoder, buffer, width, height, inverse);
     this.device.queue.submit([encoder.finish()]);
-    params.buffer.destroy();
   }
 
   /**
    * Batched 2D FFT: N forward FFTs of one size with one readback wait for all.
-   * Each image is its own submit so the next upload overlaps this transform.
    */
   async fft2DBatch(
     images: { real: Float32Array; imag: Float32Array }[],
@@ -360,20 +527,17 @@ export class WebGPUFFT implements DisplayFFT {
     if (images.length === 0) return [];
     requirePow2(width, height);
     const byteSize = width * height * 2 * 4;
-    const params = this.fftPassParams(width, height, false);
-    // one submit per image lets the next upload overlap this image's transform
     const readBuffers = images.map(image => {
       const dataBuffer = this.device.createBuffer({ size: byteSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
       this.device.queue.writeBuffer(dataBuffer, 0, interleaveComplex(image.real, image.imag, width * height));
       const readBuffer = this.device.createBuffer({ size: byteSize, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
       const encoder = this.device.createCommandEncoder();
-      this.encodeFFT2D(encoder, dataBuffer, width, height, params);
+      this.encodeFFT2D(encoder, dataBuffer, width, height, false);
       encoder.copyBufferToBuffer(dataBuffer, 0, readBuffer, 0, byteSize);
       this.device.queue.submit([encoder.finish()]);
       dataBuffer.destroy();
       return readBuffer;
     });
-    params.buffer.destroy();
     await Promise.all(readBuffers.map(buffer => buffer.mapAsync(GPUMapMode.READ)));
     return readBuffers.map(readBuffer => {
       const spectrum = deinterleaveComplex(new Float32Array(readBuffer.getMappedRange()));
@@ -382,7 +546,6 @@ export class WebGPUFFT implements DisplayFFT {
       return spectrum;
     });
   }
-
 }
 
 // ============================================================================

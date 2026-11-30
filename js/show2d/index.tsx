@@ -47,7 +47,8 @@ import { useHideStaticFallback } from "../staticFallback";
 import { findDataRange, applyLogScale, signedLog1p, sliderRange, computeStats, computeHistogramFromBytes } from "../display/stats";
 import { dequantizeUint8 } from "../display/quantization";
 import { MetadataSection } from "../widgetInfo";
-import { getDisplayFFT, DisplayFFT, fftshift, computeMagnitude, autoEnhanceFFT, nextPow2, applyHannWindow2D, fftClickReadout, zeroPadTopLeft } from "../display/fft";
+import { getDisplayFFT, DisplayFFT, fftshift, computeMagnitude, autoEnhanceFFT, nextPow2, applyHannWindow2D, zeroPadTopLeft } from "../display/fft";
+import { GPUFftDisplayEngine } from "../display/fftDisplay";
 import { computeFftQualityMetrics, formatFftQualityLabel, type FftQualityMetrics } from "../display/fftMetrics";
 import {
   cropMaskedRegionBrowser,
@@ -61,7 +62,17 @@ import { colormapSampledPixels, createColormapEngine, createCPUColormapEngine, p
 import { onGPULost, type RenderPath } from "../display/device";
 import type { PanelCanvasDraw } from "../display/directRender";
 import { applyDisplayFilterBrowser, browserFilterSupported, filterKnobsActive, resolvePanelDenoiseKnobs } from "../display/filter";
-import { applyFrequencyFilterBrowser, frequencyFilterActive, getFrequencyFilterBackend, normalizeFrequencyFilterMode } from "../display/frequencyFilter";
+import { applyFrequencyFilterBrowser, applyFrequencyFilterToSlot, frequencyFilterActive, getFrequencyFilterBackend, normalizeFrequencyFilterMode } from "../display/frequencyFilter";
+import { scopedKnobValues, resolveToggleDenoiseUpdate } from "./denoiseHelpers";
+import { resolveGalleryGridLayout } from "./galleryLayout";
+import { createRafDragCoalescer, type RafDragCoalescer } from "./dragCoalescer";
+import {
+  computeSubpixelFftClickReadout,
+  fftScreenToImageCoords,
+  resampleFftRangeAndHist,
+  scaleCanvasPointerDelta,
+  scaleCanvasPointerPoint,
+} from "./fftReadout";
 import { InfoTooltip } from "../shared/InfoTooltip";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
 import { KeyboardShortcuts } from "../shared/KeyboardShortcuts";
@@ -391,19 +402,6 @@ function validIndexSet(values: number[] | undefined, count: number, snap: (value
     if (Number.isFinite(index) && index >= 0 && index < count) indices.add(index);
   }
   return indices;
-}
-
-/**
- * A per-panel knob list after an edit of `panel`. Scope "all" writes every entry;
- * panel scope keeps every other panel's value and fills any missing entry with
- * the NEUTRAL value (never the new one), so a stale or short list cannot
- * broadcast one panel's edit to every panel.
- */
-function scopedKnobValues<T>(current: T[] | undefined | null, value: T, neutral: T, count: number, panel: number, allPanels: boolean): T[] {
-  if (allPanels) return new Array<T>(count).fill(value);
-  const values = Array.from({ length: count }, (_, i) => (current && i < current.length) ? current[i] : neutral);
-  values[panel] = value;
-  return values;
 }
 
 /** A rotation as 0 to 3 counter-clockwise quarter turns, the unit image_rotations holds. */
@@ -880,10 +878,17 @@ function Show2D() {
     setDenoiseEnabled(next);
     setShowDenoise(next); // reveal the editor while denoising; hide it when raw
     if (next) {
-      const hasConfig = (displayFilters && displayFilters.some((mode) => (mode || "none") !== "none"))
-        || (spatialBins && spatialBins.some((bin) => (bin || 1) > 1))
-        || denoiseBaseMode !== "none";
-      if (!hasConfig) setDisplayFilter("gaussian");
+      const update = resolveToggleDenoiseUpdate({
+        nextEnabled: next,
+        nImages,
+        selectedIdx,
+        denoiseScopeAll,
+        denoiseBaseMode,
+        displayFilters,
+        spatialBins,
+      });
+      if (update.displayFilter !== undefined) setDisplayFilter(update.displayFilter);
+      if (update.displayFilters !== undefined) setDisplayFilters(update.displayFilters);
     }
     // Turning OFF preserves the config; the render gate (denoiseEnabled) hides it.
   };
@@ -900,6 +905,7 @@ function Show2D() {
   const frequencyFilterScopeAll = frequencyFilterScope !== "panel";
   const [showFrequencyFilter, setShowFrequencyFilter] = useModelState<boolean>("show_frequency_filter");
   const [frequencyDraft, setFrequencyDraft] = React.useState<number | null>(null);
+  const [frequencyWidthDraft, setFrequencyWidthDraft] = React.useState<number | null>(null);
   const [frequencyFilterBackend, setFrequencyFilterBackend] = React.useState("off");
   const [denoiseScope, setDenoiseScope] = useModelState<string>("denoise_scope");
   const denoiseScopeAll = denoiseScope !== "panel";
@@ -1284,8 +1290,9 @@ function Show2D() {
     setOverlaySelection(null);
     setSelectedIdx(panel);
     setIsDraggingAnnotation(true);
+    panDragActiveRef.current = null;
+    panStartRef.current = null;
     setIsDraggingPan(false);
-    setPanStart(null);
     setPanningIdx(null);
     const handleDocumentMove = (moveEvent: MouseEvent) => {
       const drag = annotationDragRef.current;
@@ -1446,7 +1453,6 @@ function Show2D() {
   const settleViewPaintTimerRef = React.useRef(0);
   const [settledViewPaintVersion, setSettledViewPaintVersion] = React.useState(0);
   const [isDraggingPan, setIsDraggingPan] = React.useState(false);
-  const [panStart, setPanStart] = React.useState<{ x: number, y: number, panX: number, panY: number } | null>(null);
 
   // Maps-style detail state. One tile per panel covering the last-fetched
   // visible window; the binned preview stays the fallback wherever the tile
@@ -1479,7 +1485,31 @@ function Show2D() {
     return combineViews(linkedZoomState, per, linkedZoom, linkPan);
   }, [linkedZoom, linkPan, linkedZoomState, zoomStates, initialZoomState]);
 
+  const panDragActiveRef = React.useRef<{ idx: number; dirty: boolean } | null>(null);
+  const zoomBadgeDomRef = React.useRef<HTMLElement | null>(null);
+  const paintImmediateViewRef = React.useRef<(idx: number) => void>(() => {});
+  const syncMirrorZoomToReact = React.useCallback((idx: number) => {
+    const mirror = zoomStateMirrorRef.current;
+    if (linkedZoom || linkPan) {
+      const linkedNext = mirror.linked;
+      setLinkedZoomState(prev => (prev.zoom === linkedNext.zoom && prev.panX === linkedNext.panX && prev.panY === linkedNext.panY ? prev : linkedNext));
+    }
+    if (!linkedZoom || !linkPan) {
+      const ownNext = mirror.per.get(idx) || initialZoomState;
+      setZoomStates(prev => {
+        const cur = prev.get(idx);
+        if (cur && cur.zoom === ownNext.zoom && cur.panX === ownNext.panX && cur.panY === ownNext.panY) return prev;
+        const next = new Map(prev);
+        next.set(idx, ownNext);
+        return next;
+      });
+    }
+  }, [initialZoomState, linkPan, linkedZoom]);
+  const syncMirrorZoomToReactRef = React.useRef(syncMirrorZoomToReact);
+  syncMirrorZoomToReactRef.current = syncMirrorZoomToReact;
+
   React.useEffect(() => {
+    if (panDragActiveRef.current || activeViewInteractionPanelRef.current !== null || wheelZoomCommitRafRef.current) return;
     zoomStateMirrorRef.current = { linked: linkedZoomState, per: new Map(zoomStates) };
   }, [linkedZoomState, zoomStates]);
 
@@ -1489,13 +1519,23 @@ function Show2D() {
     return combineViews(mirror.linked, per, linkedZoom, linkPan);
   }, [initialZoomState, linkedZoom, linkPan]);
 
+  const writeImmediateZoomMirror = React.useCallback((idx: number, state: ZoomState) => {
+    const mirror = zoomStateMirrorRef.current;
+    if (linkedZoom || linkPan) mirror.linked = combineViews(state, mirror.linked, linkedZoom, linkPan);
+    if (!linkedZoom || !linkPan) mirror.per.set(idx, combineViews(mirror.per.get(idx) || initialZoomState, state, linkedZoom, linkPan));
+    if (zoomBadgeDomRef.current) {
+      const activeIdx = isGallery ? selectedIdx : 0;
+      const view = idx === activeIdx || linkedZoom ? state : getImmediateZoomState(activeIdx);
+      zoomBadgeDomRef.current.textContent = `${view.zoom.toFixed(1)}x`;
+      zoomBadgeDomRef.current.style.display = view.zoom !== 1 ? "inline" : "none";
+    }
+  }, [getImmediateZoomState, initialZoomState, isGallery, linkPan, linkedZoom, selectedIdx]);
+
   // Helper to set zoom state for an image. zoom and pan honored independently:
   //   zoom: writes to linkedZoomState if linkedZoom, else per-image
   //   pan:  writes to linkedZoomState if linkPan, else per-image
   const setZoomState = React.useCallback((idx: number, state: ZoomState) => {
-    const mirror = zoomStateMirrorRef.current;
-    if (linkedZoom || linkPan) mirror.linked = combineViews(state, mirror.linked, linkedZoom, linkPan);
-    if (!linkedZoom || !linkPan) mirror.per.set(idx, combineViews(mirror.per.get(idx) || initialZoomState, state, linkedZoom, linkPan));
+    writeImmediateZoomMirror(idx, state);
     if (linkedZoom || linkPan) setLinkedZoomState(prev => combineViews(state, prev, linkedZoom, linkPan));
     if (!linkedZoom || !linkPan) {
       setZoomStates(prev => {
@@ -1504,37 +1544,35 @@ function Show2D() {
         return next;
       });
     }
-  }, [linkedZoom, linkPan, initialZoomState]);
+  }, [linkedZoom, linkPan, initialZoomState, writeImmediateZoomMirror]);
 
   const scheduleWheelZoomState = React.useCallback((idx: number, state: ZoomState) => {
-    // Update the mirror immediately so several wheel events in one frame use
-    // the result of the previous event instead of stale React state.
-    const mirror = zoomStateMirrorRef.current;
-    if (linkedZoom || linkPan) mirror.linked = combineViews(state, mirror.linked, linkedZoom, linkPan);
-    if (!linkedZoom || !linkPan) mirror.per.set(idx, combineViews(mirror.per.get(idx) || initialZoomState, state, linkedZoom, linkPan));
+    // Update the mirror immediately so several wheel events in one frame accumulate
+    // accurately, repaint in rAF without React commits, and settle state afterward.
+    writeImmediateZoomMirror(idx, state);
     pendingWheelZoomRef.current = { idx, state };
     if (wheelZoomCommitRafRef.current) return;
     wheelZoomCommitRafRef.current = requestAnimationFrame(() => {
       wheelZoomCommitRafRef.current = 0;
       const pending = pendingWheelZoomRef.current;
       pendingWheelZoomRef.current = null;
-      if (pending) setZoomState(pending.idx, pending.state);
+      if (pending) paintImmediateViewRef.current(pending.idx);
     });
-  }, [initialZoomState, linkPan, linkedZoom, setZoomState]);
+  }, [writeImmediateZoomMirror]);
   React.useEffect(() => () => {
     cancelAnimationFrame(wheelZoomCommitRafRef.current);
   }, []);
 
   // During a non-linked gallery zoom, the user's gesture changes one panel.
   // Repainting every nearby panel for each wheel event makes large report
-  // galleries feel sticky.  Paint the active panel during the gesture, then
-  // repaint the viewport once it settles so any unrelated display update is
-  // still reconciled without sacrificing interaction latency.
+  // galleries feel sticky. Paint the active panel during the gesture via rAF,
+  // then commit & reconcile once the gesture settles.
   const beginViewInteraction = React.useCallback((idx: number) => {
     activeViewInteractionPanelRef.current = idx;
     window.clearTimeout(settleViewPaintTimerRef.current);
     settleViewPaintTimerRef.current = window.setTimeout(() => {
       activeViewInteractionPanelRef.current = null;
+      syncMirrorZoomToReactRef.current(idx);
       setSettledViewPaintVersion((version) => version + 1);
     }, 140);
   }, []);
@@ -1584,6 +1622,7 @@ function Show2D() {
     }
     previousLinkedContrastRef.current = linkedContrast;
   }, [linkedContrast, nImages, selectedIdx]);
+  const paintOverlayForPanelRef = React.useRef<(panel: number, overrides?: { profilePoints?: { row: number; col: number }[]; roiList?: ROIItem[]; draggingRoi?: boolean }) => void>(() => {});
   const setContrastState = React.useCallback((idx: number, state: { vminPct: number; vmaxPct: number }, commit = true) => {
     // Update ref immediately (for fast rAF render)
     if (linkedContrast) {
@@ -1593,6 +1632,13 @@ function Show2D() {
       contrastRef.current.perImage.set(idx, state);
       if (commit) setContrastStates(prev => new Map(prev).set(idx, state));
     }
+    const updateLiveColorbar = (ranges: { vmin: number; vmax: number }[]) => {
+      if (ranges[0]) {
+        colorbarVminRef.current = ranges[0].vmin;
+        colorbarVmaxRef.current = ranges[0].vmax;
+        paintOverlayForPanelRef.current(0);
+      }
+    };
     // Fast path: direct GPU render via rAF, bypassing React effect batching
     const engine = gpuCmapRef.current;
     if (engine && gpuCmapReadyRef.current && engine.slotCount >= nImages) {
@@ -1655,6 +1701,7 @@ function Show2D() {
           }
         }
         panelRangesRef.current = ranges;  // keep detail tiles on the live contrast window
+        updateLiveColorbar(ranges);
         let bitmapRanges = previewIndices.map(i => ranges[i] || { vmin: 0, vmax: 1 });
         // Paint as the settled render does: every panel in its own colormap,
         // and packed uint8 frames through the scaled pass at canvas size.
@@ -1695,6 +1742,15 @@ function Show2D() {
         }
         },
       );
+    } else if (dataRangesRef.current[0] && !isGallery) {
+      const previewLogScale = logScaleRef.current ?? false;
+      const base0 = traitVmin != null && traitVmax != null
+        ? displayRange(traitVmin, traitVmax, previewLogScale)
+        : dataRangesRef.current[0];
+      const next0 = (state.vminPct > 0 || state.vmaxPct < 100)
+        ? sliderRange(base0.min, base0.max, state.vminPct, state.vmaxPct)
+        : { vmin: base0.min, vmax: base0.max };
+      updateLiveColorbar([next0]);
     }
   }, [linkedContrast, nImages, isGallery, traitVmin, traitVmax, traitVmins, traitVmaxs, isRgbFlags]);
   const applyContrastPreset = React.useCallback((preset: string) => {
@@ -1747,7 +1803,22 @@ function Show2D() {
   const [fftVminPct, setFftVminPct] = React.useState(0);
   const [fftVmaxPct, setFftVmaxPct] = React.useState(100);
   const [fftHistogramData, setFftHistogramData] = React.useState<Float32Array | null>(null);
+  const [fftHistogramBins, setFftHistogramBins] = React.useState<number[] | null>(null);
   const [fftDataRange, setFftDataRange] = React.useState<{ min: number; max: number }>({ min: 0, max: 1 });
+  const fftGpuCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const [fftGpuActive, setFftGpuActive] = React.useState(false);
+  const fftGpuActiveRef = React.useRef(false);
+  const fftDisplayEngineRef = React.useRef<{ cmapEngine: GPUColormapEngine; fftEngine: GPUFftDisplayEngine } | null>(null);
+  const [fftDisplayReadyVersion, setFftDisplayReadyVersion] = React.useState(0);
+  const fftDisplayContextRef = React.useRef(new WeakMap<HTMLCanvasElement, { engine: GPUColormapEngine; ctx: GPUCanvasContext; w: number; h: number }>());
+  const fftDisplayComputeKeyRef = React.useRef("");
+  const fftDisplayLogAutoKeyRef = React.useRef("");
+  const fftDisplayGenRef = React.useRef(0);
+  const fftMagPromiseRef = React.useRef<{ gen: number; promise: Promise<Float32Array | null> } | null>(null);
+  const fftGpuRetainTimerRef = React.useRef(0);
+  const latestSingleFftOptsRef = React.useRef<Omit<import("../display/fftDisplay").FftDisplayOptions, "srcWidth" | "srcHeight" | "fftWidth" | "fftHeight"> | null>(null);
+  const fftContrastPreviewRef = React.useRef<{ vminPct: number; vmaxPct: number } | null>(null);
+  const fftContrastRafRef = React.useRef(0);
   const [fftColormap, setFftColormap] = React.useState("inferno");
   const [fftScaleMode, setFftScaleMode] = React.useState<"linear" | "log">("linear");
   const [fftAuto, setFftAuto] = React.useState(true);
@@ -1777,8 +1848,15 @@ function Show2D() {
   const [fftComputing, setFftComputing] = React.useState(false);
   const [fftProgress, setFftProgress] = React.useState("");
 
-  // Cursor readout state
-  const [cursorInfo, setCursorInfo] = React.useState<{ idx: number; row: number; col: number; value: number; rgb?: [number, number, number] | null; valueSource?: "preview" | "detail" | "native" } | null>(null);
+  // Cursor readout DOM refs (avoids React re-renders per cursor pixel move)
+  const [hoveredPanelIdx, setHoveredPanelIdx] = React.useState<number | null>(null);
+  const hoveredPanelIdxRef = React.useRef<number | null>(null);
+  const cursorBoxRefs = React.useRef<(HTMLDivElement | null)[]>([]);
+  const cursorTextRefs = React.useRef<(HTMLElement | null)[]>([]);
+  const cursorHoverRafRef = React.useRef(0);
+  const pendingCursorMoveRef = React.useRef<{ idx: number; row: number; col: number; text: string; imgRow: number; imgCol: number } | null>(null);
+  const lensPosRef = React.useRef<{ row: number; col: number } | null>(null);
+  const paintLensCanvasRef = React.useRef<(pos: { row: number; col: number } | null) => void>(() => {});
   const [insetHoverInfo, setInsetHoverInfo] = React.useState<InsetHoverInfo | null>(null);
   const insetHoverKeyRef = React.useRef<string>("");
   const insetDragStateRef = React.useRef<InsetDragState | null>(null);
@@ -1801,7 +1879,6 @@ function Show2D() {
 
   // Inset magnifier state
   const [showLens, setShowLens] = React.useState(false);
-  const [lensPos, setLensPos] = React.useState<{ row: number; col: number } | null>(null);
   const [lensMag, setLensMag] = React.useState(4);       // magnification 2×–8×
   const [lensDisplaySize, setLensDisplaySize] = React.useState(128); // CSS px 64–256
   const [lensAnchor, setLensAnchor] = React.useState<{ x: number; y: number } | null>(null); // custom position (CSS px from top-left of canvas)
@@ -1824,10 +1901,14 @@ function Show2D() {
   const [profileActive, setProfileActive] = React.useState(false);
   const [profileLine, setProfilePoints] = useModelState<{ row: number; col: number }[]>("profile_line");
   const [profileDataAll, setProfileDataAll] = React.useState<(Float32Array | null)[]>([]);
+  const profileDataAllRef = React.useRef<(Float32Array | null)[]>([]);
+  profileDataAllRef.current = profileDataAll;
   const profileCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const profileBaseImageRef = React.useRef<ImageData | null>(null);
   const profileLayoutRef = React.useRef<{ padLeft: number; plotW: number; padTop: number; plotH: number; globalMin: number; globalMax: number; totalDist: number; xUnit: string } | null>(null);
   const profilePoints = profileLine || [];
+  const liveProfileDraftRef = React.useRef<{ row: number; col: number }[] | null>(null);
+  const liveRoiListDraftRef = React.useRef<ROIItem[] | null>(null);
 
   // Distance measurement state (JS-only, not persisted)
   const [measureActive, setMeasureActive] = React.useState(false);
@@ -1913,6 +1994,24 @@ function Show2D() {
   }, [panelWidthPxTrait]);
 
   const canvasResizeCleanupRef = React.useRef<(() => void) | null>(null);
+  const mainColumnBoxRef = React.useRef<HTMLDivElement | null>(null);
+  const galleryOuterBoxRef = React.useRef<HTMLDivElement | null>(null);
+  const galleryGridBoxRef = React.useRef<HTMLDivElement | null>(null);
+  const galleryHostStackRef = React.useRef<HTMLDivElement | null>(null);
+  const singleFftPanelBoxRef = React.useRef<HTMLDivElement | null>(null);
+  const [galleryHostWidth, setGalleryHostWidth] = React.useState<number | null>(null);
+  React.useEffect(() => {
+    const el = galleryHostStackRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const next = el.clientWidth;
+      if (next > 0) setGalleryHostWidth(prev => (prev === next ? prev : next));
+    };
+    measure();
+    const observer = new ResizeObserver(() => measure());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [canRenderLive]);
 
   // Profile height resize
   const [profileHeight, setProfileHeight] = React.useState(76);
@@ -2431,11 +2530,14 @@ function Show2D() {
   const panelInnerBorderColor = String(panelInnerBorderColorState || themeColors.border);
   const histogramWidthPx = 110;
   const histogramGapPx = 15;
-  const galleryGridWidth = isGallery ? effectiveNcols * canvasW + (effectiveNcols - 1) * panelGapPx + 2 * galleryOuterBorderPx : canvasW;
-  // Wrap against the actual notebook/container width. maxWidth below still
-  // enforces the requested column count, while auto-fit avoids viewport-only
-  // breakpoints that overflow narrow sidebars in a wide browser window.
-  const galleryGridColumns = `repeat(auto-fit, minmax(min(100%, ${canvasW}px), ${canvasW}px))`;
+  const { galleryGridWidth, galleryGridColumns } = resolveGalleryGridLayout({
+    isGallery,
+    effectiveNcols,
+    canvasW,
+    panelGapPx,
+    galleryOuterBorderPx,
+    containerWidth: galleryHostWidth,
+  });
   const histogramGridMaxWidth = effectiveNcols * histogramWidthPx + (effectiveNcols - 1) * histogramGapPx;
   const histogramGridColumns = `repeat(auto-fit, minmax(min(100%, ${histogramWidthPx}px), ${histogramWidthPx}px))`;
   const zoomStateToAnchor = React.useCallback((state: ZoomState): ZoomAnchor => ({
@@ -2797,6 +2899,10 @@ function Show2D() {
       const lost = gpuCmapRef.current;
       gpuCmapRef.current = createCPUColormapEngine();
       lost.destroy();
+      fftDisplayEngineRef.current?.fftEngine.dispose();
+      fftDisplayEngineRef.current = null;
+      fftGpuActiveRef.current = false;
+      setFftGpuActive(false);
       gpuFFTRef.current = null;
       setGpuCmapReadyVersion(version => version + 1);
     });
@@ -2804,6 +2910,10 @@ function Show2D() {
       disposed = true;
       stopWatchingLoss();
       gpuCmapReadyRef.current = false;
+      window.clearTimeout(fftGpuRetainTimerRef.current);
+      if (fftContrastRafRef.current) window.cancelAnimationFrame(fftContrastRafRef.current);
+      fftDisplayEngineRef.current?.fftEngine.dispose();
+      fftDisplayEngineRef.current = null;
       const engine = gpuCmapRef.current;
       gpuCmapRef.current = null;
       engine?.destroy();
@@ -3005,37 +3115,48 @@ function Show2D() {
     return { mode, sigma, bin };
   }, [displayFilters, displaySigmas, spatialBins, displayFilter, displaySigma, spatialBin,
       sigmaDraftForFilter, sigmaDraftPanel, denoiseScopeAll]);
-  const frequencyDraftPanel = frequencyDraft === null ? -1 : selectedIdx;
-  const panelFrequencyKnobs = React.useCallback((panel: number) => {
+  const preFrequencyFramesRef = React.useRef<Float32Array[]>([]);
+  const frequencyDraftPanel = frequencyDraft === null && frequencyWidthDraft === null ? -1 : selectedIdx;
+  const committedPanelFrequencyKnobs = React.useCallback((panel: number) => {
     const mode = frequencyFilterModes?.[panel] ?? frequencyFilter ?? "none";
-    let cutoff = Number(frequencyFilterCutoffs?.[panel] ?? frequencyFilterCutoff ?? 0.15);
-    let center = Number(frequencyFilterCenters?.[panel] ?? frequencyFilterCenter ?? 0.30);
-    const width = Number(frequencyFilterWidths?.[panel] ?? frequencyFilterWidth ?? 0.12);
-    if (frequencyDraft !== null && (frequencyFilterScopeAll || panel === frequencyDraftPanel)) {
-      if (normalizeFrequencyFilterMode(mode) === "bandpass") center = frequencyDraft;
-      else cutoff = frequencyDraft;
-    }
-    return { mode: normalizeFrequencyFilterMode(mode), cutoff, center, width };
+    const cutoff = Number(frequencyFilterCutoffs?.[panel] ?? frequencyFilterCutoff ?? 0.15);
+    const center = Number(frequencyFilterCenters?.[panel] ?? frequencyFilterCenter ?? 0.30);
+    const widthVal = Number(frequencyFilterWidths?.[panel] ?? frequencyFilterWidth ?? 0.12);
+    return { mode: normalizeFrequencyFilterMode(mode), cutoff, center, width: widthVal };
   }, [frequencyFilterModes, frequencyFilterCutoffs, frequencyFilterCenters, frequencyFilterWidths,
-      frequencyFilter, frequencyFilterCutoff, frequencyFilterCenter, frequencyFilterWidth,
-      frequencyDraft, frequencyFilterScopeAll, frequencyDraftPanel]);
-  const filterFrameForPanel = React.useCallback(async (panel: number, frame: Float32Array): Promise<Float32Array> => {
-    if (isRgbFlags && isRgbFlags[panel]) return frame;
-    let displayed = frame;
+      frequencyFilter, frequencyFilterCutoff, frequencyFilterCenter, frequencyFilterWidth]);
+  const panelFrequencyKnobs = React.useCallback((panel: number) => {
+    const base = committedPanelFrequencyKnobs(panel);
+    let { cutoff, center, width: widthVal } = base;
+    if (frequencyFilterScopeAll || panel === frequencyDraftPanel) {
+      if (frequencyDraft !== null) {
+        if (base.mode === "bandpass") center = frequencyDraft;
+        else cutoff = frequencyDraft;
+      }
+      if (frequencyWidthDraft !== null && base.mode === "bandpass") {
+        widthVal = frequencyWidthDraft;
+      }
+    }
+    return { mode: base.mode, cutoff, center, width: widthVal };
+  }, [committedPanelFrequencyKnobs, frequencyDraft, frequencyWidthDraft, frequencyFilterScopeAll, frequencyDraftPanel]);
+  const filterFramePairForPanel = React.useCallback(async (panel: number, frame: Float32Array): Promise<{ denoised: Float32Array; displayed: Float32Array }> => {
+    if (isRgbFlags && isRgbFlags[panel]) return { denoised: frame, displayed: frame };
+    let denoised = frame;
     if (browserFilterActive) {
       const { mode, sigma, bin } = panelFilterKnobs(panel);
       if (filterKnobsActive(mode, bin) && browserFilterSupported(mode)) {
-        displayed = await applyDisplayFilterBrowser(displayed, width, height, mode, sigma, bin);
+        denoised = await applyDisplayFilterBrowser(denoised, width, height, mode, sigma, bin);
       }
     }
-    const frequency = panelFrequencyKnobs(panel);
+    let displayed = denoised;
+    const frequency = committedPanelFrequencyKnobs(panel);
     if (frequencyFilterEnabled && frequencyFilterActive(frequency.mode)) {
-      displayed = await applyFrequencyFilterBrowser(displayed, width, height, frequency);
+      displayed = await applyFrequencyFilterBrowser(denoised, width, height, frequency);
       setFrequencyFilterBackend(getFrequencyFilterBackend());
     }
-    return displayed;
+    return { denoised, displayed };
   }, [browserFilterActive, isRgbFlags, panelFilterKnobs, width, height, frequencyFilterEnabled,
-      panelFrequencyKnobs]);
+      committedPanelFrequencyKnobs]);
   // Generation token: any newer decode/scrub run invalidates pending async
   // filter commits, so a stale sigma never overwrites a fresher frame.
   const browserFilterGenerationRef = React.useRef(0);
@@ -3045,12 +3166,12 @@ function Show2D() {
   // attached Python performs the same update and converges to identical
   // lists, producing no extra change events.
   const mirrorFilterKnobEdit = React.useCallback((name: "mode" | "sigma" | "bin", value: string | number) => {
-    if (!browserFilterActive || nImages <= 0) return;
+    if (nImages <= 0) return;
     const idx = Math.min(Math.max(0, selectedIdx || 0), nImages - 1);
     if (name === "mode") setDisplayFilters(scopedKnobValues(displayFilters, String(value), "none", nImages, idx, denoiseScopeAll));
     else if (name === "sigma") setDisplaySigmas(scopedKnobValues(displaySigmas, Number(value), 4, nImages, idx, denoiseScopeAll));
     else setSpatialBins(scopedKnobValues(spatialBins, Number(value), 1, nImages, idx, denoiseScopeAll));
-  }, [browserFilterActive, nImages, selectedIdx, denoiseScopeAll, displayFilters, displaySigmas,
+  }, [nImages, selectedIdx, denoiseScopeAll, displayFilters, displaySigmas,
       spatialBins, setDisplayFilters, setDisplaySigmas, setSpatialBins]);
   const mirrorFrequencyKnobEdit = React.useCallback((name: "mode" | "cutoff" | "center" | "width", value: string | number) => {
     if (nImages <= 0) return;
@@ -3131,7 +3252,7 @@ function Show2D() {
     const panelViewSignatures = Array.from({ length: nImages }, (_, panel) => {
       if (isRgbFlags && isRgbFlags[panel]) return "rgb";
       const denoise = panelFilterKnobs(panel);
-      const frequency = panelFrequencyKnobs(panel);
+      const frequency = committedPanelFrequencyKnobs(panel);
       const denoiseSignature = browserFilterActive && filterKnobsActive(denoise.mode, denoise.bin)
         ? `${denoise.mode}:${denoise.sigma}:${denoise.bin}`
         : "off";
@@ -3147,7 +3268,8 @@ function Show2D() {
         .filter(panel => panel >= 0);
     if (changedPanels.length === 0) return;
     const changedPanelSet = new Set(changedPanels);
-    const commit = (arrays: Float32Array[]) => {
+    const commit = (arrays: Float32Array[], denoisedArrays?: Float32Array[]) => {
+      preFrequencyFramesRef.current = denoisedArrays ?? arrays;
       rawDataRef.current = arrays;
       rgbDataRef.current = rgbArrays;
       lastAppliedPanelFrameIndicesRef.current = [...normalizedPanelFrameIndices];
@@ -3198,14 +3320,17 @@ function Show2D() {
       const { mode, bin } = panelFilterKnobs(i);
       return filterKnobsActive(mode, bin) && browserFilterSupported(mode);
     });
-    const needsFrequencyFilter = !!frequencyFilterEnabled && dataArrays.some((_, panel) => frequencyFilterActive(panelFrequencyKnobs(panel).mode));
+    const needsFrequencyFilter = !!frequencyFilterEnabled && dataArrays.some((_, panel) => frequencyFilterActive(committedPanelFrequencyKnobs(panel).mode));
     const needsBrowserFilter = needsDenoise || needsFrequencyFilter;
-    if (!needsBrowserFilter) { commit(dataArrays); return; }
+    if (!needsBrowserFilter) { commit(dataArrays, dataArrays); return; }
     const previousArrays = rawDataRef.current;
+    const previousDenoised = preFrequencyFramesRef.current;
     Promise.all(dataArrays.map((frame, i) => changedPanelSet.has(i)
-      ? filterFrameForPanel(i, frame)
-      : Promise.resolve(previousArrays?.[i] ?? frame))).then(filtered => {
-      if (browserFilterGenerationRef.current === generation) commit(filtered);
+      ? filterFramePairForPanel(i, frame)
+      : Promise.resolve({ denoised: previousDenoised?.[i] ?? frame, displayed: previousArrays?.[i] ?? frame }))).then(results => {
+      if (browserFilterGenerationRef.current === generation) {
+        commit(results.map(r => r.displayed), results.map(r => r.denoised));
+      }
     }).catch(error => console.error("[Show2D] hardware WebGPU view pipeline failed", error));
   }, [
     allFloats,
@@ -3222,9 +3347,9 @@ function Show2D() {
     panelStackOffsets,
     browserFilterActive,
     panelFilterKnobs,
-    filterFrameForPanel,
+    filterFramePairForPanel,
     frequencyFilterEnabled,
-    panelFrequencyKnobs,
+    committedPanelFrequencyKnobs,
     uint8FolderIdentityEncoding,
   ]);
 
@@ -3251,10 +3376,13 @@ function Show2D() {
     // data, so a bumped generation just drops this pending commit.
     const generation = browserFilterGenerationRef.current;
     Promise.all(changedFrames.map(({ panel, frame }) =>
-      filterFrameForPanel(panel, frame).then(filtered => ({ panel, filtered }))
+      filterFramePairForPanel(panel, frame).then(({ denoised, displayed }) => ({ panel, denoised, filtered: displayed }))
     )).then(results => {
       if (browserFilterGenerationRef.current !== generation) return;
-      for (const { panel, filtered } of results) {
+      for (const { panel, denoised, filtered } of results) {
+        if (preFrequencyFramesRef.current.length === nImages) {
+          preFrequencyFramesRef.current[panel] = denoised;
+        }
         raw[panel] = filtered;
         if (fftMagCacheGalleryRef.current.length === nImages) {
           fftMagCacheGalleryRef.current[panel] = null;
@@ -3277,7 +3405,7 @@ function Show2D() {
     panelFrameCounts,
     panelStackOffsets,
     width,
-    filterFrameForPanel,
+    filterFramePairForPanel,
   ]);
 
   React.useEffect(() => {
@@ -3342,9 +3470,11 @@ function Show2D() {
     mainOffscreensRef.current = canvases;
     mainImgDatasRef.current = imgDatas;
     completedMainPanelsRef.current.length = nImages;
-    setCursorInfo(null);
+    for (const box of cursorBoxRefs.current) if (box) box.style.display = "none";
+    hoveredPanelIdxRef.current = null;
+    setHoveredPanelIdx(null);
     setInsetHoverInfo(null);
-  }, [width, height, nImages, canvasW, canvasH, uint8FolderPreviewMode]);
+  }, [width, height, nImages, uint8FolderPreviewMode ? canvasW : 0, uint8FolderPreviewMode ? canvasH : 0, uint8FolderPreviewMode]);
 
   // Compute histogram data for the displayed image (reflects log scale)
   // Persistent WebGPU slot histograms are the only numerical source.
@@ -3878,7 +4008,7 @@ function Show2D() {
       cancelled = true;
       if (renderRaf !== null) window.cancelAnimationFrame(renderRaf);
     };
-  }, [dataVersion, gpuCmapVersion, rangeVersion, autoContrastVersion, nImages, width, height, canvasW, canvasH, cmap, panelCmaps, panelCmapFor, logScale, autoContrast, linkedContrast, linkedContrastState, contrastStates, traitVmin, traitVmax, traitVmins, traitVmaxs, diffMode, isRgbFlags, canvasRepaintSignal, visibleImageIndices, uint8FolderPreviewMode]);
+  }, [dataVersion, gpuCmapVersion, rangeVersion, autoContrastVersion, nImages, width, height, uint8FolderPreviewMode ? canvasW : 0, uint8FolderPreviewMode ? canvasH : 0, cmap, panelCmaps, panelCmapFor, logScale, autoContrast, linkedContrast, linkedContrastState, contrastStates, traitVmin, traitVmax, traitVmins, traitVmaxs, diffMode, isRgbFlags, canvasRepaintSignal, visibleImageIndices, uint8FolderPreviewMode]);
 
   // -------------------------------------------------------------------------
   // Maps-style detail fetch (preview binned only, display_bin > 1).
@@ -4022,7 +4152,7 @@ function Show2D() {
   // useLayoutEffect prevents black flash when canvas dimensions change (resize)
   // -------------------------------------------------------------------------
   const panelPlacement = (panel: number): PanelPlacement => {
-    const view = getZoomState(panel);
+    const view = getImmediateZoomState(panel);
     return {
       canvasW, canvasH, zoom: view.zoom, panX: view.panX, panY: view.panY,
       // Live notebook sessions still apply display rotations on the Python
@@ -4040,6 +4170,7 @@ function Show2D() {
   // drag, zoom, pan and the settled frame), so a held drag and its release show the same
   // pixels. The 2D canvas gets a copy of the GPU frame once the panel stops changing
   // (GPU_PANEL_RETAIN_MS); exports and the static page read the 2D canvas.
+  const domPanelIdx = (panel: number) => (isGallery ? panel : 0);
   const gpuPanelSlotCurrent = (engine: GPUColormapEngine, panel: number): boolean => {
     const slot = engine.slots[panel];
     const uploaded = uploadedFramesRef.current;
@@ -4047,7 +4178,7 @@ function Show2D() {
       && uploaded.engine === engine && !!rawDataRef.current?.[panel] && uploaded.arrays[panel] === rawDataRef.current[panel];
   };
   const gpuPanelContext = (engine: GPUColormapEngine, panel: number): GPUCanvasContext | null => {
-    const canvas = gpuPanelCanvasRefs.current[panel];
+    const canvas = gpuPanelCanvasRefs.current[domPanelIdx(panel)];
     if (!canvas) return null;
     const w = Math.max(1, Math.round(canvasW));
     const h = Math.max(1, Math.round(canvasH));
@@ -4060,11 +4191,11 @@ function Show2D() {
   /** Show `panel`'s 2D canvas, which a 2D paint or the retained copy has just drawn. */
   const hideGpuPanel = (panel: number) => {
     gpuPanelsToRetainRef.current.delete(panel);
-    const gpuCanvas = gpuPanelCanvasRefs.current[panel];
+    const gpuCanvas = gpuPanelCanvasRefs.current[domPanelIdx(panel)];
     if (gpuCanvas && gpuCanvas.style.opacity !== "0") gpuCanvas.style.opacity = "0";
   };
   /**
-   * Draw the eligible `panels` of a gallery on WebGPU with `ranges` (indexed by panel) in one
+   * Draw the eligible `panels` on WebGPU with `ranges` (indexed by panel) in one
    * submission and return the panels drawn; the rest stay on the 2D path. Rotated or flipped
    * kernel-less exports, packed uint8 folder frames, true color and panels whose slot lags
    * the data are left to it. With `retain`, each drawn frame is
@@ -4074,7 +4205,7 @@ function Show2D() {
   const drawGpuPanels = (panels: number[], ranges: { vmin: number; vmax: number }[], panelLogScale: boolean, retain = false): Set<number> => {
     const drawn = new Set<number>();
     const engine = gpuCmapRef.current;
-    if (!isGallery || !(engine instanceof GPUColormapEngine) || !gpuCmapReadyRef.current) return drawn;
+    if (!(engine instanceof GPUColormapEngine) || !gpuCmapReadyRef.current) return drawn;
     if (uint8FolderPreviewMode || canvasW <= 0 || canvasH <= 0) return drawn;
     const binned = (displayBin ?? 1) > 1;
     const draws: PanelCanvasDraw[] = [];
@@ -4123,8 +4254,9 @@ function Show2D() {
     for (const draw of draws) {
       const panel = draw.slot;
       drawn.add(panel);
-      const gpuCanvas = gpuPanelCanvasRefs.current[panel];
-      const canvas = canvasRefs.current[panel];
+      const domIdx = domPanelIdx(panel);
+      const gpuCanvas = gpuPanelCanvasRefs.current[domIdx];
+      const canvas = canvasRefs.current[domIdx];
       const ctx2d = retain ? canvas?.getContext("2d") : null;
       if (gpuCanvas && canvas && ctx2d) {
         ctx2d.clearRect(0, 0, canvas.width, canvas.height);
@@ -4152,11 +4284,116 @@ function Show2D() {
   const retainGpuPanelsRef = React.useRef(retainGpuPanels);
   retainGpuPanelsRef.current = retainGpuPanels;
   React.useEffect(() => () => window.clearTimeout(gpuPanelRetainTimerRef.current), []);
+
+  const frequencyGpuPreviewRef = React.useRef<{
+    inFlight: boolean;
+    pending: {
+      panels: number[];
+      optionsByPanel: Map<number, { mode: "none" | "lowpass" | "highpass" | "bandpass"; cutoff: number; center: number; width: number }>;
+    } | null;
+  }>({ inFlight: false, pending: null });
+  const triggerFrequencyGpuPreview = React.useCallback((
+    panelHint: number,
+    draftCenterOrCutoff?: number,
+    draftWidth?: number,
+  ): boolean => {
+    if (!frequencyFilterEnabled || uint8FolderPreviewMode) return false;
+    const engine = gpuCmapRef.current;
+    if (!(engine instanceof GPUColormapEngine) || !gpuCmapReadyRef.current || engine.slotCount < nImages) {
+      return false;
+    }
+    const targetPanels = frequencyFilterScopeAll
+      ? visibleImageIndicesRef.current.filter(p => !(isRgbFlags?.[p]))
+      : (!(isRgbFlags?.[panelHint]) ? [panelHint] : []);
+    if (targetPanels.length === 0) return false;
+    const optionsByPanel = new Map<number, { mode: "none" | "lowpass" | "highpass" | "bandpass"; cutoff: number; center: number; width: number }>();
+    for (const p of targetPanels) {
+      const pre = preFrequencyFramesRef.current?.[p];
+      if (!pre || !gpuPanelSlotCurrent(engine, p)) return false;
+      const base = panelFrequencyKnobs(p);
+      if (!frequencyFilterActive(base.mode)) continue;
+      optionsByPanel.set(p, {
+        mode: base.mode,
+        cutoff: draftCenterOrCutoff !== undefined && base.mode !== "bandpass" ? draftCenterOrCutoff : base.cutoff,
+        center: draftCenterOrCutoff !== undefined && base.mode === "bandpass" ? draftCenterOrCutoff : base.center,
+        width: draftWidth !== undefined && base.mode === "bandpass" ? draftWidth : base.width,
+      });
+    }
+    const panels = Array.from(optionsByPanel.keys());
+    if (panels.length === 0) return false;
+    frequencyGpuPreviewRef.current.pending = { panels, optionsByPanel };
+    if (frequencyGpuPreviewRef.current.inFlight) return true;
+    frequencyGpuPreviewRef.current.inFlight = true;
+    void (async () => {
+      try {
+        while (frequencyGpuPreviewRef.current.pending) {
+          const batch = frequencyGpuPreviewRef.current.pending;
+          frequencyGpuPreviewRef.current.pending = null;
+          const activeEngine = gpuCmapRef.current;
+          if (!(activeEngine instanceof GPUColormapEngine) || !gpuCmapReadyRef.current) break;
+          const appliedPanels: number[] = [];
+          for (const p of batch.panels) {
+            const pre = preFrequencyFramesRef.current?.[p];
+            const opts = batch.optionsByPanel.get(p);
+            if (!pre || !opts) continue;
+            const ok = await applyFrequencyFilterToSlot(activeEngine, p, pre, width, height, opts);
+            if (ok) appliedPanels.push(p);
+          }
+          if (appliedPanels.length === 0) continue;
+          const currentLog = logScaleRef.current ?? false;
+          const rawBatch = await activeEngine.computeRangeBatch(appliedPanels);
+          if (panelRangesRef.current.length < nImages) {
+            panelRangesRef.current = new Array(nImages).fill(0).map(() => ({ vmin: 0, vmax: 1 }));
+          }
+          const hasAbsoluteRange = traitVmin != null && traitVmax != null;
+          for (let k = 0; k < appliedPanels.length; k++) {
+            const p = appliedPanels[k];
+            const rawR = rawBatch[k];
+            if (!rawR) continue;
+            rawRangesRef.current[p] = rawR;
+            const dispR = displayRange(rawR.min, rawR.max, currentLog);
+            dataRangesRef.current[p] = dispR;
+            const panelVmin = traitVmins && traitVmins[p] != null ? traitVmins[p] : null;
+            const panelVmax = traitVmaxs && traitVmaxs[p] != null ? traitVmaxs[p] : null;
+            if (panelVmin != null && panelVmax != null) {
+              const r = displayRange(panelVmin, panelVmax, currentLog);
+              panelRangesRef.current[p] = { vmin: r.min, vmax: r.max };
+            } else if (hasAbsoluteRange) {
+              const r = displayRange(traitVmin!, traitVmax!, currentLog);
+              panelRangesRef.current[p] = { vmin: r.min, vmax: r.max };
+            } else {
+              const c = linkedContrast ? contrastRef.current.linked : (contrastRef.current.perImage.get(p) || { vminPct: 0, vmaxPct: 100 });
+              panelRangesRef.current[p] = (c.vminPct > 0 || c.vmaxPct < 100)
+                ? sliderRange(dispR.min, dispR.max, c.vminPct, c.vmaxPct)
+                : { vmin: dispR.min, vmax: dispR.max };
+            }
+          }
+          if (panelRangesRef.current[0]) {
+            colorbarVminRef.current = panelRangesRef.current[0].vmin;
+            colorbarVmaxRef.current = panelRangesRef.current[0].vmax;
+          }
+          drawGpuPanelsRef.current(appliedPanels, panelRangesRef.current, currentLog);
+        }
+      } catch (err) {
+        console.error("[Show2D] WebGPU slot frequency filter preview failed", err);
+      } finally {
+        frequencyGpuPreviewRef.current.inFlight = false;
+      }
+    })();
+    return true;
+  }, [frequencyFilterEnabled, uint8FolderPreviewMode, nImages, frequencyFilterScopeAll, isRgbFlags, panelFrequencyKnobs, width, height, traitVmin, traitVmax, traitVmins, traitVmaxs, linkedContrast]);
+  React.useEffect(() => {
+    gpuPanelsToRetainRef.current.clear();
+    for (const canvas of gpuPanelCanvasRefs.current) {
+      if (canvas && canvas.style.opacity !== "0") canvas.style.opacity = "0";
+    }
+  }, [isGallery, gpuCmapReadyVersion]);
   const paintMainPanels = (paintIndices: number[]) => {
     const gpuDrawn = drawGpuPanels(paintIndices.filter(i => completedMainPanelsRef.current[i]), panelRangesRef.current, logScale);
     for (const i of paintIndices) {
       if (gpuDrawn.has(i)) continue;
-      const canvas = canvasRefs.current[i];
+      const domIdx = domPanelIdx(i);
+      const canvas = canvasRefs.current[domIdx];
       const completed = completedMainPanelsRef.current[i];
       if (!canvas || !completed) continue;
       hideGpuPanel(i);
@@ -4257,261 +4494,271 @@ function Show2D() {
   // Render overlays: scale bar, colorbar, inset plots, panel overlays, ROIs,
   // line profile and distance measurement
   // -------------------------------------------------------------------------
+  const paintOverlayForPanel = (
+    i: number,
+    overrides?: {
+      profilePoints?: { row: number; col: number }[];
+      roiList?: ROIItem[];
+      draggingRoi?: boolean;
+    },
+  ) => {
+    const overlay = overlayRefs.current[domPanelIdx(i)];
+    if (!overlay) return;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (imageResizePending(i)) return;
+    const view = getImmediateZoomState(i);
+    const { zoom } = view;
+    // Image (row, col) to this overlay's CSS pixels at the panel's zoom and pan.
+    const toScreenX = (col: number) => (col * displayScale - canvasW / 2) * zoom + canvasW / 2 + view.panX;
+    const toScreenY = (row: number) => (row * displayScale - canvasH / 2) * zoom + canvasH / 2 + view.panY;
+    if (panelHasScaleBar(i)) {
+      const unit = pixelSize > 0 ? pixelUnit : "px";
+      const barPixelSize = pixelSize > 0 ? pixelSize : 1;
+      const region = { x: 0, y: 0, width: overlay.width / DPR, height: overlay.height / DPR };
+      const effectiveZoom = view.zoom * (region.width / width);
+      const scaleBarOptions = show2dScaleBarOptions(scaleBarPosition, scaleBarLength, scaleBarLabel, scaleBarStyle, Boolean(showZoomIndicator));
+      if (scaleBarGeometry(region, effectiveZoom, barPixelSize, unit, scaleBarOptions)) {
+        ctx.save();
+        ctx.scale(DPR, DPR);
+        drawScaleBarInRegion(ctx, region, view.zoom, effectiveZoom, barPixelSize, unit, scaleBarOptions);
+        ctx.restore();
+      }
+    }
+
+    // Colorbar (single image mode only) uses the cached vmin/vmax (live during histogram drags)
+    if (showColorbar && !isGallery) {
+      const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
+      const cssW = overlay.width / DPR;
+      const cssH = overlay.height / DPR;
+      const vmin = colorbarVminRef.current;
+      const vmax = colorbarVmaxRef.current;
+
+      ctx.save();
+      ctx.scale(DPR, DPR);
+      drawColorbar(ctx, cssW, cssH, lut, vmin, vmax, logScale);
+      ctx.restore();
+    }
+
+    if (showInsetPlots !== false) {
+      ctx.save();
+      ctx.scale(DPR, DPR);
+      drawInsetPlot(
+        ctx,
+        insetPlotSpecFor(i),
+        i,
+        overlay.width / DPR,
+        overlay.height / DPR,
+        panelMarkerColor(i),
+        panelHasScaleBar(i),
+      );
+      ctx.restore();
+    }
+
+    const panelOverlaySpecs = panelOverlays?.[i] || [];
+    if (panelOverlaySpecs.length > 0) {
+      ctx.save();
+      ctx.scale(DPR, DPR);
+      drawPanelOverlays(ctx, panelOverlaySpecs, toScreenX, toScreenY, width, height);
+      if (overlaySelection?.panel === i) {
+        drawPanelOverlaySelection(ctx, panelOverlaySpecs[overlaySelection.overlay], toScreenX, toScreenY, width, height);
+      }
+      ctx.restore();
+    }
+
+    // ROI overlay: every ROI plus the highlight mask
+    const activeRoiList = overrides?.roiList ?? liveRoiListDraftRef.current ?? roiList;
+    const activeDraggingRoi = overrides?.draggingRoi ?? isDraggingROI;
+    if (roiActive && activeRoiList && activeRoiList.length > 0) {
+      const highlightedRois = activeRoiList.filter(roi => roi.highlight);
+      if (highlightedRois.length > 0) {
+        ctx.save();
+        ctx.scale(DPR, DPR);
+        ctx.fillStyle = "rgba(0,0,0,0.6)";
+        ctx.fillRect(0, 0, canvasW, canvasH);
+        ctx.globalCompositeOperation = "destination-out";
+        for (const roi of highlightedRois) {
+          const screenX = toScreenX(roi.col);
+          const screenY = toScreenY(roi.row);
+          const screenRadius = roi.radius * displayScale * zoom;
+          const shape = roi.shape || "circle";
+          ctx.fillStyle = "rgba(0,0,0,1)";
+          if (shape === "circle") {
+            ctx.beginPath(); ctx.arc(screenX, screenY, screenRadius, 0, Math.PI * 2); ctx.fill();
+          } else if (shape === "square") {
+            ctx.fillRect(screenX - screenRadius, screenY - screenRadius, screenRadius * 2, screenRadius * 2);
+          } else if (shape === "rectangle") {
+            const screenW = roi.width * displayScale * zoom;
+            const screenH = roi.height * displayScale * zoom;
+            ctx.fillRect(screenX - screenW / 2, screenY - screenH / 2, screenW, screenH);
+          } else if (shape === "annular") {
+            ctx.beginPath(); ctx.arc(screenX, screenY, screenRadius, 0, Math.PI * 2); ctx.fill();
+            ctx.globalCompositeOperation = "source-over";
+            ctx.fillStyle = "rgba(0,0,0,0.6)";
+            const screenRadiusInner = roi.radius_inner * displayScale * zoom;
+            ctx.beginPath(); ctx.arc(screenX, screenY, screenRadiusInner, 0, Math.PI * 2); ctx.fill();
+            ctx.globalCompositeOperation = "destination-out";
+          }
+        }
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.scale(DPR, DPR);
+      for (let roiIndex = 0; roiIndex < activeRoiList.length; roiIndex++) {
+        const roi = activeRoiList[roiIndex];
+        const isSelected = roiIndex === roiSelectedIdx;
+        const screenX = toScreenX(roi.col);
+        const screenY = toScreenY(roi.row);
+        const screenRadius = roi.radius * displayScale * zoom;
+        const screenW = roi.width * displayScale * zoom;
+        const screenH = roi.height * displayScale * zoom;
+        const screenRadiusInner = roi.radius_inner * displayScale * zoom;
+        const shape = (roi.shape || "circle") as "circle" | "square" | "rectangle" | "annular";
+        ctx.lineWidth = roi.line_width || 2;
+        drawROI(ctx, screenX, screenY, shape, screenRadius, screenW, screenH, roi.color || SERIES_COLORS[roiIndex % SERIES_COLORS.length], roi.color || SERIES_COLORS[roiIndex % SERIES_COLORS.length], isSelected && activeDraggingRoi, screenRadiusInner);
+        if (isSelected) {
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = "#fff";
+          ctx.lineWidth = 1;
+          if (shape === "circle" || shape === "annular") {
+            ctx.beginPath(); ctx.arc(screenX, screenY, screenRadius + 3, 0, Math.PI * 2); ctx.stroke();
+          } else if (shape === "square") {
+            ctx.strokeRect(screenX - screenRadius - 3, screenY - screenRadius - 3, (screenRadius + 3) * 2, (screenRadius + 3) * 2);
+          } else if (shape === "rectangle") {
+            ctx.strokeRect(screenX - screenW / 2 - 3, screenY - screenH / 2 - 3, screenW + 6, screenH + 6);
+          }
+          ctx.setLineDash([]);
+        }
+      }
+      ctx.restore();
+    }
+
+    // Line profile overlay
+    const activeProfilePts = overrides?.profilePoints ?? liveProfileDraftRef.current ?? profilePoints;
+    if (profileActive && activeProfilePts.length > 0) {
+      ctx.save();
+      ctx.scale(DPR, DPR);
+      const ax = toScreenX(activeProfilePts[0].col);
+      const ay = toScreenY(activeProfilePts[0].row);
+      ctx.fillStyle = themeColors.accent;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (activeProfilePts.length === 2) {
+        const bx = toScreenX(activeProfilePts[1].col);
+        const by = toScreenY(activeProfilePts[1].row);
+
+        ctx.strokeStyle = themeColors.accent;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = themeColors.accent;
+        ctx.beginPath();
+        ctx.arc(bx, by, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    // Distance measurement overlay
+    if (measureActive && measurePoints.length >= 1) {
+      ctx.save();
+      ctx.scale(DPR, DPR);
+      ctx.shadowColor = "rgba(0,0,0,0.6)";
+      ctx.shadowBlur = 3;
+
+      const ax = toScreenX(measurePoints[0].col);
+      const ay = toScreenY(measurePoints[0].row);
+      ctx.fillStyle = "#fff";
+      ctx.beginPath();
+      ctx.arc(ax, ay, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (measurePoints.length === 2) {
+        const bx = toScreenX(measurePoints[1].col);
+        const by = toScreenY(measurePoints[1].row);
+
+        ctx.strokeStyle = "#fff";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(bx, by, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        const deltaCol = measurePoints[1].col - measurePoints[0].col;
+        const deltaRow = measurePoints[1].row - measurePoints[0].row;
+        const distPx = Math.sqrt(deltaCol * deltaCol + deltaRow * deltaRow);
+        const label = pixelSize > 0
+          ? formatLength(distPx * pixelSize, pixelUnit)
+          : `${distPx.toFixed(1)} px`;
+
+        const midX = (ax + bx) / 2;
+        const midY = (ay + by) / 2;
+        ctx.font = `bold 13px ${SYSTEM_FONT}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.fillStyle = "#fff";
+        ctx.fillText(label, midX, midY - 8);
+      }
+
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+  };
+  paintOverlayForPanelRef.current = paintOverlayForPanel;
+  paintImmediateViewRef.current = (idx: number) => {
+    const indices = isGallery && !linkedZoom && !linkPan ? [idx] : viewportPaintImageIndices;
+    paintMainPanels(indices);
+    for (const i of indices) paintOverlayForPanel(i);
+  };
+
   React.useEffect(() => {
     const activePanel = activeViewInteractionPanelRef.current;
     const paintIndices = (
       isGallery && !linkedZoom && !linkPan && activePanel !== null
     ) ? [activePanel] : viewportPaintImageIndices;
     for (const i of paintIndices) {
-      const overlay = overlayRefs.current[i];
-      if (!overlay) continue;
-      const ctx = overlay.getContext("2d");
-      if (!ctx) continue;
-
-      ctx.clearRect(0, 0, overlay.width, overlay.height);
-      // Incoming coordinates/rulers describe the replacement, not the retained
-      // image. Restore them in the same render turn that commits its pixels.
-      if (imageResizePending(i)) continue;
-      const view = getZoomState(i);
-      const { zoom } = view;
-      // Image (row, col) to this overlay's CSS pixels at the panel's zoom and pan.
-      const toScreenX = (col: number) => (col * displayScale - canvasW / 2) * zoom + canvasW / 2 + view.panX;
-      const toScreenY = (row: number) => (row * displayScale - canvasH / 2) * zoom + canvasH / 2 + view.panY;
-      if (panelHasScaleBar(i)) {
-        const unit = pixelSize > 0 ? pixelUnit : "px";
-        const barPixelSize = pixelSize > 0 ? pixelSize : 1;
-        const region = { x: 0, y: 0, width: overlay.width / DPR, height: overlay.height / DPR };
-        const effectiveZoom = view.zoom * (region.width / width);
-        const scaleBarOptions = show2dScaleBarOptions(scaleBarPosition, scaleBarLength, scaleBarLabel, scaleBarStyle, Boolean(showZoomIndicator));
-        if (scaleBarGeometry(region, effectiveZoom, barPixelSize, unit, scaleBarOptions)) {
-          ctx.save();
-          ctx.scale(DPR, DPR);
-          drawScaleBarInRegion(ctx, region, view.zoom, effectiveZoom, barPixelSize, unit, scaleBarOptions);
-          ctx.restore();
-        }
-      }
-
-      // Colorbar (single image mode only) uses the cached vmin/vmax from the data effect
-      if (showColorbar && !isGallery) {
-        const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
-        const cssW = overlay.width / DPR;
-        const cssH = overlay.height / DPR;
-        const vmin = colorbarVminRef.current;
-        const vmax = colorbarVmaxRef.current;
-
-        ctx.save();
-        ctx.scale(DPR, DPR);
-        drawColorbar(ctx, cssW, cssH, lut, vmin, vmax, logScale);
-        ctx.restore();
-      }
-
-      if (showInsetPlots !== false) {
-        ctx.save();
-        ctx.scale(DPR, DPR);
-        drawInsetPlot(
-          ctx,
-          insetPlotSpecFor(i),
-          i,
-          overlay.width / DPR,
-          overlay.height / DPR,
-          panelMarkerColor(i),
-          panelHasScaleBar(i),
-        );
-        ctx.restore();
-      }
-
-      const panelOverlaySpecs = panelOverlays?.[i] || [];
-      if (panelOverlaySpecs.length > 0) {
-        ctx.save();
-        ctx.scale(DPR, DPR);
-        drawPanelOverlays(ctx, panelOverlaySpecs, toScreenX, toScreenY, width, height);
-        if (overlaySelection?.panel === i) {
-          drawPanelOverlaySelection(ctx, panelOverlaySpecs[overlaySelection.overlay], toScreenX, toScreenY, width, height);
-        }
-        ctx.restore();
-      }
-
-      // ROI overlay: every ROI plus the highlight mask
-      if (roiActive && roiList && roiList.length > 0) {
-        // Highlight mask: dim everything outside highlighted ROIs
-        const highlightedRois = roiList.filter(roi => roi.highlight);
-        if (highlightedRois.length > 0) {
-          ctx.save();
-          ctx.scale(DPR, DPR);
-          ctx.fillStyle = "rgba(0,0,0,0.6)";
-          ctx.fillRect(0, 0, canvasW, canvasH);
-          ctx.globalCompositeOperation = "destination-out";
-          for (const roi of highlightedRois) {
-            const screenX = toScreenX(roi.col);
-            const screenY = toScreenY(roi.row);
-            const screenRadius = roi.radius * displayScale * zoom;
-            const shape = roi.shape || "circle";
-            ctx.fillStyle = "rgba(0,0,0,1)";
-            if (shape === "circle") {
-              ctx.beginPath(); ctx.arc(screenX, screenY, screenRadius, 0, Math.PI * 2); ctx.fill();
-            } else if (shape === "square") {
-              ctx.fillRect(screenX - screenRadius, screenY - screenRadius, screenRadius * 2, screenRadius * 2);
-            } else if (shape === "rectangle") {
-              const screenW = roi.width * displayScale * zoom;
-              const screenH = roi.height * displayScale * zoom;
-              ctx.fillRect(screenX - screenW / 2, screenY - screenH / 2, screenW, screenH);
-            } else if (shape === "annular") {
-              ctx.beginPath(); ctx.arc(screenX, screenY, screenRadius, 0, Math.PI * 2); ctx.fill();
-              // Re-darken inner ring
-              ctx.globalCompositeOperation = "source-over";
-              ctx.fillStyle = "rgba(0,0,0,0.6)";
-              const screenRadiusInner = roi.radius_inner * displayScale * zoom;
-              ctx.beginPath(); ctx.arc(screenX, screenY, screenRadiusInner, 0, Math.PI * 2); ctx.fill();
-              ctx.globalCompositeOperation = "destination-out";
-            }
-          }
-          ctx.restore();
-        }
-
-        ctx.save();
-        ctx.scale(DPR, DPR);
-        for (let roiIndex = 0; roiIndex < roiList.length; roiIndex++) {
-          const roi = roiList[roiIndex];
-          const isSelected = roiIndex === roiSelectedIdx;
-          const screenX = toScreenX(roi.col);
-          const screenY = toScreenY(roi.row);
-          const screenRadius = roi.radius * displayScale * zoom;
-          const screenW = roi.width * displayScale * zoom;
-          const screenH = roi.height * displayScale * zoom;
-          const screenRadiusInner = roi.radius_inner * displayScale * zoom;
-          const shape = (roi.shape || "circle") as "circle" | "square" | "rectangle" | "annular";
-          ctx.lineWidth = roi.line_width || 2;
-          drawROI(ctx, screenX, screenY, shape, screenRadius, screenW, screenH, roi.color || SERIES_COLORS[roiIndex % SERIES_COLORS.length], roi.color || SERIES_COLORS[roiIndex % SERIES_COLORS.length], isSelected && isDraggingROI, screenRadiusInner);
-          if (isSelected) {
-            ctx.setLineDash([4, 3]);
-            ctx.strokeStyle = "#fff";
-            ctx.lineWidth = 1;
-            if (shape === "circle" || shape === "annular") {
-              ctx.beginPath(); ctx.arc(screenX, screenY, screenRadius + 3, 0, Math.PI * 2); ctx.stroke();
-            } else if (shape === "square") {
-              ctx.strokeRect(screenX - screenRadius - 3, screenY - screenRadius - 3, (screenRadius + 3) * 2, (screenRadius + 3) * 2);
-            } else if (shape === "rectangle") {
-              ctx.strokeRect(screenX - screenW / 2 - 3, screenY - screenH / 2 - 3, screenW + 6, screenH + 6);
-            }
-            ctx.setLineDash([]);
-          }
-        }
-        ctx.restore();
-      }
-
-      // Line profile overlay
-      if (profileActive && profilePoints.length > 0) {
-        ctx.save();
-        ctx.scale(DPR, DPR);
-        const ax = toScreenX(profilePoints[0].col);
-        const ay = toScreenY(profilePoints[0].row);
-        ctx.fillStyle = themeColors.accent;
-        ctx.beginPath();
-        ctx.arc(ax, ay, 4, 0, Math.PI * 2);
-        ctx.fill();
-
-        if (profilePoints.length === 2) {
-          const bx = toScreenX(profilePoints[1].col);
-          const by = toScreenY(profilePoints[1].row);
-
-          ctx.strokeStyle = themeColors.accent;
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([4, 3]);
-          ctx.beginPath();
-          ctx.moveTo(ax, ay);
-          ctx.lineTo(bx, by);
-          ctx.stroke();
-          ctx.setLineDash([]);
-          ctx.fillStyle = themeColors.accent;
-          ctx.beginPath();
-          ctx.arc(bx, by, 4, 0, Math.PI * 2);
-          ctx.fill();
-        }
-
-        ctx.restore();
-      }
-
-      // Distance measurement overlay
-      if (measureActive && measurePoints.length >= 1) {
-        ctx.save();
-        ctx.scale(DPR, DPR);
-        ctx.shadowColor = "rgba(0,0,0,0.6)";
-        ctx.shadowBlur = 3;
-
-        const ax = toScreenX(measurePoints[0].col);
-        const ay = toScreenY(measurePoints[0].row);
-        ctx.fillStyle = "#fff";
-        ctx.beginPath();
-        ctx.arc(ax, ay, 4, 0, Math.PI * 2);
-        ctx.fill();
-
-        if (measurePoints.length === 2) {
-          const bx = toScreenX(measurePoints[1].col);
-          const by = toScreenY(measurePoints[1].row);
-
-          // Solid white line (distinct from profile's dashed accent line)
-          ctx.strokeStyle = "#fff";
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.moveTo(ax, ay);
-          ctx.lineTo(bx, by);
-          ctx.stroke();
-
-          ctx.beginPath();
-          ctx.arc(bx, by, 4, 0, Math.PI * 2);
-          ctx.fill();
-
-          const deltaCol = measurePoints[1].col - measurePoints[0].col;
-          const deltaRow = measurePoints[1].row - measurePoints[0].row;
-          const distPx = Math.sqrt(deltaCol * deltaCol + deltaRow * deltaRow);
-          let label: string;
-          if (pixelSize > 0) {
-            label = formatLength(distPx * pixelSize, pixelUnit);
-          } else {
-            label = `${distPx.toFixed(1)} px`;
-          }
-
-          const midX = (ax + bx) / 2;
-          const midY = (ay + by) / 2;
-          ctx.font = `bold 13px ${SYSTEM_FONT}`;
-          ctx.textAlign = "center";
-          ctx.textBaseline = "bottom";
-          ctx.fillStyle = "#fff";
-          ctx.fillText(label, midX, midY - 8);
-        }
-
-        ctx.shadowBlur = 0;
-        ctx.restore();
-      }
+      paintOverlayForPanel(i);
     }
   }, [nImages, pixelSize, pixelUnit, panelHasScaleBar, scaleBarPosition, scaleBarLength, scaleBarLabel, scaleBarStyle, showZoomIndicator, selectedIdx, isGallery, canvasW, canvasH, width, height, displayScale, linkedZoom, linkPan, linkedZoomState, zoomStates, dataVersion, showColorbar, cmap, offscreenVersion, logScale, profileActive, profilePoints, roiActive, roiList, roiSelectedIdx, isDraggingROI, themeColors, measureActive, measurePoints, canvasRepaintSignal, insetPlots, insetPlotSpecFor, insetDragVersion, showInsetPlots, panelMarkerColor, viewportPaintImageIndices, panelOverlays, overlaySelection, settledViewPaintVersion]);
 
   // -------------------------------------------------------------------------
   // Inset magnifier (lens): magnified region at the cursor, bottom-left unless dragged
   // -------------------------------------------------------------------------
-  React.useEffect(() => {
+  const paintLensCanvas = (pos: { row: number; col: number } | null) => {
     const lensCanvas = lensCanvasRef.current;
     if (lensCanvas) {
       const lensCtx = lensCanvas.getContext("2d");
       if (lensCtx) lensCtx.clearRect(0, 0, lensCanvas.width, lensCanvas.height);
     }
-    if (!showLens || isGallery || !lensPos || !rawDataRef.current?.[0] || imageResizePending(0)) return;
+    if (!showLens || isGallery || !pos || !rawDataRef.current?.[0] || imageResizePending(0)) return;
     if (!lensCanvas) return;
     const ctx = lensCanvas.getContext("2d");
     if (!ctx) return;
 
     const raw = rawDataRef.current[0];
     const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
-    // Use cached vmin/vmax from data effect (avoids full-image applyLogScale + findDataRange)
     const vmin = colorbarVminRef.current;
     const vmax = colorbarVmaxRef.current;
 
-    // Region around the cursor: regionSize = displaySize / magnification
     const regionSize = Math.max(4, Math.round(lensDisplaySize / lensMag));
     const lensSize = lensDisplaySize;
     const half = Math.floor(regionSize / 2);
-    const startRow = lensPos.row - half;
-    const startCol = lensPos.col - half;
+    const startRow = pos.row - half;
+    const startCol = pos.col - half;
 
     const regionCanvas = document.createElement("canvas");
     regionCanvas.width = regionSize;
@@ -4519,8 +4766,6 @@ function Show2D() {
     const regionCtx = regionCanvas.getContext("2d");
     if (!regionCtx) return;
     const imgData = regionCtx.createImageData(regionSize, regionSize);
-    // The float32 signed log and normalize of the display shader, so the lens
-    // shows the main image's colors (signed data below -1 included).
     const low = Math.fround(vmin);
     const high = Math.fround(vmax);
     for (let rowOffset = 0; rowOffset < regionSize; rowOffset++) {
@@ -4540,7 +4785,6 @@ function Show2D() {
     }
     regionCtx.putImageData(imgData, 0, 0);
 
-    // The lens inset sits at the dragged anchor, or bottom-left by default
     ctx.save();
     ctx.scale(DPR, DPR);
     const { x: lensX, y: lensY } = lensInsetOrigin(lensAnchor, canvasH, lensSize);
@@ -4561,7 +4805,11 @@ function Show2D() {
     ctx.font = "10px monospace";
     ctx.fillText(`${lensMag}×`, lensX + 4, lensY + lensSize - 4);
     ctx.restore();
-  }, [showLens, lensPos, isGallery, cmap, logScale, offscreenVersion, width, height, canvasH, themeColors, lensMag, lensDisplaySize, lensAnchor, canvasRepaintSignal]);
+  };
+  paintLensCanvasRef.current = paintLensCanvas;
+  React.useEffect(() => {
+    paintLensCanvas(lensPosRef.current);
+  }, [showLens, isGallery, cmap, logScale, offscreenVersion, width, height, canvasH, themeColors, lensMag, lensDisplaySize, lensAnchor, canvasRepaintSignal]);
 
   // -------------------------------------------------------------------------
   // Profiles along profile_line (a drag, a click, or Python). Each sample
@@ -4596,9 +4844,9 @@ function Show2D() {
   }, [profilePoints, dataVersion, profileActive, hiddenPanelSet, profileQueue]);
 
   // -------------------------------------------------------------------------
-  // Render sparkline for line profile
+  // Render sparkline for line profile (callable directly during rAF drags)
   // -------------------------------------------------------------------------
-  React.useEffect(() => {
+  const paintProfileSparkline = (profiles: (Float32Array | null)[], points: { row: number; col: number }[]) => {
     const canvas = profileCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -4615,7 +4863,7 @@ function Show2D() {
     ctx.fillStyle = isDark ? "#1a1a1a" : "#f0f0f0";
     ctx.fillRect(0, 0, cssW, cssH);
 
-    const hasData = profileDataAll.some(profile => profile && profile.length >= 2);
+    const hasData = profiles.some(profile => profile && profile.length >= 2);
     if (!hasData) {
       ctx.font = `10px ${SYSTEM_FONT}`;
       ctx.fillStyle = isDark ? "#555" : "#999";
@@ -4633,7 +4881,7 @@ function Show2D() {
     const plotH = cssH - padTop - padBottom;
 
     let globalMin = Infinity, globalMax = -Infinity;
-    for (const profile of profileDataAll) {
+    for (const profile of profiles) {
       if (!profile) continue;
       for (let i = 0; i < profile.length; i++) {
         if (profile[i] < globalMin) globalMin = profile[i];
@@ -4642,13 +4890,13 @@ function Show2D() {
     }
     const range = globalMax - globalMin || 1;
 
-    const colors = profileDataAll.length === 1 ? [themeColors.accent] : SERIES_COLORS;
-    for (let panel = 0; panel < profileDataAll.length; panel++) {
-      const profile = profileDataAll[panel];
+    const colors = profiles.length === 1 ? [themeColors.accent] : SERIES_COLORS;
+    for (let panel = 0; panel < profiles.length; panel++) {
+      const profile = profiles[panel];
       if (!profile || profile.length < 2) continue;
       ctx.strokeStyle = colors[panel % colors.length];
-      ctx.lineWidth = panel === selectedIdx || profileDataAll.length === 1 ? 1.5 : 1;
-      ctx.globalAlpha = panel === selectedIdx || profileDataAll.length === 1 ? 1 : 0.5;
+      ctx.lineWidth = panel === selectedIdx || profiles.length === 1 ? 1.5 : 1;
+      ctx.globalAlpha = panel === selectedIdx || profiles.length === 1 ? 1 : 0.5;
       ctx.beginPath();
       for (let i = 0; i < profile.length; i++) {
         const x = padLeft + (i / (profile.length - 1)) * plotW;
@@ -4660,13 +4908,12 @@ function Show2D() {
     }
     ctx.globalAlpha = 1;
 
-    // Compute total distance for x-axis
-    const firstProfile = profileDataAll.find(profile => profile);
+    const firstProfile = profiles.find(profile => profile);
     let totalDist = (firstProfile?.length ?? 2) - 1;
     let xUnit = "px";
-    if (profilePoints.length === 2) {
-      const deltaCol = profilePoints[1].col - profilePoints[0].col;
-      const deltaRow = profilePoints[1].row - profilePoints[0].row;
+    if (points.length === 2) {
+      const deltaCol = points[1].col - points[0].col;
+      const deltaRow = points[1].row - points[0].row;
       const distPx = Math.sqrt(deltaCol * deltaCol + deltaRow * deltaRow);
       if (pixelSize > 0) {
         totalDist = distPx * pixelSize;
@@ -4676,7 +4923,6 @@ function Show2D() {
       }
     }
 
-    // Draw x-axis ticks
     const tickY = padTop + plotH;
     ctx.strokeStyle = isDark ? "#555" : "#bbb";
     ctx.lineWidth = 0.5;
@@ -4700,7 +4946,6 @@ function Show2D() {
       ctx.fillText(i === ticks.length - 1 ? `${tickLabel} ${xUnit}` : tickLabel, x, tickY + 4);
     }
 
-    // Draw y-axis min/max labels
     ctx.font = `9px ${SYSTEM_FONT}`;
     ctx.fillStyle = isDark ? "#888" : "#666";
     ctx.textAlign = "right";
@@ -4717,14 +4962,13 @@ function Show2D() {
     ctx.lineTo(padLeft + plotW, padTop + plotH);
     ctx.stroke();
 
-    // Legend (gallery mode with multiple images)
-    if (profileDataAll.length > 1) {
+    if (profiles.length > 1) {
       ctx.textAlign = "right";
       ctx.textBaseline = "top";
       ctx.font = `9px ${SYSTEM_FONT}`;
       let legendX = cssW - 4;
-      for (let panel = profileDataAll.length - 1; panel >= 0; panel--) {
-        if (!profileDataAll[panel]) continue;
+      for (let panel = profiles.length - 1; panel >= 0; panel--) {
+        if (!profiles[panel]) continue;
         const label = labels?.[panel] || `#${panel + 1}`;
         const color = colors[panel % colors.length];
         const textW = ctx.measureText(label).width;
@@ -4738,9 +4982,13 @@ function Show2D() {
       ctx.globalAlpha = 1;
     }
 
-    // Save base rendering + layout for hover overlay
     profileBaseImageRef.current = ctx.getImageData(0, 0, canvas.width, canvas.height);
     profileLayoutRef.current = { padLeft, plotW, padTop, plotH, globalMin, globalMax, totalDist, xUnit };
+  };
+  const paintProfileSparklineRef = React.useRef(paintProfileSparkline);
+  paintProfileSparklineRef.current = paintProfileSparkline;
+  React.useEffect(() => {
+    paintProfileSparkline(profileDataAll, profilePoints);
   }, [profileDataAll, themeInfo.theme, themeColors.accent, profilePoints, pixelSize, selectedIdx, labels, profileCanvasWidth, profileHeight, canvasRepaintSignal]);
 
   // Profile hover: crosshair plus value readout over the saved base image
@@ -4824,18 +5072,335 @@ function Show2D() {
     ctx.putImageData(base, 0, 0);
   }, []);
 
+  const fftDisplayFailedRef = React.useRef(false);
+  const ensureFftDisplayEngine = React.useCallback((): GPUFftDisplayEngine | null => {
+    const engine = gpuCmapRef.current;
+    if (!(engine instanceof GPUColormapEngine) || !gpuCmapReadyRef.current || fftDisplayFailedRef.current) return null;
+    if (fftDisplayEngineRef.current && fftDisplayEngineRef.current.cmapEngine !== engine) {
+      fftDisplayEngineRef.current.fftEngine.dispose();
+      fftDisplayEngineRef.current = null;
+      fftDisplayComputeKeyRef.current = "";
+    }
+    if (!fftDisplayEngineRef.current) {
+      const fftEngine = new GPUFftDisplayEngine(engine);
+      fftDisplayEngineRef.current = { cmapEngine: engine, fftEngine };
+      void fftEngine.ensureReady().then((ok) => {
+        if (!ok) fftDisplayFailedRef.current = true;
+        if (fftDisplayEngineRef.current?.fftEngine === fftEngine) {
+          setFftDisplayReadyVersion(version => version + 1);
+        }
+      });
+    }
+    return fftDisplayEngineRef.current.fftEngine;
+  }, []);
+
+  const getFftGpuContext = React.useCallback((engine: GPUColormapEngine): GPUCanvasContext | null => {
+    const canvas = fftGpuCanvasRef.current;
+    if (!canvas || canvasW <= 0 || canvasH <= 0) return null;
+    const w = Math.max(1, Math.round(canvasW));
+    const h = Math.max(1, Math.round(canvasH));
+    const cached = fftDisplayContextRef.current.get(canvas);
+    if (cached && cached.engine === engine && cached.w === w && cached.h === h) return cached.ctx;
+    const ctx = engine.configureCanvas(canvas, w, h);
+    if (ctx) fftDisplayContextRef.current.set(canvas, { engine, ctx, w, h });
+    return ctx;
+  }, [canvasW, canvasH]);
+
+  const ensureSingleFftMagnitude = React.useCallback(async (): Promise<Float32Array | null> => {
+    if (fftMagCacheRef.current) return fftMagCacheRef.current;
+    const fftEngine = fftDisplayEngineRef.current?.fftEngine;
+    if (!fftEngine || !fftEngine.isReady()) return null;
+    const gen = fftDisplayGenRef.current;
+    if (fftMagPromiseRef.current && fftMagPromiseRef.current.gen === gen) {
+      return fftMagPromiseRef.current.promise;
+    }
+    const promise = fftEngine.readMagnitudeAsync().then((res) => {
+      if (fftMagPromiseRef.current?.promise === promise) fftMagPromiseRef.current = null;
+      if (!res || gen !== fftDisplayGenRef.current) return null;
+      fftMagCacheRef.current = res.data;
+      return res.data;
+    });
+    fftMagPromiseRef.current = { gen, promise };
+    return promise;
+  }, []);
+
+  const scheduleSingleFftRetain = React.useCallback(() => {
+    window.clearTimeout(fftGpuRetainTimerRef.current);
+    fftGpuRetainTimerRef.current = window.setTimeout(() => {
+      const fftEngine = fftDisplayEngineRef.current?.fftEngine;
+      const cmapEngine = gpuCmapRef.current;
+      const gpuCanvas = fftGpuCanvasRef.current;
+      const target2d = fftCanvasRef.current;
+      const opts = latestSingleFftOptsRef.current;
+      if (!fftGpuActiveRef.current || !fftEngine?.isReady() || !(cmapEngine instanceof GPUColormapEngine) || !gpuCanvas || !target2d || !opts) return;
+      const gpuCtx = getFftGpuContext(cmapEngine);
+      const ctx2d = target2d.getContext("2d");
+      if (!gpuCtx || !ctx2d) return;
+      if (!fftEngine.renderOnly(gpuCtx, opts, false)) return;
+      ctx2d.clearRect(0, 0, target2d.width, target2d.height);
+      ctx2d.drawImage(gpuCanvas, 0, 0, target2d.width, target2d.height);
+    }, GPU_PANEL_RETAIN_MS);
+  }, [getFftGpuContext]);
+
+  const drawSingleFftOverlay = React.useCallback((vminPctOverride?: number, vmaxPctOverride?: number) => {
+    const overlay = fftOverlayRef.current;
+    if (!overlay || !showFft || isGallery) return;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+    const fftW = fftCropDims?.fftWidth ?? width;
+    if (fftShowColorbar && fftDataRange.min !== fftDataRange.max) {
+      const loPct = vminPctOverride ?? fftVminPct;
+      const hiPct = vmaxPctOverride ?? fftVmaxPct;
+      const { vmin, vmax } = sliderRange(fftDataRange.min, fftDataRange.max, loPct, hiPct);
+      const lut = COLORMAPS[fftColormap] || COLORMAPS.inferno;
+      ctx.save();
+      ctx.scale(DPR, DPR);
+      const cssW = overlay.width / DPR;
+      const cssH = overlay.height / DPR;
+      drawColorbar(ctx, cssW, cssH, lut, vmin, vmax, fftScaleMode === "log");
+      ctx.restore();
+    }
+
+    const fftH = fftCropDims?.fftHeight ?? height;
+    if (fftClickInfo) {
+      ctx.save();
+      ctx.scale(DPR, DPR);
+      const centerOffsetX = (canvasW - canvasW * fftZoom) / 2 + fftPanX;
+      const centerOffsetY = (canvasH - canvasH * fftZoom) / 2 + fftPanY;
+      const screenX = centerOffsetX + fftZoom * (fftClickInfo.col / fftW * canvasW);
+      const screenY = centerOffsetY + fftZoom * (fftClickInfo.row / fftH * canvasH);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+      ctx.shadowColor = "rgba(0, 0, 0, 0.6)";
+      ctx.shadowBlur = 2;
+      ctx.lineWidth = 1.5;
+      strokePeakMarker(ctx, screenX, screenY, 8, 4);
+      if (fftClickInfo.dSpacing != null) {
+        const dSpacing = fftClickInfo.dSpacing;
+        const label = `d = ${formatLength(dSpacing, pixelUnit)}`;
+        ctx.font = `bold 11px ${SYSTEM_FONT}`;
+        ctx.fillStyle = "white";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(label, screenX + 10, screenY - 4);
+      }
+      ctx.restore();
+    }
+  }, [showFft, isGallery, fftClickInfo, canvasW, canvasH, fftZoom, fftPanX, fftPanY, width, height, pixelUnit, fftDataRange, fftVminPct, fftVmaxPct, fftColormap, fftScaleMode, fftShowColorbar, fftCropDims]);
+
+  const handleFftHistogramPreview = React.useCallback((minPct: number, maxPct: number) => {
+    fftContrastPreviewRef.current = { vminPct: minPct, vmaxPct: maxPct };
+    if (fftContrastRafRef.current) return;
+    fftContrastRafRef.current = window.requestAnimationFrame(() => {
+      fftContrastRafRef.current = 0;
+      const preview = fftContrastPreviewRef.current;
+      const opts = latestSingleFftOptsRef.current;
+      const fftEngine = fftDisplayEngineRef.current?.fftEngine;
+      const cmapEngine = gpuCmapRef.current;
+      if (!preview || !opts || !fftEngine?.isReady() || !(cmapEngine instanceof GPUColormapEngine)) return;
+      const gpuCtx = getFftGpuContext(cmapEngine);
+      if (!gpuCtx) return;
+      const nextOpts = { ...opts, vminPct: preview.vminPct, vmaxPct: preview.vmaxPct };
+      latestSingleFftOptsRef.current = nextOpts;
+      fftEngine.renderOnly(gpuCtx, nextOpts, false);
+      drawSingleFftOverlay(preview.vminPct, preview.vmaxPct);
+      scheduleSingleFftRetain();
+    });
+  }, [getFftGpuContext, drawSingleFftOverlay, scheduleSingleFftRetain]);
+
+  React.useEffect(() => {
+    if (!showFft || isGallery) {
+      fftDisplayComputeKeyRef.current = "";
+      fftDisplayLogAutoKeyRef.current = "";
+      window.clearTimeout(fftGpuRetainTimerRef.current);
+      if (fftGpuActiveRef.current) {
+        fftGpuActiveRef.current = false;
+        setFftGpuActive(false);
+      }
+      if (fftGpuCanvasRef.current) fftGpuCanvasRef.current.style.opacity = "0";
+    }
+  }, [showFft, isGallery]);
+
   // -------------------------------------------------------------------------
-  // Compute FFT magnitude (cached: only recomputes when data changes)
+  // GPU-resident single-panel FFT pipeline (GPUFftDisplayEngine)
+  // -------------------------------------------------------------------------
+  React.useEffect(() => {
+    if (!showFft || isGallery || !rawDataRef.current?.[selectedIdx]) return;
+    const cmapEngine = gpuCmapRef.current;
+    const fftEngine = (cmapEngine instanceof GPUColormapEngine && gpuCmapReadyRef.current)
+      ? ensureFftDisplayEngine()
+      : null;
+    if (!fftEngine) return;
+    if (!fftEngine.isReady()) return; // ensureReady() triggers fftDisplayReadyVersion when ready
+    const gpuCtx = getFftGpuContext(cmapEngine as GPUColormapEngine);
+    if (!gpuCtx) return;
+
+    const lutName = fftColormap || "inferno";
+    const lut = COLORMAPS[lutName] || COLORMAPS.inferno;
+    const centerOffsetX = (canvasW - canvasW * fftZoom) / 2 + fftPanX;
+    const centerOffsetY = (canvasH - canvasH * fftZoom) / 2 + fftPanY;
+    const computeKey = `${selectedIdx}:${width}x${height}:${dataVersion}:${roiFftKey}:${fftWindow ? 1 : 0}`;
+    const logAutoKey = `${fftScaleMode}:${fftAuto}`;
+    const needCompute = fftDisplayComputeKeyRef.current !== computeKey;
+
+    const buildOpts = (dimsW: number, dimsH: number) => {
+      const preview = fftContrastPreviewRef.current;
+      const opts = {
+        canvasW,
+        canvasH,
+        hannWindow: fftWindow,
+        logScale: fftScaleMode === "log",
+        autoContrast: fftAuto,
+        dcMaskRadius: Math.max(2, Math.min(8, Math.floor(Math.min(dimsW, dimsH) * 0.02))),
+        smooth: fftSmooth,
+        bgRgb: 0,
+        zoom: fftZoom,
+        panX: centerOffsetX,
+        panY: centerOffsetY,
+        vminPct: preview?.vminPct ?? fftVminPct,
+        vmaxPct: preview?.vmaxPct ?? fftVmaxPct,
+        lutName,
+        lut,
+      };
+      latestSingleFftOptsRef.current = opts;
+      return opts;
+    };
+
+    const syncHistogramAndStats = (gen: number) => {
+      void fftEngine.readRangeAndHistAsync().then((res) => {
+        if (!res || gen !== fftDisplayGenRef.current) return;
+        const { bins, range, stats } = resampleFftRangeAndHist(res);
+        setFftHistogramBins(bins);
+        setFftHistogramData(null);
+        setFftDataRange(range);
+        setFftStats(stats);
+      });
+    };
+
+    const syncMetricsIfEnabled = (gen: number, fftW: number, fftH: number) => {
+      if (!fftMetricsEnabled) {
+        if (fftQualityKeyRef.current) {
+          fftQualityKeyRef.current = "";
+          setFftQuality(null);
+        }
+        return;
+      }
+      const qualityKey = `${gen}:${fftW}x${fftH}:${pixelSize || 0}:${pixelUnit || ""}`;
+      if (fftQualityKeyRef.current === qualityKey) return;
+      void ensureSingleFftMagnitude().then((mag) => {
+        if (!mag || gen !== fftDisplayGenRef.current) return;
+        fftQualityKeyRef.current = qualityKey;
+        setFftQuality(computeFftQualityMetrics(mag, fftW, fftH, { sampling: pixelSize, unit: pixelUnit }));
+      });
+    };
+
+    if (!needCompute) {
+      const dims = fftEngine.getDims();
+      const opts = buildOpts(Math.max(2, dims.fftW || width), Math.max(2, dims.fftH || height));
+      const recomputeRange = fftDisplayLogAutoKeyRef.current !== logAutoKey;
+      fftDisplayLogAutoKeyRef.current = logAutoKey;
+      if (fftEngine.renderOnly(gpuCtx, opts, recomputeRange)) {
+        fftGpuActiveRef.current = true;
+        setFftGpuActive(true);
+        scheduleSingleFftRetain();
+        if (recomputeRange) syncHistogramAndStats(fftDisplayGenRef.current);
+        syncMetricsIfEnabled(fftDisplayGenRef.current, dims.fftW || width, dims.fftH || height);
+        return;
+      }
+    }
+
+    const generation = ++fftGenRef.current;
+    void (async () => {
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      if (generation !== fftGenRef.current || !rawDataRef.current?.[selectedIdx]) return;
+      setFftComputing(true);
+      setFftProgress("Computing FFT… (WebGPU)");
+      const raw = rawDataRef.current[selectedIdx];
+      let srcData: Float32Array | Uint8Array = raw;
+      let srcW = width;
+      let srcH = height;
+      let origCropW = 0;
+      let origCropH = 0;
+      if (roiFftActive && roiList && roiSelectedIdx >= 0 && roiSelectedIdx < roiList.length) {
+        const roi = roiList[roiSelectedIdx];
+        const cropInput = raw instanceof Float32Array ? raw : Float32Array.from(raw);
+        const crop = await cropMaskedRegionBrowser(cropInput, width, height, roi);
+        if (generation !== fftGenRef.current) return;
+        if (crop) {
+          origCropW = crop.cropW;
+          origCropH = crop.cropH;
+          srcData = crop.cropped;
+          srcW = crop.cropW;
+          srcH = crop.cropH;
+        }
+      }
+      const floatSource = srcData instanceof Float32Array ? srcData : Float32Array.from(srcData);
+      const opts = buildOpts(nextPow2(srcW), nextPow2(srcH));
+      const dims = fftEngine.computeAndRender(gpuCtx, floatSource, srcW, srcH, opts);
+      if (generation !== fftGenRef.current) return;
+      if (!dims) {
+        fftDisplayFailedRef.current = true;
+        fftGpuActiveRef.current = false;
+        setFftGpuActive(false);
+        setFftDisplayReadyVersion(v => v + 1);
+        return;
+      }
+      fftDisplayComputeKeyRef.current = computeKey;
+      fftDisplayLogAutoKeyRef.current = logAutoKey;
+      const gen = ++fftDisplayGenRef.current;
+      fftMagCacheRef.current = null;
+      fftMagPromiseRef.current = null;
+      fftGpuActiveRef.current = true;
+      setFftGpuActive(true);
+      if (origCropW > 0) {
+        setFftCropDims({ cropWidth: origCropW, cropHeight: origCropH, fftWidth: dims.fftW, fftHeight: dims.fftH });
+      } else if (dims.fftW !== width || dims.fftH !== height) {
+        setFftCropDims({ cropWidth: width, cropHeight: height, fftWidth: dims.fftW, fftHeight: dims.fftH });
+      } else {
+        setFftCropDims(null);
+      }
+      scheduleSingleFftRetain();
+      syncHistogramAndStats(gen);
+      syncMetricsIfEnabled(gen, dims.fftW, dims.fftH);
+    })().catch(err => {
+      if (generation === fftGenRef.current) console.warn("[Show2D] GPU FFT failed", err);
+    }).finally(() => {
+      if (generation === fftGenRef.current) {
+        setFftComputing(false);
+        setFftProgress("");
+      }
+    });
+  }, [showFft, isGallery, selectedIdx, width, height, dataVersion, roiFftKey, fftWindow, fftDisplayReadyVersion, gpuCmapReadyVersion, fftZoom, fftPanX, fftPanY, fftScaleMode, fftAuto, fftVminPct, fftVmaxPct, fftColormap, fftSmooth, canvasW, canvasH, pixelSize, pixelUnit, fftMetricsEnabled, canvasRepaintSignal, ensureFftDisplayEngine, getFftGpuContext, ensureSingleFftMagnitude, scheduleSingleFftRetain, roiFftActive, roiList, roiSelectedIdx]);
+
+  // -------------------------------------------------------------------------
+  // Compute FFT magnitude (CPU / fallback path when GPUFftDisplayEngine unavailable)
   // Supports ROI-scoped FFT: when ROI is active with a selected ROI, compute
   // FFT of the cropped region instead of the full image.
   // -------------------------------------------------------------------------
   React.useEffect(() => {
     if (!showFft || isGallery || !rawDataRef.current) return;
     if (!rawDataRef.current[selectedIdx]) return;
+    const cmapEngine = gpuCmapRef.current;
+    if (cmapEngine instanceof GPUColormapEngine && gpuCmapReadyRef.current && !fftDisplayFailedRef.current) {
+      const fftEngine = ensureFftDisplayEngine();
+      if (fftEngine && fftEngine.isReady()) return;
+      return; // wait for async GPUFftDisplayEngine init; falls back via fftDisplayFailedRef if unavailable
+    }
+    fftGpuActiveRef.current = false;
+    setFftGpuActive(false);
+    setFftHistogramBins(null);
     // Generation counter: coalesces rapid ROI drag events so at most one
     // FFT runs per animation frame. The rAF yield lets the browser paint
     // the ROI position update before the (potentially blocking) FFT runs.
     const generation = ++fftGenRef.current;
+
+    const subtractMean = (buf: Float32Array, len: number) => {
+      let sum = 0;
+      for (let i = 0; i < len; i++) sum += buf[i];
+      const mean = len > 0 ? sum / len : 0;
+      for (let i = 0; i < len; i++) buf[i] -= mean;
+    };
 
     const doCompute = async () => {
       // Yield to the next animation frame: the browser paints the updated ROI first,
@@ -4851,16 +5416,17 @@ function Show2D() {
       const data = rawDataRef.current![selectedIdx];
       let fftW = width;
       let fftH = height;
-      let inputData = data;
+      let inputData = data instanceof Float32Array ? data : Float32Array.from(data);
 
       // ROI crop: extract bounding box and optionally zero-mask outside radius
       let origCropW = 0, origCropH = 0;
       if (roiFftActive && roiList && roiSelectedIdx >= 0 && roiSelectedIdx < roiList.length) {
         const roi = roiList[roiSelectedIdx];
-        const crop = await cropMaskedRegionBrowser(data, width, height, roi);
+        const crop = await cropMaskedRegionBrowser(inputData, width, height, roi);
         if (crop) {
           origCropW = crop.cropW;
           origCropH = crop.cropH;
+          subtractMean(crop.cropped, crop.cropW * crop.cropH);
           // Apply Hann window to crop at native dimensions BEFORE zero-padding
           if (fftWindow) applyHannWindow2D(crop.cropped, crop.cropW, crop.cropH);
           // Pad to next power-of-2 so fft2d doesn't truncate frequency data
@@ -4874,10 +5440,9 @@ function Show2D() {
 
       // Pre-pad non-power-of-2 full images so fft2d doesn't truncate frequency data
       if (origCropW === 0) {
-        // Window at native dimensions before padding. Previously the ordinary
-        // full-image path ignored fft_window entirely (ROI alone honored it).
+        inputData = inputData.slice();
+        subtractMean(inputData, width * height);
         if (fftWindow) {
-          inputData = data.slice();
           applyHannWindow2D(inputData, width, height);
         }
         const padW = nextPow2(fftW);
@@ -4916,17 +5481,17 @@ function Show2D() {
         setFftProgress("");
       }
     });
-  }, [showFft, isGallery, selectedIdx, width, height, dataVersion, roiFftKey, fftWindow]);
+  }, [showFft, isGallery, selectedIdx, width, height, dataVersion, roiFftKey, fftWindow, fftDisplayReadyVersion, gpuCmapReadyVersion, ensureFftDisplayEngine]);
 
   // Clear FFT measurement when image, FFT state, or ROI changes
   React.useEffect(() => { setFftClickInfo(null); }, [selectedIdx, showFft, roiFftActive, roiSelectedIdx]);
 
   // -------------------------------------------------------------------------
-  // FFT data effect: normalize + colormap → cached offscreen canvas
+  // FFT data effect: normalize + colormap → cached offscreen canvas (CPU fallback)
   // (does NOT depend on fftZoom/fftPanX/fftPanY, so zoom/pan never reprocesses)
   // -------------------------------------------------------------------------
   React.useEffect(() => {
-    if (!showFft || isGallery || !fftMagCacheRef.current) return;
+    if (!showFft || isGallery || fftGpuActiveRef.current || !fftMagCacheRef.current) return;
 
     const fftMag = fftMagCacheRef.current;
     const lut = COLORMAPS[fftColormap] || COLORMAPS.inferno;
@@ -4964,6 +5529,7 @@ function Show2D() {
       const { mean, std } = computeStats(magnitude);
       setFftStats([mean, displayMin, displayMax, std]);
       setFftHistogramData(magnitude);  // no .slice(): magnitude is fresh
+      setFftHistogramBins(null);
       setFftDataRange({ min: displayMin, max: displayMax });
       fftPipelineRef.current = { magnitude, displayMin, displayMax, magVersion: fftMagVersion, scaleMode: fftScaleMode, fftAuto };
     }
@@ -5008,13 +5574,13 @@ function Show2D() {
       }
     }
     return () => { cancelled = true; };
-  }, [showFft, isGallery, fftMagVersion, fftVminPct, fftVmaxPct, fftColormap, fftScaleMode, fftAuto, width, height, fftCropDims, nImages, pixelSize, pixelUnit, fftMetricsEnabled, canvasRepaintSignal]);
+  }, [showFft, isGallery, fftGpuActive, fftMagVersion, fftVminPct, fftVmaxPct, fftColormap, fftScaleMode, fftAuto, width, height, fftCropDims, nImages, pixelSize, pixelUnit, fftMetricsEnabled, canvasRepaintSignal]);
 
   // -------------------------------------------------------------------------
-  // FFT draw effect: cheap drawImage from cached offscreen (zoom/pan changes)
+  // FFT draw effect: cheap drawImage from cached offscreen (zoom/pan changes, CPU fallback)
   // -------------------------------------------------------------------------
   React.useLayoutEffect(() => {
-    if (!showFft || isGallery || !fftCanvasRef.current || !fftOffscreenRef.current) return;
+    if (!showFft || isGallery || fftGpuActiveRef.current || !fftCanvasRef.current || !fftOffscreenRef.current) return;
 
     const canvas = fftCanvasRef.current;
     const ctx = canvas.getContext("2d");
@@ -5036,59 +5602,14 @@ function Show2D() {
     // Stretch cropped FFT to fill the full canvas (no layout change during drag)
     ctx.drawImage(offscreen, 0, 0, fftW, fftH, 0, 0, canvasW, canvasH);
     ctx.restore();
-  }, [showFft, isGallery, fftOffscreenVersion, canvasW, canvasH, fftZoom, fftPanX, fftPanY, fftSmooth, canvasRepaintSignal]);
+  }, [showFft, isGallery, fftGpuActive, fftOffscreenVersion, canvasW, canvasH, fftZoom, fftPanX, fftPanY, fftSmooth, canvasRepaintSignal]);
 
   // -------------------------------------------------------------------------
   // Render FFT overlay (colorbar + d-spacing marker)
   // -------------------------------------------------------------------------
   React.useEffect(() => {
-    const overlay = fftOverlayRef.current;
-    if (!overlay || !showFft || isGallery) return;
-    const ctx = overlay.getContext("2d");
-    if (!ctx) return;
-    ctx.clearRect(0, 0, overlay.width, overlay.height);
-
-    // Use crop dimensions for reciprocal-space calculations
-    const fftW = fftCropDims?.fftWidth ?? width;
-
-    // FFT colorbar
-    if (fftShowColorbar && fftDataRange.min !== fftDataRange.max) {
-      const { vmin, vmax } = sliderRange(fftDataRange.min, fftDataRange.max, fftVminPct, fftVmaxPct);
-      const lut = COLORMAPS[fftColormap] || COLORMAPS.inferno;
-      ctx.save();
-      ctx.scale(DPR, DPR);
-      const cssW = overlay.width / DPR;
-      const cssH = overlay.height / DPR;
-      drawColorbar(ctx, cssW, cssH, lut, vmin, vmax, fftScaleMode === "log");
-      ctx.restore();
-    }
-
-    // D-spacing crosshair marker, mapped with the crop dims
-    const fftH = fftCropDims?.fftHeight ?? height;
-    if (fftClickInfo) {
-      ctx.save();
-      ctx.scale(DPR, DPR);
-      const centerOffsetX = (canvasW - canvasW * fftZoom) / 2 + fftPanX;
-      const centerOffsetY = (canvasH - canvasH * fftZoom) / 2 + fftPanY;
-      const screenX = centerOffsetX + fftZoom * (fftClickInfo.col / fftW * canvasW);
-      const screenY = centerOffsetY + fftZoom * (fftClickInfo.row / fftH * canvasH);
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
-      ctx.shadowColor = "rgba(0, 0, 0, 0.6)";
-      ctx.shadowBlur = 2;
-      ctx.lineWidth = 1.5;
-      strokePeakMarker(ctx, screenX, screenY, 8, 4);
-      if (fftClickInfo.dSpacing != null) {
-        const dSpacing = fftClickInfo.dSpacing;
-        const label = `d = ${formatLength(dSpacing, pixelUnit)}`;
-        ctx.font = `bold 11px ${SYSTEM_FONT}`;
-        ctx.fillStyle = "white";
-        ctx.textAlign = "left";
-        ctx.textBaseline = "bottom";
-        ctx.fillText(label, screenX + 10, screenY - 4);
-      }
-      ctx.restore();
-    }
-  }, [showFft, isGallery, fftClickInfo, canvasW, canvasH, fftZoom, fftPanX, fftPanY, width, height, pixelSize, fftDataRange, fftVminPct, fftVmaxPct, fftColormap, fftScaleMode, fftShowColorbar, fftCropDims, canvasRepaintSignal]);
+    drawSingleFftOverlay();
+  }, [drawSingleFftOverlay, canvasRepaintSignal]);
 
   // -------------------------------------------------------------------------
   // Compute FFT magnitudes for gallery mode (cache raw magnitudes)
@@ -5573,8 +6094,9 @@ function Show2D() {
     setZoomState(idx, resetState);
     persistZoomState(resetState);
     clickStartRef.current = null;
+    panDragActiveRef.current = null;
+    panStartRef.current = null;
     setIsDraggingPan(false);
-    setPanStart(null);
     setPanningIdx(null);
   }, [persistZoomState, resetViewState, setZoomState]);
 
@@ -5695,8 +6217,7 @@ function Show2D() {
       return;
     }
     const rect = canvas.getBoundingClientRect();
-    const mouseX = (e.clientX - rect.left) * (canvas.width / rect.width);
-    const mouseY = (e.clientY - rect.top) * (canvas.height / rect.height);
+    const { x: mouseX, y: mouseY } = scaleCanvasPointerPoint(e.clientX, e.clientY, rect, canvas.width, canvas.height);
     const canvasWidth = canvas.width, canvasHeight = canvas.height;
     const centerOffsetX = (canvasWidth - canvasWidth * fftZoom) / 2 + fftPanX;
     const centerOffsetY = (canvasHeight - canvasHeight * fftZoom) / 2 + fftPanY;
@@ -5718,23 +6239,25 @@ function Show2D() {
     setFftClickInfo(null);
   };
 
-  // Convert FFT canvas mouse position to FFT image pixel coordinates
+  // Convert FFT canvas mouse position to FFT image pixel coordinates (CSS-scaled)
   const fftScreenToImg = (e: React.MouseEvent): { col: number; row: number } | null => {
     const canvas = fftCanvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    const mouseX = e.clientX - rect.left;
-    const mouseY = e.clientY - rect.top;
-    const centerOffsetX = (canvasW - canvasW * fftZoom) / 2 + fftPanX;
-    const centerOffsetY = (canvasH - canvasH * fftZoom) / 2 + fftPanY;
     const fftW = fftCropDims?.fftWidth ?? width;
     const fftH = fftCropDims?.fftHeight ?? height;
-    const imgCol = ((mouseX - centerOffsetX) / fftZoom) / canvasW * fftW;
-    const imgRow = ((mouseY - centerOffsetY) / fftZoom) / canvasH * fftH;
-    if (imgCol >= 0 && imgCol < fftW && imgRow >= 0 && imgRow < fftH) {
-      return { col: imgCol, row: imgRow };
-    }
-    return null;
+    return fftScreenToImageCoords({
+      clientX: e.clientX,
+      clientY: e.clientY,
+      rect,
+      canvasWidth: canvas.width,
+      canvasHeight: canvas.height,
+      fftWidth: fftW,
+      fftHeight: fftH,
+      fftZoom,
+      fftPanX,
+      fftPanY,
+    });
   };
 
   const handleFftMouseDown = (e: React.MouseEvent) => {
@@ -5745,39 +6268,47 @@ function Show2D() {
 
   const handleFftMouseMove = (e: React.MouseEvent) => {
     if (!isDraggingFftPan || !fftPanStart) return;
-    const dx = e.clientX - fftPanStart.x;
-    const dy = e.clientY - fftPanStart.y;
+    const canvas = fftCanvasRef.current;
+    const rect = canvas ? canvas.getBoundingClientRect() : { width: canvasW, height: canvasH };
+    const { dx, dy } = scaleCanvasPointerDelta(
+      e.clientX - fftPanStart.x,
+      e.clientY - fftPanStart.y,
+      rect,
+      canvas?.width || canvasW,
+      canvas?.height || canvasH,
+    );
     setFftPanX(fftPanStart.panX + dx);
     setFftPanY(fftPanStart.panY + dy);
   };
 
   const handleFftMouseUp = async (e: React.MouseEvent) => {
-    // Click detection for d-spacing measurement
-    if (fftClickStartRef.current) {
-      const dx = e.clientX - fftClickStartRef.current.x;
-      const dy = e.clientY - fftClickStartRef.current.y;
+    const clickStart = fftClickStartRef.current;
+    fftClickStartRef.current = null;
+    setIsDraggingFftPan(false);
+    setFftPanStart(null);
+    // Click detection for d-spacing measurement (state cleared before awaiting peak refinement)
+    if (clickStart) {
+      const dx = e.clientX - clickStart.x;
+      const dy = e.clientY - clickStart.y;
       if (Math.sqrt(dx * dx + dy * dy) < 3) {
         const fftPoint = fftScreenToImg(e);
         if (fftPoint) {
-          // Use crop dimensions when ROI FFT is active
           const fftW = fftCropDims?.fftWidth ?? width;
           const fftH = fftCropDims?.fftHeight ?? height;
           let imgCol = fftPoint.col;
           let imgRow = fftPoint.row;
-          // Snap to nearest Bragg spot (local max in FFT magnitude)
-          if (fftMagCacheRef.current) {
-            const snapped = await findFFTPeakBrowser(fftMagCacheRef.current, fftW, fftH, imgCol, imgRow, FFT_SNAP_RADIUS);
+          // Lazily read magnitudes if GPU FFT hasn't cached them yet, then snap sub-pixel peak
+          const mag = fftMagCacheRef.current || (fftGpuActiveRef.current ? await ensureSingleFftMagnitude() : null);
+          if (mag) {
+            const snapped = await findFFTPeakBrowser(mag, fftW, fftH, imgCol, imgRow, FFT_SNAP_RADIUS);
             imgCol = snapped.col;
             imgRow = snapped.row;
           }
-          const readout = fftClickReadout(imgRow, imgCol, fftH, fftW, pixelSize);
+          const readout = computeSubpixelFftClickReadout(imgRow, imgCol, fftH, fftW, pixelSize);
           setFftClickInfo(readout && { row: imgRow, col: imgCol, ...readout });
         }
       }
-      fftClickStartRef.current = null;
     }
-    setIsDraggingFftPan(false);
-    setFftPanStart(null);
   };
 
   const handleFftMouseLeave = () => {
@@ -5807,8 +6338,15 @@ function Show2D() {
 
   const handleGalleryFftMouseMove = (e: React.MouseEvent, idx: number) => {
     if (!isDraggingFftPan || !fftPanStart || fftPanningIdx !== idx) return;
-    const dx = e.clientX - fftPanStart.x;
-    const dy = e.clientY - fftPanStart.y;
+    const canvas = fftCanvasRefs.current[idx];
+    const rect = canvas ? canvas.getBoundingClientRect() : { width: canvasW, height: canvasH };
+    const { dx, dy } = scaleCanvasPointerDelta(
+      e.clientX - fftPanStart.x,
+      e.clientY - fftPanStart.y,
+      rect,
+      canvas?.width || canvasW,
+      canvas?.height || canvasH,
+    );
     const fftView = getGalleryFftState(idx);
     setGalleryFftState(idx, { ...fftView, panX: fftPanStart.panX + dx, panY: fftPanStart.panY + dy });
   };
@@ -5925,26 +6463,83 @@ function Show2D() {
     fftTouchStartRef.current = null;
   };
 
-  // Track which image is being panned
+  // Track which image is being panned / dragged
   const [panningIdx, setPanningIdx] = React.useState<number | null>(null);
+  const panStartRef = React.useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const panRenderRafRef = React.useRef(0);
   const clickStartRef = React.useRef<{ x: number; y: number } | null>(null);
   const touchStartRef = React.useRef<TouchZoomState | null>(null);
   const fftTouchStartRef = React.useRef<TouchZoomState | null>(null);
   const lastTapRef = React.useRef<{ time: number; idx: number } | null>(null);
   const lastFftTapRef = React.useRef<{ time: number; idx: number } | null>(null);
   const [draggingProfileEndpoint, setDraggingProfileEndpoint] = React.useState<0 | 1 | null>(null);
+  const draggingProfileEndpointRef = React.useRef<0 | 1 | null>(null);
   const [isDraggingProfileLine, setIsDraggingProfileLine] = React.useState(false);
+  const isDraggingProfileLineRef = React.useRef(false);
   const [hoveredProfileEndpoint, setHoveredProfileEndpoint] = React.useState<0 | 1 | null>(null);
   const [isHoveringProfileLine, setIsHoveringProfileLine] = React.useState(false);
   const profileDragStartRef = React.useRef<{ row: number; col: number; p0: { row: number; col: number }; p1: { row: number; col: number } } | null>(null);
+  const profileDragSampleGenRef = React.useRef(0);
+  const roiDragModeRef = React.useRef<"move" | "resize" | "resize-inner" | null>(null);
+  const roiDragPanelRef = React.useRef(0);
+  const roiDragTargetIdxRef = React.useRef(-1);
+
+  const profileDragCoalescerRef = React.useRef<RafDragCoalescer<{ row: number; col: number }[]> | null>(null);
+  if (!profileDragCoalescerRef.current) {
+    profileDragCoalescerRef.current = createRafDragCoalescer<{ row: number; col: number }[]>((pts) => {
+      liveProfileDraftRef.current = pts;
+      for (const panelIdx of viewportPaintImageIndicesRef.current) {
+        paintOverlayForPanelRef.current(panelIdx, { profilePoints: pts });
+      }
+      const frames = rawDataRef.current;
+      if (!frames || pts.length !== 2) return;
+      const sampleGen = ++profileDragSampleGenRef.current;
+      const hidden = hiddenPanelSetRef.current;
+      const imgW = widthRef.current;
+      const imgH = heightRef.current;
+      void Promise.all(frames.map((raw, panelIdx) => (
+        hidden.has(panelIdx) || !raw
+          ? Promise.resolve(null)
+          : sampleLineProfileBrowser(raw, imgW, imgH, pts[0].row, pts[0].col, pts[1].row, pts[1].col)
+      ))).then((profiles) => {
+        if (sampleGen !== profileDragSampleGenRef.current) return;
+        profileDataAllRef.current = profiles;
+        paintProfileSparklineRef.current(profiles, pts);
+      });
+    });
+  }
+  const roiDragCoalescerRef = React.useRef<RafDragCoalescer<ROIItem[]> | null>(null);
+  if (!roiDragCoalescerRef.current) {
+    roiDragCoalescerRef.current = createRafDragCoalescer<ROIItem[]>((nextList) => {
+      liveRoiListDraftRef.current = nextList;
+      paintOverlayForPanelRef.current(roiDragPanelRef.current, {
+        roiList: nextList,
+        draggingRoi: roiDragModeRef.current === "move",
+      });
+    });
+  }
+  const viewportPaintImageIndicesRef = React.useRef(viewportPaintImageIndices);
+  viewportPaintImageIndicesRef.current = viewportPaintImageIndices;
+  const hiddenPanelSetRef = React.useRef(hiddenPanelSet);
+  hiddenPanelSetRef.current = hiddenPanelSet;
+  const widthRef = React.useRef(width);
+  widthRef.current = width;
+  const heightRef = React.useRef(height);
+  heightRef.current = height;
+
+  React.useEffect(() => () => {
+    profileDragCoalescerRef.current?.cancel();
+    roiDragCoalescerRef.current?.cancel();
+    if (cursorHoverRafRef.current) window.cancelAnimationFrame(cursorHoverRafRef.current);
+    if (panRenderRafRef.current) window.cancelAnimationFrame(panRenderRafRef.current);
+  }, []);
 
   const screenToImg = (e: React.MouseEvent, idx: number): { imgCol: number; imgRow: number } => {
-    const canvas = canvasRefs.current[idx];
+    const canvas = canvasRefs.current[domPanelIdx(idx)];
     if (!canvas) return { imgCol: 0, imgRow: 0 };
     const rect = canvas.getBoundingClientRect();
-    const mouseCanvasX = (e.clientX - rect.left) * (canvas.width / rect.width);
-    const mouseCanvasY = (e.clientY - rect.top) * (canvas.height / rect.height);
-    const view = getZoomState(idx);
+    const { x: mouseCanvasX, y: mouseCanvasY } = scaleCanvasPointerPoint(e.clientX, e.clientY, rect, canvas.width, canvas.height);
+    const view = getImmediateZoomState(idx);
     const cx = canvasW / 2;
     const cy = canvasH / 2;
     return {
@@ -5953,9 +6548,12 @@ function Show2D() {
     };
   };
 
-  const updateROI = (e: React.MouseEvent, idx: number) => {
-    const { imgCol, imgRow } = screenToImg(e, idx);
-    updateSelectedRoi({ col: Math.max(0, Math.min(width - 1, Math.floor(imgCol))), row: Math.max(0, Math.min(height - 1, Math.floor(imgRow))) });
+  const buildUpdatedRoiList = (index: number, updates: Partial<ROIItem>): ROIItem[] | null => {
+    const source = liveRoiListDraftRef.current ?? roiList;
+    if (index < 0 || !source || index >= source.length) return null;
+    const next = [...source];
+    next[index] = { ...next[index], ...updates };
+    return next;
   };
 
   const hitTestROI = (imgCol: number, imgRow: number): number => {
@@ -6191,8 +6789,9 @@ function Show2D() {
           original,
         };
         setIsDraggingOverlay(true);
+        panDragActiveRef.current = null;
+        panStartRef.current = null;
         setIsDraggingPan(false);
-        setPanStart(null);
         setPanningIdx(null);
         e.preventDefault();
         return;
@@ -6200,6 +6799,19 @@ function Show2D() {
       setOverlaySelection(null);
       setAnnotationSelection(null);
     }
+    const clearPanStart = () => {
+      panDragActiveRef.current = null;
+      panStartRef.current = null;
+      setIsDraggingPan(false);
+      setPanningIdx(null);
+    };
+    const startPanAt = () => {
+      const start = { x: e.clientX, y: e.clientY, panX: view.panX, panY: view.panY };
+      panDragActiveRef.current = { idx, dirty: false };
+      panStartRef.current = start;
+      setIsDraggingPan(true);
+      setPanningIdx(idx);
+    };
     if (profileActive) {
       const { imgCol, imgRow } = screenToImg(e, idx);
       if (profilePoints.length === 2) {
@@ -6209,13 +6821,16 @@ function Show2D() {
         const distanceToStart = Math.sqrt((imgCol - p0.col) ** 2 + (imgRow - p0.row) ** 2);
         const distanceToEnd = Math.sqrt((imgCol - p1.col) ** 2 + (imgRow - p1.row) ** 2);
         if (distanceToStart <= hitRadius || distanceToEnd <= hitRadius) {
-          setDraggingProfileEndpoint(distanceToStart <= distanceToEnd ? 0 : 1);
-          setIsDraggingPan(false);
-          setPanStart(null);
-          setPanningIdx(null);
+          const ep: 0 | 1 = distanceToStart <= distanceToEnd ? 0 : 1;
+          draggingProfileEndpointRef.current = ep;
+          liveProfileDraftRef.current = [{ ...p0 }, { ...p1 }];
+          setDraggingProfileEndpoint(ep);
+          clearPanStart();
           return;
         }
         if (pointToSegmentDistance(imgCol, imgRow, p0.col, p0.row, p1.col, p1.row) <= hitRadius) {
+          isDraggingProfileLineRef.current = true;
+          liveProfileDraftRef.current = [{ ...p0 }, { ...p1 }];
           setIsDraggingProfileLine(true);
           profileDragStartRef.current = {
             row: imgRow,
@@ -6223,15 +6838,11 @@ function Show2D() {
             p0: { row: p0.row, col: p0.col },
             p1: { row: p1.row, col: p1.col },
           };
-          setIsDraggingPan(false);
-          setPanStart(null);
-          setPanningIdx(null);
+          clearPanStart();
           return;
         }
       }
-      setIsDraggingPan(true);
-      setPanningIdx(idx);
-      setPanStart({ x: e.clientX, y: e.clientY, panX: view.panX, panY: view.panY });
+      startPanAt();
       return;
     }
     if (roiActive) {
@@ -6239,12 +6850,20 @@ function Show2D() {
       // Check resize handles on selected ROI first
       if (selectedRoi && isNearResizeHandleInner(imgCol, imgRow)) {
         beginRoiResize(selectedRoi, imgCol, imgRow);
+        roiDragModeRef.current = "resize-inner";
+        roiDragPanelRef.current = idx;
+        roiDragTargetIdxRef.current = roiSelectedIdx;
+        liveRoiListDraftRef.current = roiList ? [...roiList] : null;
         setIsDraggingResizeInner(true);
         return;
       }
       if (selectedRoi && isNearResizeHandle(imgCol, imgRow)) {
         e.preventDefault();
         beginRoiResize(selectedRoi, imgCol, imgRow);
+        roiDragModeRef.current = "resize";
+        roiDragPanelRef.current = idx;
+        roiDragTargetIdxRef.current = roiSelectedIdx;
+        liveRoiListDraftRef.current = roiList ? [...roiList] : null;
         setIsDraggingResize(true);
         return;
       }
@@ -6254,6 +6873,10 @@ function Show2D() {
           if (isNearEdge(imgCol, imgRow, roiList[roiIndex])) {
             e.preventDefault();
             beginRoiResize(roiList[roiIndex], imgCol, imgRow);
+            roiDragModeRef.current = "resize";
+            roiDragPanelRef.current = idx;
+            roiDragTargetIdxRef.current = roiIndex;
+            liveRoiListDraftRef.current = [...roiList];
             setRoiSelectedIdx(roiIndex);
             setIsDraggingResize(true);
             return;
@@ -6263,6 +6886,10 @@ function Show2D() {
       // Hit-test existing ROIs (click inside to select + drag)
       const hitIdx = hitTestROI(imgCol, imgRow);
       if (hitIdx >= 0) {
+        roiDragModeRef.current = "move";
+        roiDragPanelRef.current = idx;
+        roiDragTargetIdxRef.current = hitIdx;
+        liveRoiListDraftRef.current = roiList ? [...roiList] : null;
         setRoiSelectedIdx(hitIdx);
         setIsDraggingROI(true);
         return;
@@ -6271,13 +6898,36 @@ function Show2D() {
       setRoiSelectedIdx(-1);
     }
     // Start panning (works in both ROI-active and normal modes)
-    setIsDraggingPan(true);
-    setPanningIdx(idx);
-    setPanStart({ x: e.clientX, y: e.clientY, panX: view.panX, panY: view.panY });
+    startPanAt();
   };
 
+  const hideCursorBadge = (idx?: number) => {
+    pendingCursorMoveRef.current = null;
+    if (cursorHoverRafRef.current) {
+      window.cancelAnimationFrame(cursorHoverRafRef.current);
+      cursorHoverRafRef.current = 0;
+    }
+    if (idx !== undefined) {
+      const box = cursorBoxRefs.current[domPanelIdx(idx)];
+      if (box) box.style.display = "none";
+      if (hoveredPanelIdxRef.current === idx) {
+        hoveredPanelIdxRef.current = null;
+        setHoveredPanelIdx(null);
+      }
+      return;
+    }
+    for (const box of cursorBoxRefs.current) if (box) box.style.display = "none";
+    if (hoveredPanelIdxRef.current !== null) {
+      hoveredPanelIdxRef.current = null;
+      setHoveredPanelIdx(null);
+    }
+  };
+  React.useEffect(() => {
+    if (!panelChromeVisible) hideCursorBadge();
+  }, [panelChromeVisible]);
+
   const handleMouseMove = (e: React.MouseEvent, idx: number) => {
-    if (imageResizePending(idx)) { setCursorInfo(null); return; }
+    if (imageResizePending(idx)) { hideCursorBadge(idx); return; }
     if (updateInsetPlotDrag(e, idx)) return;
     if (annotationDragRef.current) {
       const drag = annotationDragRef.current;
@@ -6298,26 +6948,115 @@ function Show2D() {
       e.preventDefault();
       return;
     }
-    // Fast path: during pan drag, skip all cursor/hover/lens work and only update pan
-    if (isDraggingPan && panStart && panningIdx !== null) {
-      const canvas = canvasRefs.current[idx];
-      if (!canvas || idx !== panningIdx) return;
+    // Fast path: during pan drag, update zoom mirror & paint directly via rAF (0 React commits/move)
+    if (panDragActiveRef.current && panStartRef.current && panDragActiveRef.current.idx === idx) {
+      const canvas = canvasRefs.current[domPanelIdx(idx)];
+      const panOrigin = panStartRef.current;
+      if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
-      const dx = (e.clientX - panStart.x) * scaleX;
-      const dy = (e.clientY - panStart.y) * scaleY;
-      const view = getZoomState(idx);
-      setZoomState(idx, { ...view, panX: panStart.panX + dx, panY: panStart.panY + dy });
+      const { dx, dy } = scaleCanvasPointerDelta(
+        e.clientX - panOrigin.x,
+        e.clientY - panOrigin.y,
+        rect,
+        canvas.width,
+        canvas.height,
+      );
+      const view = getImmediateZoomState(idx);
+      writeImmediateZoomMirror(idx, { ...view, panX: panOrigin.panX + dx, panY: panOrigin.panY + dy });
+      panDragActiveRef.current.dirty = true;
+      beginViewInteraction(idx);
+      if (!panRenderRafRef.current) {
+        panRenderRafRef.current = window.requestAnimationFrame(() => {
+          panRenderRafRef.current = 0;
+          paintImmediateViewRef.current(idx);
+        });
+      }
       return;
     }
 
-    // Cursor readout: convert screen position to image pixel coordinates
-    const canvas = canvasRefs.current[idx];
+    // Profile drag: coalesce in rAF with direct overlay + sparkline draws (commit once on release)
+    if (profileActive && (draggingProfileEndpointRef.current !== null || (isDraggingProfileLineRef.current && profileDragStartRef.current))) {
+      const basePts = liveProfileDraftRef.current ?? profilePoints;
+      if (basePts.length === 2) {
+        const { imgCol, imgRow } = screenToImg(e, idx);
+        if (draggingProfileEndpointRef.current !== null) {
+          const ep = draggingProfileEndpointRef.current;
+          const clampedRow = Math.max(0, Math.min(height - 1, imgRow));
+          const clampedCol = Math.max(0, Math.min(width - 1, imgCol));
+          const next = [
+            ep === 0 ? { row: clampedRow, col: clampedCol } : basePts[0],
+            ep === 1 ? { row: clampedRow, col: clampedCol } : basePts[1],
+          ];
+          profileDragCoalescerRef.current!.push(next);
+          return;
+        }
+        if (isDraggingProfileLineRef.current && profileDragStartRef.current) {
+          const drag = profileDragStartRef.current;
+          let deltaRow = imgRow - drag.row;
+          let deltaCol = imgCol - drag.col;
+          const minRow = Math.min(drag.p0.row, drag.p1.row);
+          const maxRow = Math.max(drag.p0.row, drag.p1.row);
+          const minCol = Math.min(drag.p0.col, drag.p1.col);
+          const maxCol = Math.max(drag.p0.col, drag.p1.col);
+          deltaRow = Math.max(deltaRow, -minRow);
+          deltaRow = Math.min(deltaRow, (height - 1) - maxRow);
+          deltaCol = Math.max(deltaCol, -minCol);
+          deltaCol = Math.min(deltaCol, (width - 1) - maxCol);
+          const next = [
+            { row: drag.p0.row + deltaRow, col: drag.p0.col + deltaCol },
+            { row: drag.p1.row + deltaRow, col: drag.p1.col + deltaCol },
+          ];
+          profileDragCoalescerRef.current!.push(next);
+          return;
+        }
+      }
+    }
+
+    // ROI resize/move drag: coalesce in rAF with direct overlay redraw (commit once on release)
+    if (roiDragModeRef.current && (roiDragModeRef.current === "resize" || roiDragModeRef.current === "resize-inner") && roiResizeStartRef.current) {
+      const targetIdx = roiDragTargetIdxRef.current;
+      const sourceList = liveRoiListDraftRef.current ?? roiList;
+      const targetRoi = targetIdx >= 0 && sourceList ? sourceList[targetIdx] : null;
+      if (targetRoi) {
+        const { imgCol, imgRow } = screenToImg(e, idx);
+        const shape = targetRoi.shape || "circle";
+        const size = resizeDetectorFromPointer({
+          mode: (shape === "rectangle" ? "rect" : shape) as DetectorRoiMode,
+          centerRow: targetRoi.row,
+          centerCol: targetRoi.col,
+          pointerRow: imgRow,
+          pointerCol: imgCol,
+          start: roiResizeStartRef.current,
+          resizeInner: roiDragModeRef.current === "resize-inner",
+          preserveAspect: e.shiftKey,
+        });
+        let updates: Partial<ROIItem> | null = null;
+        if (size?.radiusInner !== undefined) updates = { radius_inner: Math.round(size.radiusInner) };
+        else if (size?.radius !== undefined) updates = { radius: Math.round(size.radius) };
+        else if (size?.width !== undefined && size.height !== undefined) updates = { width: Math.round(size.width), height: Math.round(size.height) };
+        if (updates) {
+          const nextList = buildUpdatedRoiList(targetIdx, updates);
+          if (nextList) roiDragCoalescerRef.current!.push(nextList);
+        }
+      }
+      return;
+    }
+    if (roiDragModeRef.current === "move") {
+      const targetIdx = roiDragTargetIdxRef.current;
+      const { imgCol, imgRow } = screenToImg(e, idx);
+      const nextList = buildUpdatedRoiList(targetIdx, {
+        col: Math.max(0, Math.min(width - 1, Math.floor(imgCol))),
+        row: Math.max(0, Math.min(height - 1, Math.floor(imgRow))),
+      });
+      if (nextList) roiDragCoalescerRef.current!.push(nextList);
+      return;
+    }
+
+    // Cursor readout: coalesce DOM updates in rAF with zero React re-renders per pixel
+    const canvas = canvasRefs.current[domPanelIdx(idx)];
     if (canvas && rawDataRef.current) {
       const rect = canvas.getBoundingClientRect();
-      const mouseCanvasX = (e.clientX - rect.left) * (canvas.width / rect.width);
-      const mouseCanvasY = (e.clientY - rect.top) * (canvas.height / rect.height);
+      const { x: mouseCanvasX, y: mouseCanvasY } = scaleCanvasPointerPoint(e.clientX, e.clientY, rect, canvas.width, canvas.height);
       const insetHover = showInsetPlots !== false ? insetHoverAt(
         insetPlotSpecFor(idx),
         idx,
@@ -6334,7 +7073,7 @@ function Show2D() {
         insetHoverKeyRef.current = insetHoverKey;
         setInsetHoverInfo(insetHover);
       }
-      const view = getZoomState(idx);
+      const view = getImmediateZoomState(idx);
       const cx = canvasW / 2;
       const cy = canvasH / 2;
       const imageCanvasX = (mouseCanvasX - cx - view.panX) / view.zoom + cx;
@@ -6358,18 +7097,39 @@ function Show2D() {
               valueSource = detailTile.bin === 1 ? "native" : "detail";
             }
           }
-          // RGB panels read out the (r, g, b) triplet instead of a scalar.
           const rgbData = isRgbPanel(idx) ? rgbDataRef.current[idx] : null;
           const rgbOffset = (imgRow * width + imgCol) * 3;
-          setCursorInfo({
-            idx, row: nativeRow, col: nativeCol, value, valueSource,
-            rgb: rgbData ? [rgbData[rgbOffset], rgbData[rgbOffset + 1], rgbData[rgbOffset + 2]] : null,
-          });
+          const rgb = rgbData ? [rgbData[rgbOffset], rgbData[rgbOffset + 1], rgbData[rgbOffset + 2]] as [number, number, number] : null;
+          const sourceSuffix = valueSource === "native" ? " native" : valueSource === "detail" ? " detail" : displayBin > 1 ? " preview" : "";
+          const coordPrefix = `(${nativeRow}, ${nativeCol})${nativePixelSize > 0 ? ` = (${(nativeRow * nativePixelSize).toFixed(1)}, ${(nativeCol * nativePixelSize).toFixed(1)} ${pixelUnit})` : ""}`;
+          const valText = rgb ? `(${rgb[0].toFixed(2)}, ${rgb[1].toFixed(2)}, ${rgb[2].toFixed(2)})` : `${formatNumber(value)}${sourceSuffix}`;
+          const text = `${coordPrefix} ${valText}`;
+          if (hoveredPanelIdxRef.current !== idx) {
+            hoveredPanelIdxRef.current = idx;
+            setHoveredPanelIdx(idx);
+          }
+          pendingCursorMoveRef.current = { idx, row: nativeRow, col: nativeCol, text, imgRow, imgCol };
+          if (!cursorHoverRafRef.current) {
+            cursorHoverRafRef.current = window.requestAnimationFrame(() => {
+              cursorHoverRafRef.current = 0;
+              const pending = pendingCursorMoveRef.current;
+              if (!pending) return;
+              const domIdx = domPanelIdx(pending.idx);
+              const box = cursorBoxRefs.current[domIdx];
+              const textEl = cursorTextRefs.current[domIdx];
+              if (panelChromeVisible && !imageResizePending(pending.idx) && box && textEl) {
+                textEl.textContent = pending.text;
+                if (box.style.display !== "block") box.style.display = "block";
+              }
+              if (showLens && !isGallery) {
+                lensPosRef.current = { row: pending.imgRow, col: pending.imgCol };
+                paintLensCanvasRef.current(lensPosRef.current);
+              }
+            });
+          }
         }
-        if (showLens && !isGallery) setLensPos({ row: imgRow, col: imgCol });
       } else {
-        setCursorInfo(null);
-        // Keep lensPos: the lens stays at its last position while the toggle is on
+        hideCursorBadge(idx);
       }
     }
 
@@ -6389,87 +7149,35 @@ function Show2D() {
       const { imgCol, imgRow } = screenToImg(e, idx);
       const p0 = profilePoints[0];
       const p1 = profilePoints[1];
-      const hitRadius = 10 / (displayScale * getZoomState(idx).zoom);
+      const hitRadius = 10 / (displayScale * getImmediateZoomState(idx).zoom);
       const distanceToStart = Math.sqrt((imgCol - p0.col) ** 2 + (imgRow - p0.row) ** 2);
       const distanceToEnd = Math.sqrt((imgCol - p1.col) ** 2 + (imgRow - p1.row) ** 2);
-      if (draggingProfileEndpoint !== null) {
-        const clampedRow = Math.max(0, Math.min(height - 1, imgRow));
-        const clampedCol = Math.max(0, Math.min(width - 1, imgCol));
-        const next = [
-          draggingProfileEndpoint === 0 ? { row: clampedRow, col: clampedCol } : profilePoints[0],
-          draggingProfileEndpoint === 1 ? { row: clampedRow, col: clampedCol } : profilePoints[1],
-        ];
-        setProfilePoints(next);
-        return;
-      }
-      if (isDraggingProfileLine && profileDragStartRef.current) {
-        const drag = profileDragStartRef.current;
-        let deltaRow = imgRow - drag.row;
-        let deltaCol = imgCol - drag.col;
-        const minRow = Math.min(drag.p0.row, drag.p1.row);
-        const maxRow = Math.max(drag.p0.row, drag.p1.row);
-        const minCol = Math.min(drag.p0.col, drag.p1.col);
-        const maxCol = Math.max(drag.p0.col, drag.p1.col);
-        deltaRow = Math.max(deltaRow, -minRow);
-        deltaRow = Math.min(deltaRow, (height - 1) - maxRow);
-        deltaCol = Math.max(deltaCol, -minCol);
-        deltaCol = Math.min(deltaCol, (width - 1) - maxCol);
-        const next = [
-          { row: drag.p0.row + deltaRow, col: drag.p0.col + deltaCol },
-          { row: drag.p1.row + deltaRow, col: drag.p1.col + deltaCol },
-        ];
-        setProfilePoints(next);
-        return;
-      }
       const nextHoveredEndpoint: 0 | 1 | null = distanceToStart <= hitRadius ? 0 : distanceToEnd <= hitRadius ? 1 : null;
       const nextHoverLine = nextHoveredEndpoint === null && pointToSegmentDistance(imgCol, imgRow, p0.col, p0.row, p1.col, p1.row) <= hitRadius;
-      setHoveredProfileEndpoint(nextHoveredEndpoint);
-      setIsHoveringProfileLine(nextHoverLine);
+      if (nextHoveredEndpoint !== hoveredProfileEndpoint) setHoveredProfileEndpoint(nextHoveredEndpoint);
+      if (nextHoverLine !== isHoveringProfileLine) setIsHoveringProfileLine(nextHoverLine);
     } else {
       if (hoveredProfileEndpoint !== null) setHoveredProfileEndpoint(null);
       if (isHoveringProfileLine) setIsHoveringProfileLine(false);
     }
 
-    // ROI resize drag: the edge moves by as much as the pointer moved since
-    // the press (Shift keeps a rectangle's aspect ratio).
-    if ((isDraggingResize || isDraggingResizeInner) && selectedRoi && roiResizeStartRef.current) {
-      const { imgCol, imgRow } = screenToImg(e, idx);
-      const shape = selectedRoi.shape || "circle";
-      const size = resizeDetectorFromPointer({
-        mode: (shape === "rectangle" ? "rect" : shape) as DetectorRoiMode,
-        centerRow: selectedRoi.row,
-        centerCol: selectedRoi.col,
-        pointerRow: imgRow,
-        pointerCol: imgCol,
-        start: roiResizeStartRef.current,
-        resizeInner: isDraggingResizeInner,
-        preserveAspect: e.shiftKey,
-      });
-      if (size?.radiusInner !== undefined) updateSelectedRoi({ radius_inner: Math.round(size.radiusInner) });
-      else if (size?.radius !== undefined) updateSelectedRoi({ radius: Math.round(size.radius) });
-      else if (size?.width !== undefined && size.height !== undefined) updateSelectedRoi({ width: Math.round(size.width), height: Math.round(size.height) });
-      return;
-    }
-    // ROI drag (move center)
-    if (isDraggingROI) {
-      updateROI(e, idx);
-      return;
-    }
     // Lens edge hover detection
     if (showLens && !isGallery && canvas) {
       const rect = canvas.getBoundingClientRect();
       const cssX = e.clientX - rect.left;
       const cssY = e.clientY - rect.top;
       const { x: lensX, y: lensY } = lensInsetOrigin(lensAnchor, canvasH, lensDisplaySize);
-      setIsHoveringLensEdge(lensInsetHit(cssX, cssY, lensX, lensY, lensDisplaySize) === "edge");
-    } else {
+      const nextEdge = lensInsetHit(cssX, cssY, lensX, lensY, lensDisplaySize) === "edge";
+      if (nextEdge !== isHoveringLensEdge) setIsHoveringLensEdge(nextEdge);
+    } else if (isHoveringLensEdge) {
       setIsHoveringLensEdge(false);
     }
     if (overlayEditMode && !isDraggingPan) {
       const { imgCol, imgRow } = screenToImg(e, idx);
-      const hitRadius = 10 / Math.max(0.01, displayScale * getZoomState(idx).zoom);
+      const hitRadius = 10 / Math.max(0.01, displayScale * getImmediateZoomState(idx).zoom);
       const hit = panelOverlayHit(panelOverlays?.[idx], imgRow, imgCol, width, height, hitRadius);
-      setIsHoveringOverlay(Boolean(hit));
+      const nextHit = Boolean(hit);
+      if (nextHit !== isHoveringOverlay) setIsHoveringOverlay(nextHit);
       return;
     } else if (isHoveringOverlay) {
       setIsHoveringOverlay(false);
@@ -6477,8 +7185,10 @@ function Show2D() {
     // Hover detection for resize handles (show cursor on any ROI edge)
     if (roiActive && !isDraggingPan) {
       const { imgCol, imgRow } = screenToImg(e, idx);
-      setIsHoveringResizeInner(isNearResizeHandleInner(imgCol, imgRow));
-      setIsHoveringResize(isNearAnyEdge(imgCol, imgRow));
+      const nextInner = isNearResizeHandleInner(imgCol, imgRow);
+      const nextOuter = isNearAnyEdge(imgCol, imgRow);
+      if (nextInner !== isHoveringResizeInner) setIsHoveringResizeInner(nextInner);
+      if (nextOuter !== isHoveringResize) setIsHoveringResize(nextOuter);
     }
   };
 
@@ -6504,37 +7214,51 @@ function Show2D() {
       lensResizeStartRef.current = null;
       return;
     }
-    if (draggingProfileEndpoint !== null || isDraggingProfileLine) {
+    if (draggingProfileEndpointRef.current !== null || isDraggingProfileLineRef.current) {
+      profileDragCoalescerRef.current!.flushAndCommit((pts) => {
+        setProfilePoints(pts);
+      });
+      liveProfileDraftRef.current = null;
+      draggingProfileEndpointRef.current = null;
+      isDraggingProfileLineRef.current = false;
       setDraggingProfileEndpoint(null);
       setIsDraggingProfileLine(false);
       profileDragStartRef.current = null;
       clickStartRef.current = null;
+      roiDragModeRef.current = null;
+      liveRoiListDraftRef.current = null;
       setIsDraggingROI(false);
       setIsDraggingResize(false);
       setIsDraggingResizeInner(false);
+      panDragActiveRef.current = null;
+      panStartRef.current = null;
       setIsDraggingPan(false);
-      setPanStart(null);
       setPanningIdx(null);
       setHoveredProfileEndpoint(null);
       setIsHoveringProfileLine(false);
       return;
+    }
+    if (roiDragModeRef.current) {
+      roiDragCoalescerRef.current!.flushAndCommit((nextList) => {
+        setRoiList(nextList);
+      });
+      roiDragModeRef.current = null;
+      roiDragTargetIdxRef.current = -1;
+      liveRoiListDraftRef.current = null;
     }
     // Detect click (vs drag) for profile mode
     if (profileActive && clickStartRef.current) {
       const dx = e.clientX - clickStartRef.current.x;
       const dy = e.clientY - clickStartRef.current.y;
       if (Math.sqrt(dx * dx + dy * dy) < 3) {
-        // A click, not a drag: place a profile point
-        if (canvasRefs.current[idx] && rawDataRef.current) {
+        if (canvasRefs.current[domPanelIdx(idx)] && rawDataRef.current) {
           const { imgCol, imgRow } = screenToImg(e, idx);
           if (imgCol >= 0 && imgCol < width && imgRow >= 0 && imgRow < height) {
             const point = { row: imgRow, col: imgCol };
             if (profilePoints.length === 0 || profilePoints.length === 2) {
-              // Start new line
               setProfilePoints([point]);
               setProfileDataAll([]);
             } else {
-              // Complete the line
               setProfilePoints([profilePoints[0], point]);
             }
           }
@@ -6546,7 +7270,7 @@ function Show2D() {
       const dx = e.clientX - clickStartRef.current.x;
       const dy = e.clientY - clickStartRef.current.y;
       if (Math.sqrt(dx * dx + dy * dy) < 3) {
-        if (canvasRefs.current[idx]) {
+        if (canvasRefs.current[domPanelIdx(idx)]) {
           const { imgCol, imgRow } = screenToImg(e, idx);
           if (imgCol >= 0 && imgCol < width && imgRow >= 0 && imgRow < height) {
             const point = { row: imgRow, col: imgCol };
@@ -6560,22 +7284,35 @@ function Show2D() {
       }
     }
     clickStartRef.current = null;
-    if (isDraggingPan) persistZoomState(getZoomState(idx));
+    if (panDragActiveRef.current) {
+      if (panRenderRafRef.current) {
+        window.cancelAnimationFrame(panRenderRafRef.current);
+        panRenderRafRef.current = 0;
+        paintImmediateViewRef.current(idx);
+      }
+      if (panDragActiveRef.current.dirty) {
+        syncMirrorZoomToReact(idx);
+        persistZoomState(getImmediateZoomState(idx));
+      }
+    }
+    draggingProfileEndpointRef.current = null;
+    isDraggingProfileLineRef.current = false;
     setDraggingProfileEndpoint(null);
     setIsDraggingProfileLine(false);
     profileDragStartRef.current = null;
     setIsDraggingROI(false);
     setIsDraggingResize(false);
     setIsDraggingResizeInner(false);
+    panDragActiveRef.current = null;
+    panStartRef.current = null;
     setIsDraggingPan(false);
-    setPanStart(null);
     setPanningIdx(null);
     setHoveredProfileEndpoint(null);
     setIsHoveringProfileLine(false);
   };
 
   const handleMouseLeave = (idx: number) => {
-    setCursorInfo(null);
+    hideCursorBadge(idx);
     insetHoverKeyRef.current = "";
     setInsetHoverInfo(null);
     overlayDragRef.current = null;
@@ -6586,7 +7323,16 @@ function Show2D() {
       insetDragDraftRef.current.delete(idx);
       scheduleInsetDragPaint();
     }
-    // Keep lensPos: the lens stays at its last position while the toggle is on
+    if (profileDragCoalescerRef.current?.hasPending()) {
+      profileDragCoalescerRef.current.flushAndCommit((pts) => setProfilePoints(pts));
+    }
+    liveProfileDraftRef.current = null;
+    if (roiDragCoalescerRef.current?.hasPending()) {
+      roiDragCoalescerRef.current.flushAndCommit((nextList) => setRoiList(nextList));
+    }
+    roiDragModeRef.current = null;
+    roiDragTargetIdxRef.current = -1;
+    liveRoiListDraftRef.current = null;
     setIsDraggingLens(false);
     setIsResizingLens(false);
     lensDragStartRef.current = null;
@@ -6595,6 +7341,8 @@ function Show2D() {
     setIsDraggingROI(false);
     setIsDraggingResize(false);
     setIsDraggingResizeInner(false);
+    draggingProfileEndpointRef.current = null;
+    isDraggingProfileLineRef.current = false;
     setDraggingProfileEndpoint(null);
     setIsDraggingProfileLine(false);
     setHoveredProfileEndpoint(null);
@@ -6602,15 +7350,24 @@ function Show2D() {
     profileDragStartRef.current = null;
     setIsHoveringResize(false);
     setIsHoveringResizeInner(false);
-    if (panningIdx === idx) {
-      persistZoomState(getZoomState(idx));
+    if (panningIdx === idx || panDragActiveRef.current?.idx === idx) {
+      if (panRenderRafRef.current) {
+        window.cancelAnimationFrame(panRenderRafRef.current);
+        panRenderRafRef.current = 0;
+        paintImmediateViewRef.current(idx);
+      }
+      if (panDragActiveRef.current?.dirty) {
+        syncMirrorZoomToReact(idx);
+        persistZoomState(getImmediateZoomState(idx));
+      }
+      panDragActiveRef.current = null;
+      panStartRef.current = null;
       setIsDraggingPan(false);
-      setPanStart(null);
       setPanningIdx(null);
     }
   };
   const clearTransientHoverInspection = () => {
-    setCursorInfo(null);
+    hideCursorBadge();
     insetHoverKeyRef.current = "";
     setInsetHoverInfo(null);
     setIsHoveringOverlay(false);
@@ -6620,7 +7377,7 @@ function Show2D() {
     setIsHoveringProfileLine(false);
   };
   const handleRootMouseMoveCapture = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!cursorInfo && !insetHoverInfo && !isHoveringOverlay && !isHoveringResize && !isHoveringResizeInner && hoveredProfileEndpoint === null && !isHoveringProfileLine) return;
+    if (hoveredPanelIdxRef.current === null && !insetHoverInfo && !isHoveringOverlay && !isHoveringResize && !isHoveringResizeInner && hoveredProfileEndpoint === null && !isHoveringProfileLine) return;
     const target = e.target instanceof Element ? e.target : null;
     if (target?.closest("[data-show2d-image-panel], [data-show2d-fft-panel]")) return;
     clearTransientHoverInspection();
@@ -7020,6 +7777,45 @@ function Show2D() {
 
   // Resize Handlers
   // -------------------------------------------------------------------------
+  const applyResizeDomPreview = React.useCallback((previewSize: number | null) => {
+    if (previewSize === null) {
+      if (mainColumnBoxRef.current) mainColumnBoxRef.current.style.maxWidth = "";
+      if (galleryOuterBoxRef.current) galleryOuterBoxRef.current.style.maxWidth = "";
+      if (galleryGridBoxRef.current) galleryGridBoxRef.current.style.gridTemplateColumns = "";
+      if (singleFftPanelBoxRef.current) singleFftPanelBoxRef.current.style.maxWidth = "";
+      if (singleFftContainerRef.current) singleFftContainerRef.current.style.aspectRatio = "";
+      for (const el of imageContainerRefs.current) if (el) el.style.aspectRatio = "";
+      for (const el of fftContainerRefs.current) if (el) el.style.aspectRatio = "";
+      return;
+    }
+    const nextScale = previewSize / Math.max(1, width);
+    const nextW = Math.max(1, Math.round(width * nextScale));
+    const nextH = Math.max(1, Math.round(height * nextScale));
+    const layout = resolveGalleryGridLayout({
+      isGallery,
+      effectiveNcols,
+      canvasW: nextW,
+      panelGapPx,
+      galleryOuterBorderPx,
+      containerWidth: galleryHostStackRef.current?.clientWidth ?? galleryHostWidth,
+    });
+    if (mainColumnBoxRef.current) mainColumnBoxRef.current.style.maxWidth = `${layout.galleryGridWidth}px`;
+    if (isGallery) {
+      if (galleryOuterBoxRef.current) galleryOuterBoxRef.current.style.maxWidth = `${layout.galleryGridWidth}px`;
+      if (galleryGridBoxRef.current) galleryGridBoxRef.current.style.gridTemplateColumns = layout.galleryGridColumns;
+    } else if (singleFftPanelBoxRef.current) {
+      singleFftPanelBoxRef.current.style.maxWidth = `${nextW}px`;
+    }
+    const ratio = `${nextW} / ${nextH}`;
+    if (singleFftContainerRef.current) singleFftContainerRef.current.style.aspectRatio = ratio;
+    for (const el of imageContainerRefs.current) if (el) el.style.aspectRatio = ratio;
+    for (const el of fftContainerRefs.current) if (el) el.style.aspectRatio = ratio;
+  }, [width, height, isGallery, effectiveNcols, panelGapPx, galleryOuterBorderPx, galleryHostWidth]);
+
+  React.useLayoutEffect(() => {
+    applyResizeDomPreview(null);
+  }, [canvasSize, canvasW, canvasH, isGallery, applyResizeDomPreview]);
+
   // Pointer events, so a finger or a pen drags the grip as a mouse does (mouse events never arrive for a touch drag).
   const handleCanvasResizeStart = (e: React.PointerEvent) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -7043,22 +7839,26 @@ function Show2D() {
       if (!rafId) {
         rafId = requestAnimationFrame(() => {
           rafId = 0;
-          applyResizeViewAnchor(latestSize);
-          setCanvasSize(latestSize);
+          applyResizeDomPreview(latestSize);
         });
       }
     };
 
     const finishResize = () => {
       cancelAnimationFrame(rafId);
-      applyResizeViewAnchor(latestSize);
-      setCanvasSize(latestSize);
-      setPanelWidthPxTrait(Math.round(latestSize));
       document.removeEventListener("pointermove", handleMouseMove);
       document.removeEventListener("pointerup", finishResize);
       document.removeEventListener("pointercancel", finishResize);
       window.removeEventListener("blur", finishResize);
       canvasResizeCleanupRef.current = null;
+      if (latestSize === start.size) {
+        applyResizeDomPreview(null);
+        canvasResizeViewAnchorRef.current = null;
+        return;
+      }
+      applyResizeViewAnchor(latestSize);
+      setCanvasSize(latestSize);
+      setPanelWidthPxTrait(Math.round(latestSize));
       window.setTimeout(() => { canvasResizeViewAnchorRef.current = null; }, 0);
     };
 
@@ -7210,8 +8010,8 @@ function Show2D() {
   // Scientists inspect across galleries by moving the mouse, not by selecting
   // every panel first. Keep control state tied to selectedIdx, but let the
   // stats/readout strip follow the hovered panel while the cursor is over it.
-  const hoverStatsIdx = isGallery && cursorInfo && visibleImageIndices.includes(cursorInfo.idx)
-    ? cursorInfo.idx
+  const hoverStatsIdx = isGallery && hoveredPanelIdx !== null && visibleImageIndices.includes(hoveredPanelIdx)
+    ? hoveredPanelIdx
     : null;
   const statsIdx = isGallery ? (hoverStatsIdx ?? selectedIdx) : 0;
   const currentFrameStats = localPanelFrameStats.get(statsIdx);
@@ -7238,15 +8038,7 @@ function Show2D() {
   const isDraggingEditableDecoration = isDraggingOverlay || isDraggingAnnotation;
 
   // Calibrated cursor position - unit is whatever the user passed via sampling/units.
-  const calibratedUnit = pixelSize > 0 ? pixelUnit : "";
   const nativePixelSize = pixelSize > 0 ? pixelSize / Math.max(1, displayBin || 1) : 0;
-  const cursorValueSuffix = cursorInfo?.valueSource === "native"
-    ? " native"
-    : cursorInfo?.valueSource === "detail"
-      ? " detail"
-      : displayBin > 1
-        ? " preview"
-        : "";
 
   // "More" overflow menu: ROI, Denoise, Filter, Diff and the display toggles live here to keep the primary
   // toolbar uncrowded. moreActiveCount drives the badge + per-item accent so an
@@ -7353,7 +8145,11 @@ function Show2D() {
         setSelectedIdx(panel);
       }}
       onPointerMove={(event: React.PointerEvent<HTMLDivElement>) => {
-        if (event.currentTarget.hasPointerCapture(event.pointerId)) setFrequencyDraft(ringValueAt(event, panel));
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          const val = ringValueAt(event, panel);
+          setFrequencyDraft(val);
+          triggerFrequencyGpuPreview(panel, val, undefined);
+        }
       }}
       onPointerUp={(event: React.PointerEvent<HTMLDivElement>) => {
         event.stopPropagation();
@@ -7597,6 +8393,7 @@ function Show2D() {
       {!folderWaiting && (canRenderLive || !hasSavedStaticFallback) && (
       <>
       <Stack
+        ref={galleryHostStackRef}
         direction="row"
         spacing={`${SPACING.LG}px`}
         alignItems="flex-start"
@@ -7616,7 +8413,7 @@ function Show2D() {
         }}
       >
         {/* Main panel */}
-        <Box sx={{ width: "100%", maxWidth: galleryGridWidth, boxSizing: "border-box" }}>
+        <Box ref={mainColumnBoxRef} sx={{ width: "100%", maxWidth: galleryGridWidth, minWidth: 0, boxSizing: "border-box" }}>
           {/* Title row */}
           {(showTitle || showControls) && <Typography variant="caption" sx={{ ...typography.label, color: themeColors.accent, mb: `${SPACING.XS}px`, display: "block", minHeight: 16, lineHeight: "16px", overflow: "visible" }}>
             {showTitle && <>{title || (isGallery ? "Gallery" : "Image")}</>}
@@ -7874,11 +8671,11 @@ function Show2D() {
                   checked={showLens}
                   onChange={() => {
                     if (!showLens) {
+                      lensPosRef.current = { row: Math.floor(height / 2), col: Math.floor(width / 2) };
                       setShowLens(true);
-                      setLensPos({ row: Math.floor(height / 2), col: Math.floor(width / 2) });
                     } else {
+                      lensPosRef.current = null;
                       setShowLens(false);
-                      setLensPos(null);
                     }
                   }}
                   slotProps={{ input: { "aria-label": "Magnifier lens" } }} size="small"
@@ -8393,7 +9190,7 @@ function Show2D() {
             </Box>
           ) : isGallery ? (
             /* Gallery mode */
-            <Box sx={{
+            <Box ref={galleryOuterBoxRef} sx={{
               position: "relative",
               maxWidth: galleryGridWidth,
               width: "100%",
@@ -8401,7 +9198,7 @@ function Show2D() {
               p: galleryOuterBorderPx > 0 ? `${galleryOuterBorderPx}px` : 0,
               bgcolor: galleryOuterBorderPx > 0 ? galleryOuterBorderColor : "transparent",
             }}>
-            <Box sx={{
+            <Box ref={galleryGridBoxRef} sx={{
               display: "grid",
               gridTemplateColumns: galleryGridColumns,
               gap: `${panelGapPx}px`,
@@ -8535,14 +9332,13 @@ function Show2D() {
                       width={Math.round(canvasW * DPR)} height={Math.round(canvasH * DPR)}
                       style={responsiveOverlayStyle}
                     />
-                    {panelChromeVisible && cursorInfo && cursorInfo.idx === i && !imageResizePending(i) && (
-                      /* Show4DSTEM readout spec; top-right, dropped 25px below the star button row */
-                      <Box sx={{ position: "absolute", top: 28, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right", zIndex: 2 }}>
-                        <Typography sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}>
-                          ({cursorInfo.row}, {cursorInfo.col}){nativePixelSize > 0 ? ` = (${(cursorInfo.row * nativePixelSize).toFixed(1)}, ${(cursorInfo.col * nativePixelSize).toFixed(1)} ${pixelUnit})` : ""} {cursorInfo.rgb ? `(${cursorInfo.rgb[0].toFixed(2)}, ${cursorInfo.rgb[1].toFixed(2)}, ${cursorInfo.rgb[2].toFixed(2)})` : `${formatNumber(cursorInfo.value)}${cursorValueSuffix}`}
-                        </Typography>
-                      </Box>
-                    )}
+                    <Box
+                      ref={(el: HTMLDivElement | null) => { cursorBoxRefs.current[i] = el; }}
+                      style={{ display: "none" }}
+                      sx={{ position: "absolute", top: 28, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right", zIndex: 2 }}
+                    >
+                      <Typography ref={(el) => { cursorTextRefs.current[i] = el; }} sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }} />
+                    </Box>
                     {renderInsetHoverReadout(i)}
                     {renderPanelAnnotations(i)}
                     {showPanelTitles !== false && (
@@ -8892,6 +9688,13 @@ function Show2D() {
                 style={responsiveCanvasStyle}
               />
               <canvas
+                data-show2d-gpu-canvas={0}
+                ref={(el) => { gpuPanelCanvasRefs.current[0] = el; }}
+                width={canvasW} height={canvasH}
+                style={{ ...responsiveCanvasStyle, opacity: 0, pointerEvents: "none" }}
+                aria-hidden="true"
+              />
+              <canvas
                 ref={(el) => { overlayRefs.current[0] = el; }}
                 width={Math.round(canvasW * DPR)} height={Math.round(canvasH * DPR)}
                 style={responsiveOverlayStyle}
@@ -8901,14 +9704,13 @@ function Show2D() {
                 width={Math.round(canvasW * DPR)} height={Math.round(canvasH * DPR)}
                 style={responsiveOverlayStyle}
               />
-              {panelChromeVisible && cursorInfo && !imageResizePending(0) && (
-                /* Show4DSTEM readout spec verbatim (single-image mode has no star button) */
-                <Box sx={{ position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}>
-                  <Typography sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}>
-                    ({cursorInfo.row}, {cursorInfo.col}){nativePixelSize > 0 ? ` = (${(cursorInfo.row * nativePixelSize).toFixed(1)}, ${(cursorInfo.col * nativePixelSize).toFixed(1)} ${calibratedUnit})` : ""} {cursorInfo.rgb ? `(${cursorInfo.rgb[0].toFixed(2)}, ${cursorInfo.rgb[1].toFixed(2)}, ${cursorInfo.rgb[2].toFixed(2)})` : `${formatNumber(cursorInfo.value)}${cursorValueSuffix}`}
-                  </Typography>
-                </Box>
-              )}
+              <Box
+                ref={(el: HTMLDivElement | null) => { cursorBoxRefs.current[0] = el; }}
+                style={{ display: "none" }}
+                sx={{ position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}
+              >
+                <Typography ref={(el) => { cursorTextRefs.current[0] = el; }} sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }} />
+              </Box>
               {renderInsetHoverReadout(0)}
               {renderPanelAnnotations(0)}
               {renderPanelFrameControls(0)}
@@ -9051,9 +9853,13 @@ function Show2D() {
                         </Box>
                       </Box>
                     )}
-                    {selectedView.zoom !== 1 && (
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.accent, fontWeight: "bold" }}>{selectedView.zoom.toFixed(1)}x</Typography>
-                    )}
+                    <Typography
+                      ref={(el) => { zoomBadgeDomRef.current = el; }}
+                      style={{ display: selectedView.zoom !== 1 ? "inline" : "none" }}
+                      sx={{ ...typography.label, fontSize: 10, color: themeColors.accent, fontWeight: "bold" }}
+                    >
+                      {selectedView.zoom.toFixed(1)}x
+                    </Typography>
                   </Box>
                   {/* Lens row (toggle-gated): magnifier strength + window size on
                       their own line so Row 2 stays clean, mirroring the denoise row. */}
@@ -9113,17 +9919,17 @@ function Show2D() {
                         <>
                           <Box sx={controlPairSx}>
                             <Typography sx={{ ...compactLabelSx, minWidth: 84, display: "inline-block" }}>Center {frequencyValueLabel(frequencyUiKnobs.center)}</Typography>
-                            <Slider value={frequencyUiKnobs.center} min={0} max={1} step={0.005} onChange={(_, value) => setFrequencyDraft(value as number)} onChangeCommitted={(_, value) => { setFrequencyFilterCenter(value as number); mirrorFrequencyKnobEdit("center", value as number); setFrequencyDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Band-pass center as fraction of Nyquist" />
+                            <Slider value={frequencyUiKnobs.center} min={0} max={1} step={0.005} onChange={(_, value) => { const val = value as number; setFrequencyDraft(val); triggerFrequencyGpuPreview(selectedIdx, val, undefined); }} onChangeCommitted={(_, value) => { setFrequencyFilterCenter(value as number); mirrorFrequencyKnobEdit("center", value as number); setFrequencyDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Band-pass center as fraction of Nyquist" />
                           </Box>
                           <Box sx={controlPairSx}>
                             <Typography sx={{ ...compactLabelSx, minWidth: 80, display: "inline-block" }}>Width {frequencyValueLabel(frequencyUiKnobs.width)}</Typography>
-                            <Slider value={frequencyUiKnobs.width} min={0.01} max={1} step={0.005} onChange={(_, value) => { setFrequencyFilterWidth(value as number); mirrorFrequencyKnobEdit("width", value as number); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Band-pass width as fraction of Nyquist" />
+                            <Slider value={frequencyUiKnobs.width} min={0.01} max={1} step={0.005} onChange={(_, value) => { const val = value as number; setFrequencyWidthDraft(val); triggerFrequencyGpuPreview(selectedIdx, undefined, val); }} onChangeCommitted={(_, value) => { setFrequencyFilterWidth(value as number); mirrorFrequencyKnobEdit("width", value as number); setFrequencyWidthDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Band-pass width as fraction of Nyquist" />
                           </Box>
                         </>
                       ) : (
                         <Box sx={controlPairSx}>
                           <Typography sx={{ ...compactLabelSx, minWidth: 84, display: "inline-block" }}>Cutoff {frequencyValueLabel(frequencyUiKnobs.cutoff)}</Typography>
-                          <Slider value={frequencyUiKnobs.cutoff} min={0} max={1} step={0.005} disabled={!frequencyFilterActive(frequencyUiKnobs.mode)} onChange={(_, value) => setFrequencyDraft(value as number)} onChangeCommitted={(_, value) => { setFrequencyFilterCutoff(value as number); mirrorFrequencyKnobEdit("cutoff", value as number); setFrequencyDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Frequency cutoff as fraction of Nyquist" />
+                          <Slider value={frequencyUiKnobs.cutoff} min={0} max={1} step={0.005} disabled={!frequencyFilterActive(frequencyUiKnobs.mode)} onChange={(_, value) => { const val = value as number; setFrequencyDraft(val); triggerFrequencyGpuPreview(selectedIdx, val, undefined); }} onChangeCommitted={(_, value) => { setFrequencyFilterCutoff(value as number); mirrorFrequencyKnobEdit("cutoff", value as number); setFrequencyDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Frequency cutoff as fraction of Nyquist" />
                         </Box>
                       )}
                     </Box>
@@ -9373,7 +10179,7 @@ function Show2D() {
 
         {/* FFT Panel - canvas + stats (single mode only) */}
         {showFft && !isGallery && (
-          <Box sx={{ ...responsivePanelWidthSx }}>
+          <Box ref={singleFftPanelBoxRef} sx={{ ...responsivePanelWidthSx }}>
             {/* Spacer: matches the main panel title row height for canvas alignment */}
             <Box sx={{ mb: `${SPACING.XS}px`, height: 16, "@media (max-width: 700px)": { display: "none" } }} />
             {/* Controls row: matches the main panel controls row height */}
@@ -9402,7 +10208,20 @@ function Show2D() {
               onTouchEnd={(e) => handleFftTouchEnd(e, -1)}
               onTouchCancel={(e) => handleFftTouchEnd(e, -1)}
             >
-              <canvas data-quantem-scientific-output="show2d-fft-0" ref={fftCanvasRef} width={canvasW} height={canvasH} style={responsiveCanvasStyle} />
+              <canvas
+                data-quantem-scientific-output="show2d-fft-0"
+                ref={fftCanvasRef}
+                width={canvasW}
+                height={canvasH}
+                style={{ ...responsiveCanvasStyle, opacity: fftGpuActive ? 0 : 1 }}
+              />
+              <canvas
+                data-quantem-fft-webgpu={fftGpuActive ? "true" : "false"}
+                ref={fftGpuCanvasRef}
+                width={canvasW}
+                height={canvasH}
+                style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none", opacity: fftGpuActive ? 1 : 0 }}
+              />
               <canvas ref={fftOverlayRef} width={Math.round(canvasW * DPR)} height={Math.round(canvasH * DPR)} style={responsiveOverlayStyle} />
               {frequencyRingOverlayForPanel(0)}
               <Box
@@ -9459,7 +10278,7 @@ function Show2D() {
                   {formatFftQualityLabel(fftQuality)}
                 </Box>
               )}
-              {fftComputing && !fftOffscreenRef.current && (
+              {fftComputing && !fftOffscreenRef.current && !fftGpuActive && (
                 <Box sx={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", bgcolor: "rgba(0,0,0,0.6)", pointerEvents: "none" }}>
                   <Typography sx={{ fontSize: 11, color: "#aaa", fontFamily: "monospace", "@keyframes pulse": { "0%,100%": { opacity: 0.4 }, "50%": { opacity: 1 } }, animation: "pulse 1.2s ease-in-out infinite" }}>
                     {fftProgress || "Computing FFT…"}
@@ -9525,8 +10344,22 @@ function Show2D() {
                 </Box>
                 {/* Right: FFT Histogram */}
                 <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end", justifyContent: "center" }}>
-                  {fftHistogramData && (
-                    <Histogram data={fftHistogramData} pinBinsToRange vminPct={fftVminPct} vmaxPct={fftVmaxPct} onRangeChange={(min, max) => { setFftVminPct(min); setFftVmaxPct(max); }} width={110} height={58} theme={themeInfo.theme === "dark" ? "dark" : "light"} dataMin={fftDataRange.min} dataMax={fftDataRange.max} />
+                  {(fftHistogramBins || fftHistogramData) && (
+                    <Histogram
+                      bins={fftHistogramBins}
+                      data={fftHistogramData}
+                      pinBinsToRange
+                      vminPct={fftVminPct}
+                      vmaxPct={fftVmaxPct}
+                      onRangePreview={fftGpuActive ? handleFftHistogramPreview : undefined}
+                      onRangeCommit={(min, max) => { fftContrastPreviewRef.current = null; setFftVminPct(min); setFftVmaxPct(max); }}
+                      onRangeChange={(min, max) => { fftContrastPreviewRef.current = null; setFftVminPct(min); setFftVmaxPct(max); }}
+                      width={110}
+                      height={58}
+                      theme={themeInfo.theme === "dark" ? "dark" : "light"}
+                      dataMin={fftDataRange.min}
+                      dataMax={fftDataRange.max}
+                    />
                   )}
                 </Box>
               </Box>

@@ -26,6 +26,7 @@ interface VolumeRenderParams {
   obliqueEndRow?: number;
   rowShiftPxPerSlice?: number; // display-only alignment through the slices
   colShiftPxPerSlice?: number;
+  logScale?: boolean;
   vmin: number;  // 0..1 normalized (maps to texture's [0,1] range)
   vmax: number;  // 0..1 normalized
 }
@@ -180,7 +181,7 @@ function orthographic(left: number, right: number, bottom: number, top: number, 
 // WGSL Ray-Casting Shader
 // ============================================================================
 
-const VOLUME_SHADER = /* wgsl */`
+export const VOLUME_SHADER = /* wgsl */`
 struct Uniforms {
   invViewProj: mat4x4<f32>,
   cameraPos: vec3<f32>,
@@ -206,7 +207,12 @@ struct Uniforms {
   obliqueDirY: f32,
   rowShift: f32,
   colShift: f32,
-  _pad2: vec2<f32>,
+  logScale: u32,
+  dataMin: f32,
+  dataMax: f32,
+  _pad2: f32,
+  _pad3: f32,
+  _pad4: f32,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -280,7 +286,35 @@ fn intersectObliquePlane(origin: vec3<f32>, dir: vec3<f32>,
   return t;
 }
 
-fn applyWindow(value: f32) -> f32 {
+fn log1p_pos(x: f32) -> f32 {
+  let u_val = 1.0 + x;
+  if (u_val == 1.0) { return x; }
+  return log(u_val) * (x / (u_val - 1.0));
+}
+
+fn signedLog1p(v: f32) -> f32 {
+  if (v >= 0.0) { return log1p_pos(v); }
+  return -log1p_pos(-v);
+}
+
+fn applyWindow(texVal: f32) -> f32 {
+  var value = texVal;
+  if (u.logScale == 1u) {
+    if (u.dataMax <= u.dataMin) {
+      value = 0.5;
+    } else {
+      let raw = u.dataMin + texVal * (u.dataMax - u.dataMin);
+      let logVal = signedLog1p(raw);
+      let logMin = signedLog1p(u.dataMin);
+      let logMax = signedLog1p(u.dataMax);
+      let logSpan = logMax - logMin;
+      if (logSpan <= 0.0) {
+        value = 0.5;
+      } else {
+        value = clamp((logVal - logMin) / logSpan, 0.0, 1.0);
+      }
+    }
+  }
   let denom = max(u.vmax - u.vmin, 1e-6);
   return clamp((value - u.vmin) / denom, 0.0, 1.0);
 }
@@ -429,10 +463,15 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 // 172     obliqueDirY        f32                 4
 // 176     rowShift           f32                 4
 // 180     colShift           f32                 4
-// 184     _pad2              vec2<f32>           8
-// total: 192 bytes (must be multiple of 16)
+// 184     logScale           u32                 4
+// 188     dataMin            f32                 4
+// 192     dataMax            f32                 4
+// 196     _pad2              f32                 4
+// 200     _pad3              f32                 4
+// 204     _pad4              f32                 4
+// total: 208 bytes (must be multiple of 16)
 
-const UNIFORM_BUFFER_SIZE = 192;
+const UNIFORM_BUFFER_SIZE = 208;
 
 // ============================================================================
 // VolumeRenderer class
@@ -467,6 +506,12 @@ export class VolumeRenderer {
   private framesDrawn = 0;
   private settleTimer = 0;
   private saidCapped = false;
+  private volumeMin = 0;
+  private volumeMax = 1;
+  private uniformData = new ArrayBuffer(UNIFORM_BUFFER_SIZE);
+  private uniformF32 = new Float32Array(this.uniformData);
+  private uniformU32 = new Uint32Array(this.uniformData);
+  private colormapRgba = new Uint8Array(256 * 4);
 
   static isSupported(): boolean {
     return typeof navigator !== "undefined" && !!navigator.gpu;
@@ -579,6 +624,8 @@ export class VolumeRenderer {
     }
     const flat = !Number.isFinite(min) || !Number.isFinite(max) || min === max;
     const invRange = flat ? 0 : 255 / (max - min);
+    this.volumeMin = Number.isFinite(min) ? min : 0;
+    this.volumeMax = flat ? this.volumeMin : max;
 
     // Compute aspect ratio (longest axis = 1.0)
     const maxDim = Math.max(numCols, numRows, numSlices);
@@ -624,7 +671,7 @@ export class VolumeRenderer {
   uploadColormap(lut: Uint8Array): void {
     if (this.deviceLost) return;
     // WebGPU has no RGB8 texture format, so widen each 3-byte LUT entry to RGBA.
-    const rgba = new Uint8Array(256 * 4);
+    const rgba = this.colormapRgba;
     for (let i = 0; i < 256; i++) {
       rgba[i * 4 + 0] = lut[i * 3 + 0];
       rgba[i * 4 + 1] = lut[i * 3 + 1];
@@ -632,21 +679,12 @@ export class VolumeRenderer {
       rgba[i * 4 + 3] = 255;
     }
 
-    this.colormapTexture.destroy();
-    this.colormapTexture = this.device.createTexture({
-      dimension: "2d",
-      size: [256, 1],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
     this.device.queue.writeTexture(
       { texture: this.colormapTexture },
       rgba,
       { bytesPerRow: 256 * 4 },
       { width: 256, height: 1 },
     );
-
-    this.rebuildBindGroup();
   }
 
   /**
@@ -766,9 +804,9 @@ export class VolumeRenderer {
     const maxDim = Math.max(params.numCols, params.numRows, params.numSlices);
     const numSteps = draft?.numSteps ?? Math.min(512, Math.max(128, maxDim * 2));
 
-    const uniformData = new ArrayBuffer(UNIFORM_BUFFER_SIZE);
-    const f32 = new Float32Array(uniformData);
-    const u32 = new Uint32Array(uniformData);
+    const uniformData = this.uniformData;
+    const f32 = this.uniformF32;
+    const u32 = this.uniformU32;
 
     // invViewProj: mat4x4 at offset 0 (16 floats)
     f32.set(invViewProj, 0);
@@ -840,8 +878,12 @@ export class VolumeRenderer {
     f32[43] = dirY;
     f32[44] = Number.isFinite(params.rowShiftPxPerSlice ?? 0) ? (params.rowShiftPxPerSlice ?? 0) : 0;
     f32[45] = Number.isFinite(params.colShiftPxPerSlice ?? 0) ? (params.colShiftPxPerSlice ?? 0) : 0;
-    f32[46] = 0;
-    f32[47] = 0;
+    u32[46] = params.logScale ? 1 : 0;
+    f32[47] = this.volumeMin;
+    f32[48] = this.volumeMax;
+    f32[49] = 0;
+    f32[50] = 0;
+    f32[51] = 0;
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, uniformData);
 
