@@ -32,7 +32,13 @@ if module_installed("quantem.gpu"):
     from quantem.gpu.device import release_cached_memory as gpu_release_cached_memory
     from quantem.gpu.device import runtime_notice as gpu_runtime_notice
     from quantem.gpu.dpc import run as gpu_dpc_run
-    from quantem.gpu.drift.series import moved as gpu_moved
+    def gpu_moved(image, shift_px):
+        rows, cols = image.shape
+        q_row = torch.fft.fftfreq(rows, device=image.device, dtype=torch.float64)
+        q_col = torch.fft.fftfreq(cols, device=image.device, dtype=torch.float64)
+        exp_r = torch.exp(-2j * torch.pi * q_row * float(shift_px[0]))
+        exp_c = torch.exp(-2j * torch.pi * q_col * float(shift_px[1]))
+        return torch.fft.ifft2(torch.fft.fft2(image.double()) * (exp_r[:, None] * exp_c[None, :])).real.float()
     from quantem.gpu.io import Dataset4dstem
 else:
     DirectPtycho = gpu_io = prepare = gpu_disk_edge_radius = gpu_bright_field_disk = gpu_release_cached_memory = None

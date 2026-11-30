@@ -18,7 +18,7 @@ class LiveRecording:
 
     def add(self, counts, scan_shape, series: str):
         """Encode one complete scan of ``counts`` (n, det_row, det_col) on the GPU and keep it."""
-        from quantem.gpu.streaming import LiveEncoder
+        from live4d.streaming import LiveEncoder
 
         encoder = LiveEncoder(scan_shape, counts.shape[1:], metadata={"series": series})
         with self.lock:
