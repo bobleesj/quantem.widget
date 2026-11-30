@@ -144,7 +144,7 @@ fn range_steps(stride: u32) -> u32 { return min(params.count / stride + 1u, RANG
 `;
 
 // The full-screen triangle vertex stage and packed-RGB unpack of the direct colormap shaders.
-const FULLSCREEN_VERTEX_WGSL = /* wgsl */ `struct VSOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+export const FULLSCREEN_VERTEX_WGSL = /* wgsl */ `struct VSOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 
 @vertex fn vs(@builtin(vertex_index) vi: u32) -> VSOut {
   var out: VSOut;

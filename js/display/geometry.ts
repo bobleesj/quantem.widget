@@ -456,10 +456,44 @@ fn main() {
 // rebuilding the pipeline each time recompiles the shader.
 const kernelPipelines = new WeakMap<GPUDevice, Map<string, GPUComputePipeline>>();
 
+type KernelWorkspace = {
+  inFlight: boolean;
+  sourceBuffer: GPUBuffer | null;
+  sourceCapacity: number;
+  outputBuffer: GPUBuffer | null;
+  outputCapacity: number;
+  paramsBuffer: GPUBuffer | null;
+  paramsCapacity: number;
+  readBuffer: GPUBuffer | null;
+  readCapacity: number;
+};
+
+const kernelWorkspaces = new WeakMap<GPUDevice, KernelWorkspace>();
+
+function getKernelWorkspace(device: GPUDevice): KernelWorkspace {
+  let ws = kernelWorkspaces.get(device);
+  if (!ws) {
+    ws = {
+      inFlight: false,
+      sourceBuffer: null,
+      sourceCapacity: 0,
+      outputBuffer: null,
+      outputCapacity: 0,
+      paramsBuffer: null,
+      paramsCapacity: 0,
+      readBuffer: null,
+      readCapacity: 0,
+    };
+    kernelWorkspaces.set(device, ws);
+  }
+  return ws;
+}
+
 /**
  * Run a one-input compute kernel and read back its float32 output: upload
  * `source` and `params`, dispatch `shader` once, copy the output to a mappable
- * buffer. Every buffer is destroyed before returning, so callers own nothing.
+ * buffer. Reuses persistent device buffers when idle so continuous drags avoid
+ * per-event buffer allocation.
  */
 async function runFloatKernel(
   operation: string,
@@ -470,54 +504,87 @@ async function runFloatKernel(
   dispatch: [number, number, number?],
 ): Promise<Float32Array> {
   const device = await requireHardwareGPUDevice(operation);
-  const sourceBuffer = device.createBuffer({
-    size: source.byteLength,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  const outputBuffer = device.createBuffer({
-    size: outputCount * 4,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-  });
-  const paramsBuffer = device.createBuffer({
-    size: params.byteLength,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-  const readBuffer = device.createBuffer({
-    size: outputCount * 4,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
-  device.queue.writeBuffer(sourceBuffer, 0, source.buffer as ArrayBuffer, source.byteOffset, source.byteLength);
-  device.queue.writeBuffer(paramsBuffer, 0, params);
-  let pipelines = kernelPipelines.get(device);
-  if (!pipelines) kernelPipelines.set(device, pipelines = new Map());
-  let pipeline = pipelines.get(shader);
-  if (!pipeline) {
-    pipeline = computePipeline(device, shader);
-    pipelines.set(shader, pipeline);
+  const outputBytes = Math.max(4, outputCount * 4);
+  const ws = getKernelWorkspace(device);
+  const reuse = !ws.inFlight;
+
+  let sourceBuffer: GPUBuffer;
+  let outputBuffer: GPUBuffer;
+  let paramsBuffer: GPUBuffer;
+  let readBuffer: GPUBuffer;
+  if (reuse) {
+    ws.inFlight = true;
+    if (!ws.sourceBuffer || ws.sourceCapacity < source.byteLength) {
+      ws.sourceBuffer?.destroy();
+      ws.sourceCapacity = Math.max(source.byteLength, 256);
+      ws.sourceBuffer = device.createBuffer({ size: ws.sourceCapacity, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    }
+    if (!ws.outputBuffer || ws.outputCapacity < outputBytes) {
+      ws.outputBuffer?.destroy();
+      ws.outputCapacity = Math.max(outputBytes, 256);
+      ws.outputBuffer = device.createBuffer({ size: ws.outputCapacity, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    }
+    if (!ws.paramsBuffer || ws.paramsCapacity < params.byteLength) {
+      ws.paramsBuffer?.destroy();
+      ws.paramsCapacity = Math.max(params.byteLength, 64);
+      ws.paramsBuffer = device.createBuffer({ size: ws.paramsCapacity, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    }
+    if (!ws.readBuffer || ws.readCapacity < outputBytes) {
+      ws.readBuffer?.destroy();
+      ws.readCapacity = Math.max(outputBytes, 256);
+      ws.readBuffer = device.createBuffer({ size: ws.readCapacity, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    }
+    sourceBuffer = ws.sourceBuffer;
+    outputBuffer = ws.outputBuffer;
+    paramsBuffer = ws.paramsBuffer;
+    readBuffer = ws.readBuffer;
+  } else {
+    sourceBuffer = device.createBuffer({ size: source.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    outputBuffer = device.createBuffer({ size: outputBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    paramsBuffer = device.createBuffer({ size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    readBuffer = device.createBuffer({ size: outputBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
   }
-  const bindGroup = device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries: [
-      { binding: 0, resource: { buffer: sourceBuffer } },
-      { binding: 1, resource: { buffer: outputBuffer } },
-      { binding: 2, resource: { buffer: paramsBuffer } },
-    ],
-  });
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, bindGroup);
-  pass.dispatchWorkgroups(dispatch[0], dispatch[1], dispatch[2] ?? 1);
-  pass.end();
-  encoder.copyBufferToBuffer(outputBuffer, 0, readBuffer, 0, outputCount * 4);
-  device.queue.submit([encoder.finish()]);
-  await readBuffer.mapAsync(GPUMapMode.READ);
-  const output = new Float32Array(readBuffer.getMappedRange().slice(0));
-  sourceBuffer.destroy();
-  outputBuffer.destroy();
-  paramsBuffer.destroy();
-  readBuffer.destroy();
-  return output;
+
+  try {
+    device.queue.writeBuffer(sourceBuffer, 0, source.buffer as ArrayBuffer, source.byteOffset, source.byteLength);
+    device.queue.writeBuffer(paramsBuffer, 0, params);
+    let pipelines = kernelPipelines.get(device);
+    if (!pipelines) kernelPipelines.set(device, pipelines = new Map());
+    let pipeline = pipelines.get(shader);
+    if (!pipeline) {
+      pipeline = computePipeline(device, shader);
+      pipelines.set(shader, pipeline);
+    }
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: sourceBuffer } },
+        { binding: 1, resource: { buffer: outputBuffer } },
+        { binding: 2, resource: { buffer: paramsBuffer } },
+      ],
+    });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(dispatch[0], dispatch[1], dispatch[2] ?? 1);
+    pass.end();
+    encoder.copyBufferToBuffer(outputBuffer, 0, readBuffer, 0, outputBytes);
+    device.queue.submit([encoder.finish()]);
+    await readBuffer.mapAsync(GPUMapMode.READ, 0, outputBytes);
+    const output = new Float32Array(readBuffer.getMappedRange(0, outputBytes).slice(0));
+    readBuffer.unmap();
+    return output;
+  } finally {
+    if (reuse) {
+      ws.inFlight = false;
+    } else {
+      sourceBuffer.destroy();
+      outputBuffer.destroy();
+      paramsBuffer.destroy();
+      readBuffer.destroy();
+    }
+  }
 }
 
 /** Crop/mask an FFT ROI: WebGPU on a hardware adapter, else the JS reference. */

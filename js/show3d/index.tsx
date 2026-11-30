@@ -40,7 +40,7 @@ import VisibilityOffIcon from "@mui/icons-material/VisibilityOff";
 import DragIndicatorIcon from "@mui/icons-material/DragIndicator";
 import { PANEL_WIDTHS, useTheme } from "../theme";
 import { useCanvasRepaintSignal } from "../canvasLifecycle";
-import { drawScaleBarHiDPI, drawFFTScaleBarHiDPI, drawScaleBarInRegion, drawZoomIndicatorInRegion, drawColorbar, formatZoomLabel, roundToNiceValue, strokePeakMarker } from "../figure";
+import { drawScaleBarHiDPI, drawFFTScaleBarHiDPI, drawScaleBarInRegion, drawZoomIndicatorInRegion, drawColorbar, formatScaleLabel, formatZoomLabel, roundToNiceValue, strokePeakMarker } from "../figure";
 import { angstromsPerUnit, unitSymbol } from "../units";
 import {
   applyStandaloneWidgetViewState,
@@ -118,6 +118,7 @@ import { type PanelAnnotationSpec, type PanelOverlaySpec, type OverlaySelection,
 import { Histogram } from "../shared/Histogram";
 import { applyDisplayFilterBrowser, browserFilterSupported, filterKnobsActive } from "../display/filter";
 import { COLORMAPS, COLORMAP_NAMES, applyColormap, displayNormalize, renderToOffscreen, renderToOffscreenReuse, createGPUColormapEngine, GPUColormapEngine } from "../display/colormaps";
+import { GPUKymographEngine, computeKymoLineLength, formatKymoHeaderDims, type KymoDisplayRequest, type KymoStackSource } from "../display/kymograph";
 import type { IntegerFrame } from "../display/colormapEngine";
 import { histogramBins } from "../display/cpuColormap";
 import { getGPUInfo, getHardwareGPUDevice, onGPULost, webGPULostReason } from "../display/device";
@@ -488,6 +489,10 @@ const CANVAS_TARGET_SIZE = PANEL_WIDTHS.medium;
 const MAX_INTERACTIVE_GRID_CANVAS_EDGE = 4096;
 const MAX_INTERACTIVE_GRID_CANVAS_PIXELS = 8_388_608;
 const MAX_PANEL_COLUMNS = 12;
+const MAIN_TOOLBAR_MIN_WIDTH = 460;
+const MAIN_CONTROLS_MIN_WIDTH = 370;
+const COMBINED_BOTTOM_MIN_WIDTH = 840;
+const SIDE_CONTROLS_MIN_WIDTH = 350;
 const FFT_OVERLAY_MAX_SOURCE_SIZE = 512;
 const FFT_PLAYBACK_UPDATE_INTERVAL_MS = 250;
 const MIN_ZOOM = 0.5;
@@ -1562,8 +1567,6 @@ function Show3D() {
   const controlsVisible = showControls && !controlsCollapsed;
   const panelChromeVisible = controlsVisible;
   const showResizeControls = allowResizeControls && panelChromeVisible;
-  const toolControlsRef = React.useRef<HTMLDivElement>(null);
-  const [toolControlsHeight, setToolControlsHeight] = React.useState(28);
   const resizeGripSx = React.useMemo(() => ({
     width: 16,
     height: 16,
@@ -1580,27 +1583,6 @@ function Show3D() {
   const [statsMin] = useModelState<number>("stats_min");
   const [statsMax] = useModelState<number>("stats_max");
   const [statsStd] = useModelState<number>("stats_std");
-
-  React.useLayoutEffect(() => {
-    if (!controlsVisible) {
-      setToolControlsHeight(28);
-      return;
-    }
-    const element = toolControlsRef.current;
-    if (!element) return;
-    const measure = () => {
-      const next = Math.max(28, element.getBoundingClientRect().height);
-      setToolControlsHeight((current) => (Math.abs(current - next) < 0.5 ? current : next));
-    };
-    measure();
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
-    observer?.observe(element);
-    window.addEventListener("resize", measure);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener("resize", measure);
-    };
-  }, [controlsVisible]);
 
   // Display options
   const [logScale, setLogScale] = useModelState<boolean>("log_scale");
@@ -2931,6 +2913,17 @@ function Show3D() {
   const kymoOffscreenRef = React.useRef<HTMLCanvasElement | null>(null);
   // WebGPU colormap engine (GPU-accelerated colormap for 4K frames)
   const gpuCmapRef = React.useRef<GPUColormapEngine | null>(null);
+  const kymoGpuRef = React.useRef<GPUKymographEngine | null>(null);
+  const kymoGpuCanvasRef = React.useRef<HTMLCanvasElement>(null);
+  const kymoGpuCtxRef = React.useRef<GPUCanvasContext | null>(null);
+  const kymoGpuCtxCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const kymoGpuCtxSizeRef = React.useRef<{ w: number; h: number } | null>(null);
+  const kymoGpuActiveRef = React.useRef(false);
+  const [kymoGpuActive, setKymoGpuActiveState] = React.useState(false);
+  const setKymoGpuActive = React.useCallback((active: boolean) => {
+    kymoGpuActiveRef.current = active;
+    setKymoGpuActiveState((prev) => (prev === active ? prev : active));
+  }, []);
   const gpuCmapReadyRef = React.useRef(false);
   const gpuFrameCacheUploadedRef = React.useRef<Set<number>>(new Set());
   // Show3D.stream: the stack the GPU residency effect will see next, read by its cleanup to keep
@@ -3194,6 +3187,24 @@ function Show3D() {
     return gpuCanvasCtxRef.current;
   }, []);
 
+  const ensureKymoGpuContext = React.useCallback((
+    w: number,
+    h: number,
+  ): GPUCanvasContext | null => {
+    const engine = gpuCmapRef.current;
+    const canvas = kymoGpuCanvasRef.current;
+    if (!engine || !gpuCmapReadyRef.current || !canvas) return null;
+    const widthPx = Math.max(1, Math.round(w));
+    const heightPx = Math.max(1, Math.round(h));
+    const size = kymoGpuCtxSizeRef.current;
+    if (!kymoGpuCtxRef.current || kymoGpuCtxCanvasRef.current !== canvas || !size || size.w !== widthPx || size.h !== heightPx) {
+      kymoGpuCtxRef.current = engine.configureCanvas(canvas, widthPx, heightPx);
+      kymoGpuCtxCanvasRef.current = canvas;
+      kymoGpuCtxSizeRef.current = { w: widthPx, h: heightPx };
+    }
+    return kymoGpuCtxRef.current;
+  }, []);
+
   const retainedGpuSnapshotSerialRef = React.useRef(0);
   const retainGpuDisplayFrame = React.useCallback((
     durableFrame?: Promise<ImageBitmap | null>,
@@ -3268,6 +3279,12 @@ function Show3D() {
     const stopWatchingLoss = onGPULost(() => {
       if (disposed) return;
       const lost = gpuCmapRef.current;
+      kymoGpuRef.current?.dispose();
+      kymoGpuRef.current = null;
+      kymoGpuCtxRef.current = null;
+      kymoGpuCtxCanvasRef.current = null;
+      kymoGpuCtxSizeRef.current = null;
+      setKymoGpuActive(false);
       gpuCmapRef.current = null;
       gpuCmapReadyRef.current = false;
       gpuCanvasCtxRef.current = null;
@@ -3282,6 +3299,11 @@ function Show3D() {
     return () => {
       disposed = true;
       stopWatchingLoss();
+      kymoGpuRef.current?.dispose();
+      kymoGpuRef.current = null;
+      kymoGpuCtxRef.current = null;
+      kymoGpuCtxCanvasRef.current = null;
+      kymoGpuCtxSizeRef.current = null;
       gpuCmapRef.current?.destroy();
       gpuCmapRef.current = null;
       gpuCmapReadyRef.current = false;
@@ -3890,11 +3912,23 @@ function Show3D() {
   const kymoCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const kymoOverlayRef = React.useRef<HTMLCanvasElement>(null);
   const kymoDataRef = React.useRef<{ data: Float32Array; lineLen: number; nFrames: number } | null>(null);
+  const kymoDimsRef = React.useRef<{ lineLen: number; nFrames: number }>({ lineLen: 0, nFrames: 0 });
+  const kymoHeaderDimsRef = React.useRef<HTMLSpanElement | null>(null);
   const [kymoVersion, setKymoVersion] = React.useState(0);
   // Kymograph zoom/pan state (mirrors FFT)
   const [kymoZoom, setKymoZoom] = React.useState(1);
   const [kymoPanX, setKymoPanX] = React.useState(0);
   const [kymoPanY, setKymoPanY] = React.useState(0);
+  const kymoViewLiveRef = React.useRef<{ zoom: number; panX: number; panY: number }>({ zoom: 1, panX: 0, panY: 0 });
+  const kymoRangePctLiveRef = React.useRef<{ vminPct: number; vmaxPct: number }>({ vminPct: 0, vmaxPct: 100 });
+  const liveProfilePointsRef = React.useRef<{ row: number; col: number }[] | null>(null);
+  const liveProfileWidthRef = React.useRef<number | null>(null);
+  const profileDragRafRef = React.useRef<number>(0);
+  const profileDragSampleInFlightRef = React.useRef<boolean>(false);
+  const kymoWheelCommitTimerRef = React.useRef<number | null>(null);
+  const drawMainOverlayRef = React.useRef<(() => void) | null>(null);
+  const drawProfileSparklineRef = React.useRef<((data: Float32Array | null, points: { row: number; col: number }[]) => void) | null>(null);
+  const drawKymoOverlayRef = React.useRef<((sliceIndex: number, viewOverride?: { zoom: number; panX: number; panY: number }, dimsOverride?: { lineLen: number; nFrames: number }) => void) | null>(null);
   const kymoContainerRef = React.useRef<HTMLDivElement>(null);
   const kymoWheelHandlerRef = React.useRef<((event: WheelEvent) => void) | null>(null);
   // Click readout: cursor maps to (frame index, distance index) and looks up
@@ -4293,6 +4327,7 @@ function Show3D() {
   const updatePlaybackLiveControls = React.useCallback((idx: number) => {
     const settings = playRef.current;
     writeLiveFrameControls(rootRef.current, playbackSliderRef.current, playbackLiveCountRef.current, idx, Math.max(1, settings.nSlices || nSlices || 1), settings.loop, frameLabelForIndexRef.current);
+    drawKymoOverlayRef.current?.(idx);
   }, [nSlices]);
 
   const viewportTransformActive = React.useCallback(() => {
@@ -6559,11 +6594,13 @@ function Show3D() {
     // render helpers read the latest state through refs/playRef.
   }, [canvasRepaintSignal]);
 
-  // Render overlay (ROI only) - HiDPI aware
-  React.useEffect(() => {
+  // Render overlay (ROI + live profile line) - HiDPI aware, callable directly in rAF during drag
+  const drawMainOverlayDirect = React.useCallback(() => {
     if (!overlayRef.current) return;
     const ctx = overlayRef.current.getContext("2d");
     if (!ctx) return;
+    const activeProfilePoints = liveProfilePointsRef.current ?? profilePoints;
+    const activeProfileWidth = liveProfileWidthRef.current ?? profileWidth;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, canvasW, canvasH);
     // Match the main image's rotation so ROIs / profile sit on the right pixels.
@@ -6660,7 +6697,7 @@ function Show3D() {
 
     // Line profile overlay. Use the same slot, clip, zoom, pan, and rotation
     // transform as drawMain so profiles stay attached to their panel.
-    if (profileActive && profilePoints.length > 0) {
+    if (profileActive && activeProfilePoints.length > 0) {
       const ownerPanel = singlePanelPageProfile
         ? activePageStart
         : Math.max(0, Math.min(totalPanelCount - 1, profilePanelIdx));
@@ -6704,30 +6741,30 @@ function Show3D() {
           ctx.translate(-geom.slotW / 2, -geom.slotH / 2);
         }
 
-        const ax = toPanelX(profilePoints[0].col);
-        const ay = toPanelY(profilePoints[0].row);
+        const ax = toPanelX(activeProfilePoints[0].col);
+        const ay = toPanelY(activeProfilePoints[0].row);
 
-        if (profilePoints.length === 2) {
-          const bx = toPanelX(profilePoints[1].col);
-          const by = toPanelY(profilePoints[1].row);
+        if (activeProfilePoints.length === 2) {
+          const bx = toPanelX(activeProfilePoints[1].col);
+          const by = toPanelY(activeProfilePoints[1].row);
 
           // Draw band when profile width > 1
-          if (profileWidth > 1) {
-            const dc = profilePoints[1].col - profilePoints[0].col;
-            const dr = profilePoints[1].row - profilePoints[0].row;
+          if (activeProfileWidth > 1) {
+            const dc = activeProfilePoints[1].col - activeProfilePoints[0].col;
+            const dr = activeProfilePoints[1].row - activeProfilePoints[0].row;
             const lineLen = Math.sqrt(dc * dc + dr * dr);
             if (lineLen > 0) {
-              const halfW = (profileWidth - 1) / 2;
+              const halfW = (activeProfileWidth - 1) / 2;
               const perpR = -dc / lineLen * halfW;
               const perpC = dr / lineLen * halfW;
               ctx.fillStyle = "rgba(0, 229, 255, 0.22)";
               ctx.strokeStyle = "rgba(0, 0, 0, 0.72)";
               ctx.lineWidth = 2 * inverseZoom;
               ctx.beginPath();
-              ctx.moveTo(toPanelX(profilePoints[0].col + perpC), toPanelY(profilePoints[0].row + perpR));
-              ctx.lineTo(toPanelX(profilePoints[1].col + perpC), toPanelY(profilePoints[1].row + perpR));
-              ctx.lineTo(toPanelX(profilePoints[1].col - perpC), toPanelY(profilePoints[1].row - perpR));
-              ctx.lineTo(toPanelX(profilePoints[0].col - perpC), toPanelY(profilePoints[0].row - perpR));
+              ctx.moveTo(toPanelX(activeProfilePoints[0].col + perpC), toPanelY(activeProfilePoints[0].row + perpR));
+              ctx.lineTo(toPanelX(activeProfilePoints[1].col + perpC), toPanelY(activeProfilePoints[1].row + perpR));
+              ctx.lineTo(toPanelX(activeProfilePoints[1].col - perpC), toPanelY(activeProfilePoints[1].row - perpR));
+              ctx.lineTo(toPanelX(activeProfilePoints[0].col - perpC), toPanelY(activeProfilePoints[0].row - perpR));
               ctx.closePath();
               ctx.fill();
               ctx.stroke();
@@ -6757,6 +6794,11 @@ function Show3D() {
       }
     }
   }, [activePageStart, effectiveRoiActive, roiItems, roiSelectedIdx, isDraggingROI, canvasW, canvasH, displayScale, firstPanelZoom, firstPanelPanX, firstPanelPanY, themeColors, profileActive, profilePoints, profileWidth, profilePanelIdx, nPanels, panelTitles, imageRotation, width, height, panelStates, linkedState, linkPanels, panelGapPx, sourcePanelWidth, sourcePanelHeight, sharedPanelSource, singlePanelPageProfile, totalPanelCount, canvasRepaintSignal, panelOverlays, overlaySelection, visiblePanelIndices, dpr]);
+
+  drawMainOverlayRef.current = drawMainOverlayDirect;
+  React.useEffect(() => {
+    drawMainOverlayDirect();
+  }, [drawMainOverlayDirect]);
 
   // Lens inset rendering
   React.useEffect(() => {
@@ -6935,14 +6977,18 @@ function Show3D() {
     }
   }, [frameBytes, profilePoints, profileWidth, updateProfileForActivePage]);
 
-  // Render profile sparkline
-  React.useEffect(() => {
+  // Render profile sparkline (callable directly during live drag without React state churn)
+  const drawProfileSparklineDirect = React.useCallback((
+    dataArg: Float32Array | null,
+    pointsArg: { row: number; col: number }[],
+  ) => {
     const canvas = profileCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const cssW = canvasW;
+    const renderedW = Math.max(canvasW, canvas.getBoundingClientRect().width || canvasW);
+    const cssW = Math.round(renderedW);
     const cssH = profileHeight;
     canvas.width = cssW * dpr;
     canvas.height = cssH * dpr;
@@ -6952,13 +6998,13 @@ function Show3D() {
     ctx.fillStyle = isDark ? "#1a1a1a" : "#f0f0f0";
     ctx.fillRect(0, 0, cssW, cssH);
 
-    if (!profileData || profileData.length < 2) {
+    if (!dataArg || dataArg.length < 2) {
       ctx.font = `10px ${UI_FONT}`;
       ctx.fillStyle = isDark ? "#555" : "#999";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(
-        profilePoints.length === 1
+        pointsArg.length === 1
           ? "Choose point 2 on the image"
           : "Click point 1, then point 2, to draw a profile",
         cssW / 2,
@@ -6975,29 +7021,29 @@ function Show3D() {
     const plotH = cssH - padTop - padBottom;
 
     let gMin = Infinity, gMax = -Infinity;
-    for (let i = 0; i < profileData.length; i++) {
-      if (profileData[i] < gMin) gMin = profileData[i];
-      if (profileData[i] > gMax) gMax = profileData[i];
+    for (let i = 0; i < dataArg.length; i++) {
+      if (dataArg[i] < gMin) gMin = dataArg[i];
+      if (dataArg[i] > gMax) gMax = dataArg[i];
     }
     const range = gMax - gMin || 1;
 
     ctx.strokeStyle = themeColors.accent;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    for (let i = 0; i < profileData.length; i++) {
-      const x = padLeft + (i / (profileData.length - 1)) * plotW;
-      const y = padTop + plotH - ((profileData[i] - gMin) / range) * plotH;
+    for (let i = 0; i < dataArg.length; i++) {
+      const x = padLeft + (i / (dataArg.length - 1)) * plotW;
+      const y = padTop + plotH - ((dataArg[i] - gMin) / range) * plotH;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
 
     // X-axis: calibrated distance
-    let totalDist = profileData.length - 1;
+    let totalDist = dataArg.length - 1;
     let xUnit = "px";
-    if (profilePoints.length === 2) {
-      const deltaCol = profilePoints[1].col - profilePoints[0].col;
-      const deltaRow = profilePoints[1].row - profilePoints[0].row;
+    if (pointsArg.length === 2) {
+      const deltaCol = pointsArg[1].col - pointsArg[0].col;
+      const deltaRow = pointsArg[1].row - pointsArg[0].row;
       const distPx = Math.sqrt(deltaCol * deltaCol + deltaRow * deltaRow);
       if (pixelSize > 0) {
         ({ value: totalDist, unit: xUnit } = readableLength(distPx * pixelSize, pixelUnit));
@@ -7048,7 +7094,12 @@ function Show3D() {
     // Save base rendering + layout for hover overlay
     profileBaseImageRef.current = ctx.getImageData(0, 0, canvas.width, canvas.height);
     profileLayoutRef.current = { padLeft, plotW, padTop, plotH, gMin, gMax, totalDist, xUnit };
-  }, [profileActive, profileData, profilePoints, pixelSize, pixelUnit, canvasW, themeInfo.theme, themeColors.accent, profileHeight, canvasRepaintSignal, dpr]);
+  }, [canvasW, dpr, pixelSize, pixelUnit, profileHeight, themeColors.accent, themeInfo.theme]);
+
+  drawProfileSparklineRef.current = drawProfileSparklineDirect;
+  React.useEffect(() => {
+    drawProfileSparklineDirect(profileData, profilePoints);
+  }, [profileActive, profileData, profilePoints, drawProfileSparklineDirect, canvasRepaintSignal]);
 
   // Profile hover handler - draws crosshair + value readout
   const handleProfileMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -7822,10 +7873,230 @@ function Show3D() {
   const canKymograph = kymographAvailable && profileActive && profilePoints.length === 2;
   const kymoReady = canKymograph && showKymograph;
 
-  // Compute the (nFrames, lineLen) image: sample the profile line on every
-  // frame. Cold path - fires on line / width / stack change, never per tick.
+  const buildKymoDisplayParams = React.useCallback((dims: { lineLen: number; nFrames: number }): KymoDisplayRequest => {
+    const { name: lutName, lut } = displayColormap(kymoColormap, false);
+    const view = kymoViewLiveRef.current;
+    const pct = kymoRangePctLiveRef.current;
+    return {
+      lineLen: dims.lineLen,
+      nFrames: dims.nFrames,
+      canvasW,
+      canvasH,
+      logScale: kymoLogScale,
+      autoContrast: kymoAuto,
+      percentileLow,
+      percentileHigh,
+      flipSign: stackFlipSign,
+      smooth,
+      bgRgb: 0,
+      zoom: view.zoom,
+      panX: view.panX,
+      panY: view.panY,
+      vminPct: pct.vminPct,
+      vmaxPct: pct.vmaxPct,
+      lutName,
+      lut,
+    };
+  }, [canvasH, canvasW, kymoAuto, kymoColormap, kymoLogScale, percentileHigh, percentileLow, smooth, stackFlipSign]);
+
+  const drawKymoOverlayDirect = React.useCallback((
+    sliceIndex: number,
+    viewOverride?: { zoom: number; panX: number; panY: number },
+    dimsOverride?: { lineLen: number; nFrames: number },
+  ) => {
+    const overlay = kymoOverlayRef.current;
+    const dims = dimsOverride ?? (kymoDimsRef.current.lineLen > 0 ? kymoDimsRef.current : kymoDataRef.current);
+    if (!overlay || !kymoReady || !dims || dims.lineLen < 2 || dims.nFrames < 1) return;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    const view = viewOverride ?? kymoViewLiveRef.current;
+    overlay.width = Math.round(canvasW * dpr);
+    overlay.height = Math.round(canvasH * dpr);
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+    // Distance scale bar along the bottom edge (distance axis, pixelUnit) — draw first because drawScaleBarHiDPI clears the canvas.
+    if (pixelSize > 0) {
+      drawScaleBarHiDPI(overlay, dpr, view.zoom, pixelSize, pixelUnit || "px", dims.lineLen);
+    }
+
+    // Playhead row marker - tracks the current frame in zoomed/panned space with halo for contrast.
+    const y = view.panY + view.zoom * (((sliceIndex + 0.5) / dims.nFrames) * canvasH);
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.75)";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(canvasW, y);
+    ctx.stroke();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(canvasW, y);
+    ctx.stroke();
+    ctx.restore();
+
+    // Depth/time scale bar along the left edge (dimUnit).
+    if (dimSampling > 0 && dimUnit) {
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      const targetBarPx = 60;
+      const barThickness = 5;
+      const margin = 12;
+      const scaleY = canvasH / dims.nFrames;
+      const effectiveZoom = view.zoom * scaleY;
+      const targetPhysical = (targetBarPx / effectiveZoom) * dimSampling;
+      const nicePhysical = roundToNiceValue(targetPhysical);
+      const barPx = (nicePhysical / dimSampling) * effectiveZoom;
+      const barX = margin;
+      const barY = margin;
+      ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
+      ctx.shadowBlur = 2;
+      ctx.shadowOffsetX = 1;
+      ctx.shadowOffsetY = 1;
+      ctx.fillStyle = "white";
+      ctx.fillRect(barX, barY, barThickness, barPx);
+      ctx.font = `12px ${UI_FONT}`;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(formatScaleLabel(nicePhysical, dimUnit), barX + barThickness + 4, barY + barPx / 2);
+      ctx.restore();
+    }
+
+    // Colorbar when enabled (mirror FFT colorbar draw).
+    if (kymoShowColorbar && kymoDataRange.min !== kymoDataRange.max) {
+      const pct = kymoRangePctLiveRef.current;
+      const { vmin, vmax } = sliderRange(kymoDataRange.min, kymoDataRange.max, pct.vminPct, pct.vmaxPct);
+      const lut = COLORMAPS[kymoColormap] || COLORMAPS.inferno;
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      drawColorbar(ctx, overlay.width / dpr, overlay.height / dpr, lut, vmin, vmax, kymoLogScale);
+      ctx.restore();
+    }
+
+    // Click crosshair marker - coordinates in zoomed space.
+    if (kymoClickInfo) {
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      const screenX = view.panX + view.zoom * (kymoClickInfo.col / dims.lineLen * canvasW);
+      const screenY = view.panY + view.zoom * (kymoClickInfo.row / dims.nFrames * canvasH);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+      ctx.shadowColor = "rgba(0, 0, 0, 0.6)";
+      ctx.shadowBlur = 2;
+      ctx.lineWidth = 1.5;
+      strokePeakMarker(ctx, screenX, screenY, 8, 4);
+      ctx.restore();
+    }
+  }, [kymoReady, canvasW, canvasH, themeColors.accent, pixelSize, pixelUnit, dimSampling, dimUnit, kymoShowColorbar, kymoDataRange, kymoColormap, kymoLogScale, kymoClickInfo, dpr]);
+
+  drawKymoOverlayRef.current = drawKymoOverlayDirect;
+
+  const publishKymoDerivedUi = React.useCallback((
+    data: Float32Array,
+    lineLen: number,
+    nFrames: number,
+    displayMin: number,
+    displayMax: number,
+  ) => {
+    kymoDataRef.current = { data, lineLen, nFrames };
+    kymoDimsRef.current = { lineLen, nFrames };
+    let displayData = kymoLogScale ? applyLogScale(data) : data;
+    if (stackFlipSign) {
+      displayData = displayData.map(value => 0 - value);
+    }
+    setKymoHistogramData(displayData);
+    setKymoDataRange({ min: displayMin, max: displayMax });
+    setKymoStats(computeStats(displayData));
+  }, [kymoLogScale, stackFlipSign]);
+
+  const kymoReadbackTokenRef = React.useRef(0);
+  const runKymoSampleAndRenderGpu = React.useCallback((
+    points: { row: number; col: number }[],
+    widthPx: number,
+    readFullBack: boolean,
+  ): boolean => {
+    const kymoGpu = kymoGpuRef.current;
+    if (!kymoReady || !kymoGpu || !kymoGpu.hasResidentStack() || points.length !== 2) return false;
+    const gpuCtx = ensureKymoGpuContext(canvasW, canvasH);
+    if (!gpuCtx) return false;
+    const panelIdx = singlePanelPageProfile
+      ? activePageStart
+      : Math.max(0, Math.min(totalPanelCount - 1, profilePanelIdx));
+    const colOffset = singlePanelPageProfile ? panelGlobalColOffset(panelIdx) : 0;
+    const p0 = points[0], p1 = points[1];
+    const dims = kymoGpu.computeAndRender(
+      gpuCtx,
+      { row0: p0.row, col0: p0.col + colOffset, row1: p1.row, col1: p1.col + colOffset, profileWidth: widthPx },
+      buildKymoDisplayParams({ lineLen: 2, nFrames: nSlices }),
+    );
+    if (!dims) return false;
+    setKymoGpuActive(true);
+    kymoDimsRef.current = dims;
+    if (kymoHeaderDimsRef.current) {
+      kymoHeaderDimsRef.current.textContent = formatKymoHeaderDims(dims.nFrames, dims.lineLen, dimSampling, dimUnit);
+    }
+    drawKymoOverlayRef.current?.(playbackIdxRef.current, kymoViewLiveRef.current, dims);
+
+    if (readFullBack) {
+      const token = ++kymoReadbackTokenRef.current;
+      void kymoGpu.readFullDataAndRangeAsync().then((res) => {
+        if (!res || token !== kymoReadbackTokenRef.current) return;
+        publishKymoDerivedUi(res.data, res.lineLen, res.nFrames, res.displayMin, res.displayMax);
+        setKymoVersion(v => v + 1);
+      });
+    } else {
+      const targetSlice = Math.max(0, Math.min(nSlices - 1, Math.round(playbackIdxRef.current || liveSliceIdx || 0)));
+      void kymoGpu.readSingleRowAsync(targetSlice).then((rowData) => {
+        if (!rowData) return;
+        const shownRow = flipSign ? rowData.map(v => 0 - v) : rowData;
+        drawProfileSparklineRef.current?.(shownRow, points);
+      });
+    }
+    return true;
+  }, [activePageStart, buildKymoDisplayParams, canvasH, canvasW, dimSampling, dimUnit, ensureKymoGpuContext, flipSign, kymoReady, liveSliceIdx, nSlices, profilePanelIdx, publishKymoDerivedUi, setKymoGpuActive, singlePanelPageProfile, totalPanelCount]);
+
+  // Live drag scheduler: runs inside requestAnimationFrame with zero React state
+  // re-renders during pointer moves on endpoints, whole profile line, or width slider.
+  const scheduleLiveProfileDragUpdate = React.useCallback((
+    points: { row: number; col: number }[],
+    widthOverride?: number,
+  ) => {
+    if (profileDragRafRef.current) return;
+    profileDragRafRef.current = window.requestAnimationFrame(() => {
+      profileDragRafRef.current = 0;
+      const activePoints = liveProfilePointsRef.current ?? points;
+      const activeWidth = widthOverride ?? liveProfileWidthRef.current ?? profileWidth;
+      drawMainOverlayRef.current?.();
+      if (activePoints.length !== 2) return;
+
+      if (kymoReady && runKymoSampleAndRenderGpu(activePoints, activeWidth, false)) {
+        return;
+      }
+
+      if (!measuredFrameRef.current || profileDragSampleInFlightRef.current) return;
+      profileDragSampleInFlightRef.current = true;
+      void sampleProfileForActivePage(measuredFrameRef.current, activePoints[0], activePoints[1], activeWidth)
+        .then((rowData) => {
+          const latestPoints = liveProfilePointsRef.current ?? activePoints;
+          const shownRow = flipSign ? rowData.map(v => 0 - v) : rowData;
+          drawProfileSparklineRef.current?.(shownRow, latestPoints);
+        })
+        .finally(() => {
+          profileDragSampleInFlightRef.current = false;
+        });
+    });
+  }, [flipSign, kymoReady, profileWidth, runKymoSampleAndRenderGpu, sampleProfileForActivePage]);
+
+  // Upload the 3D stack ONCE to the WebGPU kymograph engine and compute the
+  // settled kymograph (and CPU fallback only when WebGPU is unavailable).
   React.useEffect(() => {
-    if (!kymoReady) { kymoDataRef.current = null; return; }
+    if (!kymoReady) {
+      kymoDataRef.current = null;
+      kymoDimsRef.current = { lineLen: 0, nFrames: 0 };
+      setKymoGpuActive(false);
+      return;
+    }
     const p0 = profilePoints[0], p1 = profilePoints[1];
     const pixelCount = width * height;
     const panelIdx = singlePanelPageProfile
@@ -7836,9 +8107,35 @@ function Show3D() {
     const row1 = p1.row, col1 = p1.col + colOffset;
     let cancelled = false;
 
+    let kymoGpu = kymoGpuRef.current;
+    if (!kymoGpu && gpuCmapReady && gpuCmapRef.current) {
+      const dev = typeof gpuCmapRef.current.getDevice === "function" ? gpuCmapRef.current.getDevice() : null;
+      if (dev) {
+        kymoGpu = new GPUKymographEngine(gpuCmapRef.current);
+        kymoGpuRef.current = kymoGpu;
+      }
+    }
+    if (gpuCmapReady && kymoGpu) {
+      let source: KymoStackSource | null = null;
+      if (kymoExactStackReady && offlineFloatStack) {
+        const volume = extractVolumeArray(offlineFloatStack, stackDtype, nSlices * pixelCount);
+        if (volume) source = { kind: "volume", data: volume, width, height, nSlices };
+      } else if (kymoQuantizedStackReady && offlineStack) {
+        const u8 = new Uint8Array(offlineStack.buffer, offlineStack.byteOffset, offlineStack.byteLength);
+        source = { kind: "quantized_u8", data: u8, low: offlineMin, high: offlineMax, width, height, nSlices };
+      }
+      if (source && kymoGpu.uploadStack(source)) {
+        if (runKymoSampleAndRenderGpu(profilePoints, profileWidth, true)) {
+          return () => { cancelled = true; };
+        }
+      }
+    }
+
+    setKymoGpuActive(false);
     const publish = (kymo: Float32Array, lineLen: number) => {
       if (cancelled) return;
       kymoDataRef.current = { data: kymo, lineLen, nFrames: nSlices };
+      kymoDimsRef.current = { lineLen, nFrames: nSlices };
       setKymoVersion(v => v + 1);
     };
 
@@ -7866,14 +8163,12 @@ function Show3D() {
         }
         publish(kymo, lineLen);
       })().catch(error => {
-        if (!cancelled) console.error("[Show3D] WebGPU kymograph profile failed", error);
+        if (!cancelled) console.error("[Show3D] Kymograph profile failed", error);
       });
       return () => { cancelled = true; };
     }
 
     if (kymoQuantizedStackReady && offlineStack) {
-      // The qgpu kernel reads uint8+range directly and dequantizes only the
-      // bilinear corners used by the profile.
       const u8 = new Uint8Array(offlineStack.buffer, offlineStack.byteOffset, offlineStack.byteLength);
       const sampleFrame = (frameIdx: number) => sampleLineProfileUint8Browser(
         u8.subarray(frameIdx * pixelCount, (frameIdx + 1) * pixelCount),
@@ -7891,24 +8186,54 @@ function Show3D() {
         }
         publish(kymo, lineLen);
       })().catch(error => {
-        if (!cancelled) console.error("[Show3D] Quantized WebGPU kymograph profile failed", error);
+        if (!cancelled) console.error("[Show3D] Quantized kymograph profile failed", error);
       });
       return () => { cancelled = true; };
     }
 
     kymoDataRef.current = null;
     return undefined;
-  }, [kymoReady, kymoExactStackReady, kymoQuantizedStackReady, offlineStack, offlineFloatStack, stackDtype, offlineMin, offlineMax, width, height, nSlices,
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [kymoReady, gpuCmapReady, kymoExactStackReady, kymoQuantizedStackReady, offlineStack, offlineFloatStack, stackDtype, offlineMin, offlineMax, width, height, nSlices,
       profileWidth, profilePoints[0]?.row, profilePoints[0]?.col,
       profilePoints[1]?.row, profilePoints[1]?.col, profilePanelIdx, activePageStart,
       singlePanelPageProfile, totalPanelCount]);
 
-  // Process kymograph data → histogram + colormap rendering (cheap, sync).
-  // Mirrors the FFT pipeline: range → log scale → histogram/stats → slider
-  // range → LUT → offscreen → draw with zoom/pan. Cold path, image is tiny.
+  // GPU fast path for kymograph Log/Auto/FlipSign/Percentile changes (zero resampling).
+  React.useEffect(() => {
+    const kymoGpu = kymoGpuRef.current;
+    if (!kymoReady || !kymoGpuActive || !kymoGpu || !kymoGpu.hasResidentStack()) return;
+    const gpuCtx = ensureKymoGpuContext(canvasW, canvasH);
+    const dims = kymoGpu.getDims();
+    if (!gpuCtx || dims.lineLen < 2 || dims.nFrames < 1) return;
+    kymoGpu.renderOnly(gpuCtx, buildKymoDisplayParams(dims), true);
+    let cancelled = false;
+    void kymoGpu.readRangeAsync().then((res) => {
+      if (cancelled || !res) return;
+      const kymo = kymoDataRef.current;
+      if (kymo && kymo.lineLen === dims.lineLen && kymo.nFrames === dims.nFrames) {
+        publishKymoDerivedUi(kymo.data, dims.lineLen, dims.nFrames, res.displayMin, res.displayMax);
+      } else {
+        setKymoDataRange({ min: res.displayMin, max: res.displayMax });
+      }
+    });
+    return () => { cancelled = true; };
+  }, [kymoReady, kymoGpuActive, kymoLogScale, kymoAuto, stackFlipSign, percentileLow, percentileHigh, canvasW, canvasH, buildKymoDisplayParams, ensureKymoGpuContext, publishKymoDerivedUi]);
+
+  // GPU fast path for kymograph Colormap/Vmin/Vmax/Zoom/Pan/Smooth/Repaint (zero range recompute).
+  React.useEffect(() => {
+    const kymoGpu = kymoGpuRef.current;
+    if (!kymoReady || !kymoGpuActive || !kymoGpu || !kymoGpu.hasResidentStack()) return;
+    const gpuCtx = ensureKymoGpuContext(canvasW, canvasH);
+    const dims = kymoGpu.getDims();
+    if (!gpuCtx || dims.lineLen < 2 || dims.nFrames < 1) return;
+    kymoGpu.renderOnly(gpuCtx, buildKymoDisplayParams(dims), false);
+  }, [kymoReady, kymoGpuActive, kymoColormap, kymoVminPct, kymoVmaxPct, kymoZoom, kymoPanX, kymoPanY, smooth, canvasW, canvasH, canvasRepaintSignal, buildKymoDisplayParams, ensureKymoGpuContext]);
+
+  // CPU fallback processing + Canvas2D render ONLY when WebGPU kymograph is unavailable.
   React.useEffect(() => {
     const kymo = kymoDataRef.current;
-    if (!kymoReady || !kymo) return;
+    if (!kymoReady || kymoGpuActive || !kymo) return;
     const { data, lineLen, nFrames } = kymo;
 
     let displayMin: number, displayMax: number;
@@ -7918,14 +8243,11 @@ function Show3D() {
       ({ min: displayMin, max: displayMax } = findDataRange(data));
     }
 
-    // The range takes the same signed log1p as the data: signed stacks (phase, differences) go below -1.
     let displayData = kymoLogScale ? applyLogScale(data) : data;
     if (kymoLogScale) {
       displayMin = signedLog1p(displayMin);
       displayMax = signedLog1p(displayMax);
     }
-    // flip_sign: the kymograph is a small derived image, so it is negated here after its limits are
-    // found on the stored values (negating the limits keeps the exact negative picture).
     if (stackFlipSign) {
       displayData = displayData.map(value => 0 - value);
       ({ vmin: displayMin, vmax: displayMax } = shownLimits(displayMin, displayMax, true));
@@ -7954,12 +8276,12 @@ function Show3D() {
         ctx.restore();
       }
     }
-  }, [kymoReady, kymoVersion, kymoLogScale, kymoAuto, kymoVminPct, kymoVmaxPct, kymoColormap, stackFlipSign,
-      percentileLow, percentileHigh, canvasW, canvasH, canvasRepaintSignal, smooth]);
+  }, [kymoReady, kymoGpuActive, kymoVersion, kymoLogScale, kymoAuto, kymoVminPct, kymoVmaxPct, kymoColormap, stackFlipSign,
+      percentileLow, percentileHigh, canvasW, canvasH, canvasRepaintSignal, smooth, kymoPanX, kymoPanY, kymoZoom]);
 
-  // Redraw cached kymograph with zoom/pan (cheap - no recomputation)
+  // Redraw cached CPU kymograph with zoom/pan when WebGPU is unavailable.
   React.useEffect(() => {
-    if (!kymoReady || !kymoCanvasRef.current || !kymoOffscreenRef.current) return;
+    if (!kymoReady || kymoGpuActive || !kymoCanvasRef.current || !kymoOffscreenRef.current) return;
     const canvas = kymoCanvasRef.current;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
@@ -7972,93 +8294,12 @@ function Show3D() {
     ctx.scale(kymoZoom, kymoZoom);
     ctx.drawImage(kymoOffscreenRef.current, 0, 0, canvasW, canvasH);
     ctx.restore();
-  }, [kymoReady, kymoZoom, kymoPanX, kymoPanY, canvasW, canvasH, canvasRepaintSignal, smooth]);
+  }, [kymoReady, kymoGpuActive, kymoZoom, kymoPanX, kymoPanY, canvasW, canvasH, canvasRepaintSignal, smooth]);
 
-  // Render kymograph overlay (playhead + axis scale bars + colorbar + click
-  // crosshair). Mirrors the FFT overlay structure; the playhead is the only
-  // part that tracks the current frame. Never recomputes the image.
+  // Render kymograph overlay when settled/zoomed/reconfigured.
   React.useEffect(() => {
-    const overlay = kymoOverlayRef.current;
-    const kymo = kymoDataRef.current;
-    if (!overlay || !kymoReady || !kymo) return;
-    const ctx = overlay.getContext("2d");
-    if (!ctx) return;
-    overlay.width = Math.round(canvasW * dpr);
-    overlay.height = Math.round(canvasH * dpr);
-    ctx.clearRect(0, 0, overlay.width, overlay.height);
-
-    // Playhead row marker - tracks the current frame in zoomed/panned space.
-    const y = kymoPanY + kymoZoom * (((liveSliceIdx + 0.5) / kymo.nFrames) * canvasH);
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.strokeStyle = themeColors.accent;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(canvasW, y);
-    ctx.stroke();
-    ctx.restore();
-
-    // Distance scale bar along the bottom edge (distance axis, pixelUnit).
-    if (pixelSize > 0) {
-      drawScaleBarHiDPI(overlay, dpr, kymoZoom, pixelSize, pixelUnit || "px", kymo.lineLen);
-    }
-
-    // Time scale bar along the left edge (time axis, dimUnit). Vertical bar +
-    // label so the operator can read the temporal extent of the kymograph.
-    if (dimSampling > 0 && dimUnit) {
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      const targetBarPx = 60;
-      const barThickness = 5;
-      const margin = 12;
-      const scaleY = canvasH / kymo.nFrames;
-      const effectiveZoom = kymoZoom * scaleY;
-      const targetPhysical = (targetBarPx / effectiveZoom) * dimSampling;
-      const nicePhysical = roundToNiceValue(targetPhysical);
-      const barPx = (nicePhysical / dimSampling) * effectiveZoom;
-      const barX = margin;
-      const barY = margin;
-      ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
-      ctx.shadowBlur = 2;
-      ctx.shadowOffsetX = 1;
-      ctx.shadowOffsetY = 1;
-      ctx.fillStyle = "white";
-      ctx.fillRect(barX, barY, barThickness, barPx);
-      ctx.font = `11px ${UI_FONT}`;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      const label = nicePhysical >= 1 ? `${nicePhysical} ${dimUnit}` : `${nicePhysical.toPrecision(2)} ${dimUnit}`;
-      ctx.fillText(label, barX + barThickness + 4, barY + barPx / 2);
-      ctx.restore();
-    }
-
-    // Colorbar when enabled (mirror FFT colorbar draw).
-    if (kymoShowColorbar && kymoDataRange.min !== kymoDataRange.max) {
-      const { vmin, vmax } = sliderRange(kymoDataRange.min, kymoDataRange.max, kymoVminPct, kymoVmaxPct);
-      const lut = COLORMAPS[kymoColormap] || COLORMAPS.inferno;
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      drawColorbar(ctx, overlay.width / dpr, overlay.height / dpr, lut, vmin, vmax, kymoLogScale);
-      ctx.restore();
-    }
-
-    // Click crosshair marker - mirror FFT marker, coordinates in zoomed space.
-    if (kymoClickInfo) {
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      const screenX = kymoPanX + kymoZoom * (kymoClickInfo.col / kymo.lineLen * canvasW);
-      const screenY = kymoPanY + kymoZoom * (kymoClickInfo.row / kymo.nFrames * canvasH);
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
-      ctx.shadowColor = "rgba(0, 0, 0, 0.6)";
-      ctx.shadowBlur = 2;
-      ctx.lineWidth = 1.5;
-      strokePeakMarker(ctx, screenX, screenY, 8, 4);
-      ctx.restore();
-    }
-  }, [kymoReady, kymoVersion, liveSliceIdx, canvasW, canvasH, themeColors.accent, kymoZoom, kymoPanX, kymoPanY,
-      pixelSize, pixelUnit, dimSampling, dimUnit, kymoShowColorbar, kymoDataRange, kymoVminPct, kymoVmaxPct,
-      kymoColormap, kymoLogScale, kymoClickInfo, canvasRepaintSignal, dpr]);
+    drawKymoOverlayDirect(liveSliceIdx);
+  }, [drawKymoOverlayDirect, liveSliceIdx, kymoVersion, kymoZoom, kymoPanX, kymoPanY, kymoVminPct, kymoVmaxPct, canvasRepaintSignal]);
 
   // Render FFT overlay (reciprocal-space scale bar + colorbar)
   React.useEffect(() => {
@@ -8977,26 +9218,27 @@ function Show3D() {
 
     if (profileActive && profilePoints.length === 2) {
       const { imgCol, imgRow, panelIdx } = screenToProfileImg(e);
-      const p0 = profilePoints[0];
-      const p1 = profilePoints[1];
+      const activePoints = liveProfilePointsRef.current ?? profilePoints;
+      const p0 = activePoints[0];
+      const p1 = activePoints[1];
       const hitRadius = getImageHitRadius(profilePanelIdx);
       const sameProfilePanel = panelIdx === profilePanelIdx;
       const d0 = sameProfilePanel ? Math.sqrt((imgCol - p0.col) ** 2 + (imgRow - p0.row) ** 2) : Infinity;
       const d1 = sameProfilePanel ? Math.sqrt((imgCol - p1.col) ** 2 + (imgRow - p1.row) ** 2) : Infinity;
       if (draggingProfileEndpoint !== null) {
-        if (!measuredFrameRef.current || panelIdx !== profilePanelIdx) return;
+        if (panelIdx !== profilePanelIdx && (nPanels || 1) > 1 && !singlePanelPageProfile) return;
         const clampedRow = Math.max(0, Math.min(height - 1, imgRow));
         const clampedCol = Math.max(0, Math.min(profileCoordinateWidth - 1, imgCol));
         const next = [
-          draggingProfileEndpoint === 0 ? { row: clampedRow, col: clampedCol } : profilePoints[0],
-          draggingProfileEndpoint === 1 ? { row: clampedRow, col: clampedCol } : profilePoints[1],
+          draggingProfileEndpoint === 0 ? { row: clampedRow, col: clampedCol } : activePoints[0],
+          draggingProfileEndpoint === 1 ? { row: clampedRow, col: clampedCol } : activePoints[1],
         ];
-        setProfileLine(next);
-        updateProfileForActivePage(measuredFrameRef.current, next[0], next[1]);
+        liveProfilePointsRef.current = next;
+        scheduleLiveProfileDragUpdate(next);
         return;
       }
       if (isDraggingProfileLine && profileDragStartRef.current) {
-        if (!measuredFrameRef.current || panelIdx !== profilePanelIdx) return;
+        if (panelIdx !== profilePanelIdx && (nPanels || 1) > 1 && !singlePanelPageProfile) return;
         const drag = profileDragStartRef.current;
         let deltaRow = imgRow - drag.row;
         let deltaCol = imgCol - drag.col;
@@ -9012,8 +9254,8 @@ function Show3D() {
           { row: drag.p0.row + deltaRow, col: drag.p0.col + deltaCol },
           { row: drag.p1.row + deltaRow, col: drag.p1.col + deltaCol },
         ];
-        setProfileLine(next);
-        updateProfileForActivePage(measuredFrameRef.current, next[0], next[1]);
+        liveProfilePointsRef.current = next;
+        scheduleLiveProfileDragUpdate(next);
         return;
       }
       const nextHoveredEndpoint: 0 | 1 | null = d0 <= hitRadius ? 0 : d1 <= hitRadius ? 1 : null;
@@ -9062,10 +9304,19 @@ function Show3D() {
     }
   };
 
-  /** End every canvas drag (ROI move and resize, lens, pan, profile edit); a pan that moved the view is committed. */
+  /** End every canvas drag (ROI move and resize, lens, pan, profile edit); a pan or profile drag commits once on release. */
   const endCanvasDrags = () => {
     clickStartRef.current = null;
     pendingRoiAddRef.current = null;
+    if (profileDragRafRef.current) {
+      cancelAnimationFrame(profileDragRafRef.current);
+      profileDragRafRef.current = 0;
+    }
+    const finalProfilePoints = liveProfilePointsRef.current;
+    if (finalProfilePoints) {
+      liveProfilePointsRef.current = null;
+      setProfileLine(finalProfilePoints.map((pt) => ({ row: pt.row, col: pt.col })));
+    }
     if (panDragRef.current) commitLivePanelTransforms();
     setIsDraggingROI(false);
     setIsDraggingResize(false);
@@ -9721,26 +9972,76 @@ function Show3D() {
   };
 
   // Kymograph mouse handlers (mirror FFT: wheel-zoom + pan-drag). Click readout
-  // replaces the FFT d-spacing measurement (domain adaptation).
+  // seeks the stack slice and shows intensity at (time/depth, distance).
   const [isKymoDragging, setIsKymoDragging] = React.useState(false);
   const [kymoPanStart, setKymoPanStart] = React.useState<{ x: number, y: number, pX: number, pY: number } | null>(null);
+  const activeKymoCanvasElement = () => (kymoGpuActiveRef.current ? kymoGpuCanvasRef.current : null) ?? kymoCanvasRef.current;
+
+  const paintKymoLiveView = React.useCallback((nextView: { zoom: number; panX: number; panY: number }) => {
+    kymoViewLiveRef.current = nextView;
+    const kymoGpu = kymoGpuRef.current;
+    if (kymoGpuActiveRef.current && kymoGpu && kymoGpu.hasResidentStack()) {
+      const gpuCtx = ensureKymoGpuContext(canvasW, canvasH);
+      const dims = kymoGpu.getDims();
+      if (gpuCtx && dims.lineLen >= 2 && dims.nFrames >= 1) {
+        const params = buildKymoDisplayParams(dims);
+        params.zoom = nextView.zoom;
+        params.panX = nextView.panX;
+        params.panY = nextView.panY;
+        kymoGpu.renderOnly(gpuCtx, params, false);
+      }
+      drawKymoOverlayRef.current?.(playbackIdxRef.current, nextView, dims);
+      return;
+    }
+    const canvas = kymoCanvasRef.current;
+    const offscreen = kymoOffscreenRef.current;
+    if (canvas && offscreen) {
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.imageSmoothingEnabled = smooth && (offscreen.width < canvasW || offscreen.height < canvasH);
+        ctx.clearRect(0, 0, canvasW, canvasH);
+        ctx.save();
+        ctx.translate(nextView.panX, nextView.panY);
+        ctx.scale(nextView.zoom, nextView.zoom);
+        ctx.drawImage(offscreen, 0, 0, canvasW, canvasH);
+        ctx.restore();
+      }
+    }
+    drawKymoOverlayRef.current?.(playbackIdxRef.current, nextView);
+  }, [buildKymoDisplayParams, canvasH, canvasW, ensureKymoGpuContext, smooth]);
+
+  const commitKymoViewState = React.useCallback((view: { zoom: number; panX: number; panY: number }) => {
+    kymoViewLiveRef.current = view;
+    setKymoZoom(view.zoom);
+    setKymoPanX(view.panX);
+    setKymoPanY(view.panY);
+  }, []);
 
   // Kymograph wheel zoom must not scroll the notebook. React registers onWheel
   // as a passive listener, where preventDefault is ignored, so the kymograph
   // takes a native non-passive listener instead.
   kymoWheelHandlerRef.current = (e: WheelEvent) => {
     e.preventDefault();
-    const canvas = kymoCanvasRef.current;
+    const canvas = activeKymoCanvasElement();
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const mouseX = (e.clientX - rect.left) * (canvas.width / rect.width);
-    const mouseY = (e.clientY - rect.top) * (canvas.height / rect.height);
+    const live = kymoViewLiveRef.current;
+    const mouseX = (e.clientX - rect.left) * (canvas.width / Math.max(1, rect.width));
+    const mouseY = (e.clientY - rect.top) * (canvas.height / Math.max(1, rect.height));
     const zoomFactor = e.deltaY > 0 ? 0.9 : 1.1;
-    const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, kymoZoom * zoomFactor));
-    const zoomRatio = newZoom / kymoZoom;
-    setKymoZoom(newZoom);
-    setKymoPanX(mouseX - (mouseX - kymoPanX) * zoomRatio);
-    setKymoPanY(mouseY - (mouseY - kymoPanY) * zoomRatio);
+    const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, live.zoom * zoomFactor));
+    const zoomRatio = newZoom / live.zoom;
+    const nextView = {
+      zoom: newZoom,
+      panX: mouseX - (mouseX - live.panX) * zoomRatio,
+      panY: mouseY - (mouseY - live.panY) * zoomRatio,
+    };
+    paintKymoLiveView(nextView);
+    if (kymoWheelCommitTimerRef.current !== null) window.clearTimeout(kymoWheelCommitTimerRef.current);
+    kymoWheelCommitTimerRef.current = window.setTimeout(() => {
+      kymoWheelCommitTimerRef.current = null;
+      commitKymoViewState(kymoViewLiveRef.current);
+    }, 60);
   };
 
   React.useEffect(() => {
@@ -9753,44 +10054,42 @@ function Show3D() {
 
   // Convert kymograph canvas mouse position to (frame index, distance index).
   const kymoScreenToImg = (e: React.MouseEvent): { col: number; row: number } | null => {
-    const canvas = kymoCanvasRef.current;
-    const kymo = kymoDataRef.current;
-    if (!canvas || !kymo) return null;
+    const canvas = activeKymoCanvasElement();
+    const dims = kymoDimsRef.current.lineLen > 0 ? kymoDimsRef.current : kymoDataRef.current;
+    if (!canvas || !dims || dims.lineLen < 2 || dims.nFrames < 1) return null;
     const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
+    const view = kymoViewLiveRef.current;
+    const scaleX = canvas.width / Math.max(1, rect.width);
+    const scaleY = canvas.height / Math.max(1, rect.height);
     const mouseX = (e.clientX - rect.left) * scaleX;
     const mouseY = (e.clientY - rect.top) * scaleY;
-    // The click already passed the canvas hit-test, so map into the image and
-    // clamp - edge/last-row clicks must still yield a readout (a strict
-    // `< nFrames` check silently dropped clicks on the bottom row).
-    const imgCol = Math.max(0, Math.min(kymo.lineLen - 1, ((mouseX - kymoPanX) / kymoZoom) / canvasW * kymo.lineLen));
-    const imgRow = Math.max(0, Math.min(kymo.nFrames - 1, ((mouseY - kymoPanY) / kymoZoom) / canvasH * kymo.nFrames));
+    const imgCol = Math.max(0, Math.min(dims.lineLen - 1, ((mouseX - view.panX) / view.zoom) / canvasW * dims.lineLen));
+    const imgRow = Math.max(0, Math.min(dims.nFrames - 1, ((mouseY - view.panY) / view.zoom) / canvasH * dims.nFrames));
     return { col: imgCol, row: imgRow };
   };
 
   const handleKymoMouseDown = (e: React.MouseEvent) => {
     kymoClickStartRef.current = { x: e.clientX, y: e.clientY };
+    const view = kymoViewLiveRef.current;
     setIsKymoDragging(true);
-    setKymoPanStart({ x: e.clientX, y: e.clientY, pX: kymoPanX, pY: kymoPanY });
+    setKymoPanStart({ x: e.clientX, y: e.clientY, pX: view.panX, pY: view.panY });
   };
 
   const handleKymoMouseMove = (e: React.MouseEvent) => {
     if (isKymoDragging && kymoPanStart) {
-      const canvas = kymoCanvasRef.current;
+      const canvas = activeKymoCanvasElement();
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
+      const scaleX = canvas.width / Math.max(1, rect.width);
+      const scaleY = canvas.height / Math.max(1, rect.height);
       const dx = (e.clientX - kymoPanStart.x) * scaleX;
       const dy = (e.clientY - kymoPanStart.y) * scaleY;
-      setKymoPanX(kymoPanStart.pX + dx);
-      setKymoPanY(kymoPanStart.pY + dy);
+      paintKymoLiveView({ zoom: kymoViewLiveRef.current.zoom, panX: kymoPanStart.pX + dx, panY: kymoPanStart.pY + dy });
     }
   };
 
   const handleKymoMouseUp = (e: React.MouseEvent) => {
-    // Click detection for intensity readout at (time, distance).
+    // Click detection for intensity readout at (time/depth, distance) + seek slice.
     if (kymoClickStartRef.current) {
       const dx = e.clientX - kymoClickStartRef.current.x;
       const dy = e.clientY - kymoClickStartRef.current.y;
@@ -9806,9 +10105,13 @@ function Show3D() {
           const distVal = pixelSize > 0 ? dist * pixelSize : dist;
           const distUnit = pixelSize > 0 ? unitSymbol(pixelUnit || "px") : "px";
           setKymoClickInfo({ timeVal, timeUnit, distVal, distUnit, intensity, col: dist, row: frame });
+          scrubToSlice(frame, false);
+          commitSlice(frame);
         } else {
           setKymoClickInfo(null);
         }
+      } else if (isKymoDragging) {
+        commitKymoViewState(kymoViewLiveRef.current);
       }
       kymoClickStartRef.current = null;
     }
@@ -9817,10 +10120,10 @@ function Show3D() {
   };
 
   const handleKymoTouchStart = (e: React.TouchEvent) => {
-    const canvas = kymoCanvasRef.current;
+    const canvas = activeKymoCanvasElement();
     if (!canvas) return;
     const now = Date.now();
-    const base = { zoom: kymoZoom, panX: kymoPanX, panY: kymoPanY };
+    const base = { ...kymoViewLiveRef.current };
     if (e.touches.length === 1) {
       const lastTap = lastKymoTapRef.current;
       if (lastTap && now - lastTap.time < 320) {
@@ -9846,7 +10149,7 @@ function Show3D() {
 
   const handleKymoTouchMove = (e: React.TouchEvent) => {
     const start = kymoTouchTransformRef.current;
-    const canvas = kymoCanvasRef.current;
+    const canvas = activeKymoCanvasElement();
     if (!start || !canvas) return;
     e.preventDefault();
     const rect = canvas.getBoundingClientRect();
@@ -9864,30 +10167,39 @@ function Show3D() {
       const imageX = (startCanvas.x - base.panX) / base.zoom;
       const imageY = (startCanvas.y - base.panY) / base.zoom;
       const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, base.zoom * (touchDistance(firstTouch, secondTouch) / start.startDistance)));
-      setKymoZoom(newZoom);
-      setKymoPanX(currentCanvas.x - imageX * newZoom);
-      setKymoPanY(currentCanvas.y - imageY * newZoom);
+      paintKymoLiveView({
+        zoom: newZoom,
+        panX: currentCanvas.x - imageX * newZoom,
+        panY: currentCanvas.y - imageY * newZoom,
+      });
       return;
     }
     if (start.mode === "pan" && e.touches.length === 1) {
       const touch = e.touches[0];
       const scaleX = canvas.width / Math.max(1, rect.width);
       const scaleY = canvas.height / Math.max(1, rect.height);
-      setKymoPanX(base.panX + (touch.clientX - start.startX) * scaleX);
-      setKymoPanY(base.panY + (touch.clientY - start.startY) * scaleY);
+      paintKymoLiveView({
+        zoom: kymoViewLiveRef.current.zoom,
+        panX: base.panX + (touch.clientX - start.startX) * scaleX,
+        panY: base.panY + (touch.clientY - start.startY) * scaleY,
+      });
     }
   };
 
   const handleKymoTouchEnd = (e: React.TouchEvent) => {
     if (e.touches.length > 0 || !kymoTouchTransformRef.current) return;
     kymoTouchTransformRef.current = null;
+    commitKymoViewState(kymoViewLiveRef.current);
   };
 
   const handleKymoReset = () => {
+    const reset = { zoom: 1, panX: 0, panY: 0 };
+    kymoViewLiveRef.current = reset;
     setKymoZoom(1);
     setKymoPanX(0);
     setKymoPanY(0);
     setKymoClickInfo(null);
+    paintKymoLiveView(reset);
   };
 
   const kymoNeedsReset = kymoZoom !== 1 || kymoPanX !== 0 || kymoPanY !== 0;
@@ -10242,6 +10554,7 @@ function Show3D() {
     }
     setPlaybackUiSliceIdx(next);
     setLiveSliceIdx(next);
+    drawKymoOverlayRef.current?.(next);
     if (transformActive || !renderGpuCachedSliceDirect(next)) setDisplaySliceIdx(next);
     if (commitLater) scheduleScrubModelCommit(next);
   };
@@ -10605,6 +10918,404 @@ function Show3D() {
       );
   })();
 
+  const hasKymoSidePanel = kymoReady;
+  const hasFftSidePanel = showFft && !fftLayoutOverlay && !fftLayoutBottom;
+  const hasPreviewSidePanel = previewVisible;
+  const hasSidePanel = hasKymoSidePanel || hasFftSidePanel || hasPreviewSidePanel;
+  const sidePanelW = hasPreviewSidePanel ? previewCanvasDims.w : canvasW;
+  const thumbnailsGapW = thumbnails && nSlices >= 1 ? 140 : 0;
+  const sideBySideNeededW = canvasW + thumbnailsGapW + sidePanelW + SPACING.SM + 16;
+  const stackSidePanels = hasSidePanel && (
+    rootLayoutWidth > 0 ? rootLayoutWidth < sideBySideNeededW : isMobileViewport
+  );
+  const imageRowWidth = canvasW + thumbnailsGapW + (hasSidePanel && !stackSidePanels ? SPACING.SM + sidePanelW : 0);
+  const topBarMaxWidth = Math.max(imageRowWidth, MAIN_TOOLBAR_MIN_WIDTH);
+  const decoupleBottomControls = controlsVisible && hasSidePanel && !stackSidePanels && canvasW < MAIN_CONTROLS_MIN_WIDTH;
+  const kymoInitialDims = kymoDimsRef.current.lineLen > 0
+    ? kymoDimsRef.current
+    : (profilePoints.length === 2
+      ? { lineLen: computeKymoLineLength(profilePoints[0].row, profilePoints[0].col, profilePoints[1].row, profilePoints[1].col), nFrames: nSlices }
+      : { lineLen: 0, nFrames: nSlices });
+
+  const mainControlsBlock = controlsVisible ? (
+    <>
+      <Box
+        data-show3d-controls="true"
+        sx={{
+          mt: `${SPACING.SM}px`,
+          display: "flex",
+          columnGap: `${SPACING.SM}px`,
+          rowGap: `${SPACING.XS}px`,
+          alignItems: "flex-start",
+          justifyContent: "flex-start",
+          width: decoupleBottomControls ? "auto" : "100%",
+          maxWidth: decoupleBottomControls
+            ? Math.max(COMBINED_BOTTOM_MIN_WIDTH, MAIN_CONTROLS_MIN_WIDTH)
+            : (hasSidePanel && !stackSidePanels ? Math.max(canvasW, MAIN_CONTROLS_MIN_WIDTH) : Math.max(canvasW, COMBINED_BOTTOM_MIN_WIDTH)),
+          flex: decoupleBottomControls ? "1 1 370px" : undefined,
+          boxSizing: "border-box",
+          flexWrap: "wrap",
+        }}
+      >
+        <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, flex: isMobileViewport ? "1 1 100%" : "0 0 auto", width: isMobileViewport ? "100%" : "auto", maxWidth: "100%", minWidth: isMobileViewport ? 0 : `min(100%, ${MAIN_CONTROLS_MIN_WIDTH}px)`, justifyContent: "center" }}>
+          {!isRgb && (<>
+          <Box sx={{ display: "flex", alignItems: "stretch", gap: `${SPACING.SM}px`, flexWrap: isMobileViewport ? "wrap" : "nowrap" }}>
+            <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, minWidth: 0 }}>
+              <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Scale</Typography>
+                <Select value={logScale ? "log" : "linear"} onChange={(e) => changeLogScale(e.target.value === "log")} size="small" sx={{ ...themedSelect, minWidth: 45, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "Intensity scale (linear or logarithmic)" }}>
+                  <MenuItem value="linear">Lin</MenuItem>
+                  <MenuItem value="log">Log</MenuItem>
+                </Select>
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title={perPanelHistogramEnabled ? "Stack-wide auto contrast. Turn off for independent panel clips." : "Automatic percentile-based contrast."}>
+                  {perPanelHistogramEnabled ? "Auto stack" : "Auto"}
+                </Typography>
+                <Switch checked={autoContrast} onChange={(e) => handleAutoContrastChange(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": perPanelHistogramEnabled ? "Toggle stack-wide automatic contrast" : "Toggle automatic percentile-based contrast" } }} />
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Colorbar</Typography>
+                <Switch checked={showColorbar} onChange={(e) => setShowColorbar(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle colorbar overlay" } }} />
+              </Box>
+              <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Color</Typography>
+                <Select
+                  size="small"
+                  value={panelCmapFor(colorTargetPanel)}
+                  onChange={(e) => setCmapForPanel(colorTargetPanel, e.target.value)}
+                  MenuProps={themedFastMenuProps}
+                  sx={{ ...themedSelect, minWidth: 60, fontSize: 10 }}
+                  inputProps={{ "aria-label": nPanels > 1 ? (colorShared ? "Shared colormap for all panels" : "Selected panel colormap") : "Image colormap" }}
+                >
+                  {COLORMAP_NAMES.map((name) => (<MenuItem key={name} value={name} dense>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>))}
+                </Select>
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Smooth</Typography>
+                <Switch checked={smooth} onChange={(e) => setSmooth(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle bilinear smoothing" } }} />
+                {!showDenoise && displayFilterBanner && (
+                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.accent }} title={displayFilterBanner}>
+                    {displayFilterBanner.split(" (")[0]}
+                  </Typography>
+                )}
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Diff</Typography>
+                <Select value={diffMode} onChange={(e) => setDiffMode(e.target.value)} size="small" sx={{ ...themedSelect, minWidth: 45, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "Difference mode (off, previous frame, first frame)" }}>
+                  <MenuItem value="off">Off</MenuItem>
+                  <MenuItem value="previous">Prev</MenuItem>
+                  <MenuItem value="first">First</MenuItem>
+                </Select>
+              </Box>
+            </Box>
+            {histogramPanel}
+          </Box>
+          {showDenoise && (
+          <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
+            {nPanels > 1 && (
+              <>
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title="Link denoise settings across all panels. Off edits only the selected panel.">Link Denoise</Typography>
+                <Switch checked={denoiseScopeAll} onChange={() => setDenoiseScope(denoiseScopeAll ? "panel" : "all")} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle linked denoise settings across panels" } }} />
+              </>
+            )}
+            <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title="Poisson (Anscombe): count-respecting smoothing for sparse EDS/counting data - recommended with Bin 2, sigma 6-10. Gaussian: simple smooth for decent-dose images. None: raw counts (use for anything quantitative).">Denoise</Typography>
+            <Select size="small" value={denoiseKnobsForPanel(scopedPanelForEdit).mode} onChange={(e) => { const value = String(e.target.value); setDisplayFilter(value); syncDenoisePanelKnob("mode", value); if (value !== "none" || (denoiseKnobsForPanel(scopedPanelForEdit).bin || 1) > 1) setDenoiseEnabled(true); }} MenuProps={themedMenuProps} sx={{ ...themedSelect, minWidth: 88, fontSize: 10 }} inputProps={{ "aria-label": denoiseScopeAll ? "Display-only denoise method for all panels" : "Display-only denoise method for selected panel" }}>
+              {[["none", "None"], ["gaussian", "Gaussian"], ["anscombe", "Poisson (Anscombe)"]].map(([mode, label]) => (
+                <MenuItem key={mode} value={mode}>{label}</MenuItem>
+              ))}
+            </Select>
+            <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted, minWidth: 40, display: "inline-block" }}>σ {(sigmaDraft ?? denoiseKnobsForPanel(scopedPanelForEdit).sigma).toFixed(1)}</Typography>
+            <Slider
+              value={sigmaDraft ?? denoiseKnobsForPanel(scopedPanelForEdit).sigma}
+              min={0} max={20} step={0.5}
+              onChange={(_, v) => { if (displayFilterOff) { setDisplayFilter("gaussian"); syncDenoisePanelKnob("mode", "gaussian"); } setSigmaDraft(v as number); }}
+              onChangeCommitted={(_, v) => { setDisplaySigma(v as number); syncDenoisePanelKnob("sigma", v as number); setSigmaDraft(null); if (displayFilterOff) { setDisplayFilter("gaussian"); syncDenoisePanelKnob("mode", "gaussian"); } setDenoiseEnabled(true); }}
+              size="small" sx={{ ...sliderStyles.small, width: 60 }}
+              aria-label="Display filter sigma in pixels"
+            />
+            <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title="Display-side 2x bin passes for SNR, combined with the denoise method. 1 is lossless.">Bin</Typography>
+            <Select size="small" value={String(denoiseKnobsForPanel(scopedPanelForEdit).bin || 1)} onChange={(e) => { const b = parseInt(e.target.value, 10); setSpatialBin(b); syncDenoisePanelKnob("bin", b); if (b > 1 || denoiseKnobsForPanel(scopedPanelForEdit).mode !== "none") setDenoiseEnabled(true); }} MenuProps={themedMenuProps} sx={{ ...themedSelect, minWidth: 40, fontSize: 10 }} inputProps={{ "aria-label": denoiseScopeAll ? "Display spatial bin factor for all panels" : "Display spatial bin factor for selected panel" }}>
+              {[1, 2, 4].map((b) => (<MenuItem key={b} value={String(b)}>{b}</MenuItem>))}
+            </Select>
+          </Box>
+          )}
+          {showFrequencyFilter && (
+          <Box sx={{ ...controlRow, ...mobileControlRowSx, width: "100%", maxWidth: "100%", border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
+            {nPanels > 1 && (
+              <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px`, flexWrap: "nowrap" }}>
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title="Link frequency filter settings across all panels. Off edits only the selected panel.">Link Filter</Typography>
+                <Switch checked={frequencyFilterScopeAll} onChange={() => setFrequencyFilterScope(frequencyFilterScopeAll ? "panel" : "all")} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle linked frequency filter settings across panels" } }} />
+              </Box>
+            )}
+            <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px`, flexWrap: "nowrap" }}>
+              <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title="Low-pass removes fine detail; High-pass removes slow background; Band-pass isolates a periodicity.">Filter</Typography>
+              <Select size="small" value={frequencyKnobsForPanel(scopedPanelForEdit).mode} onChange={(event) => { const mode = String(event.target.value); setFrequencyFilter(mode); syncFrequencyPanelKnob("mode", mode); if (mode !== "none") setFrequencyFilterEnabled(true); }} MenuProps={themedMenuProps} sx={{ ...themedSelect, minWidth: 84, fontSize: 10 }} inputProps={{ "aria-label": frequencyFilterScopeAll ? "Frequency filter mode for all panels" : "Frequency filter mode for selected panel" }}>
+                <MenuItem value="none">None</MenuItem>
+                <MenuItem value="lowpass">Low-pass</MenuItem>
+                <MenuItem value="highpass">High-pass</MenuItem>
+                <MenuItem value="bandpass">Band-pass</MenuItem>
+              </Select>
+            </Box>
+            {frequencyKnobsForPanel(scopedPanelForEdit).mode === "bandpass" ? (<>
+              <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px`, flexWrap: "nowrap" }}>
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted, minWidth: 84, display: "inline-block" }}>Center {frequencyValueLabel(frequencyDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).center)}</Typography>
+                <Slider value={frequencyDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).center} min={0} max={1} step={0.005} onChange={(_, value) => setFrequencyDraft(value as number)} onChangeCommitted={(_, value) => { setFrequencyFilterCenter(value as number); syncFrequencyPanelKnob("center", value as number); setFrequencyDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Band-pass center as fraction of Nyquist" />
+              </Box>
+              <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px`, flexWrap: "nowrap" }}>
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted, minWidth: 80, display: "inline-block" }}>Width {frequencyValueLabel(frequencyWidthDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).width)}</Typography>
+                <Slider value={frequencyWidthDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).width} min={0.01} max={1} step={0.005} onChange={(_, value) => setFrequencyWidthDraft(value as number)} onChangeCommitted={(_, value) => { setFrequencyFilterWidth(value as number); syncFrequencyPanelKnob("width", value as number); setFrequencyWidthDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Band-pass width as fraction of Nyquist" />
+              </Box>
+            </>) : (<>
+              <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px`, flexWrap: "nowrap" }}>
+                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted, minWidth: 84, display: "inline-block" }}>Cutoff {frequencyValueLabel(frequencyDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).cutoff)}</Typography>
+                <Slider value={frequencyDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).cutoff} min={0} max={1} step={0.005} disabled={!frequencyFilterActive(frequencyKnobsForPanel(scopedPanelForEdit).mode)} onChange={(_, value) => setFrequencyDraft(value as number)} onChangeCommitted={(_, value) => { setFrequencyFilterCutoff(value as number); syncFrequencyPanelKnob("cutoff", value as number); setFrequencyDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Frequency cutoff as fraction of Nyquist" />
+              </Box>
+            </>)}
+          </Box>
+          )}
+          </>)}
+        </Box>
+        <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: `${SPACING.XS}px`, flex: "0 1 auto", minWidth: 0, maxWidth: "100%", justifyContent: "center" }}>
+          <Box sx={{ ...controlRow, ...mobileControlRowSx, width: "fit-content", maxWidth: "100%", flexWrap: "nowrap", border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg, boxSizing: "border-box" }}>
+            <Stack direction="row" spacing={0} sx={{ flexShrink: 0, mr: 0.5 }}>
+              <IconButton size="small" onClick={() => playFromCurrentFrame(-1)} sx={{ color: reverse && playing ? themeColors.accent : themeColors.textMuted, p: 0.25 }} aria-label="Play in reverse" title="Play reverse">
+                <FastRewindIcon sx={{ fontSize: 18 }} />
+              </IconButton>
+              <PlayPauseButton playing={playing} color={themeColors.accent}
+                onToggle={() => { if (playing) pausePlayback(); else playFromCurrentFrame(); }} />
+              <IconButton size="small" onClick={() => playFromCurrentFrame(1)} sx={{ color: !reverse && playing ? themeColors.accent : themeColors.textMuted, p: 0.25 }} aria-label="Play forward" title="Play forward">
+                <FastForwardIcon sx={{ fontSize: 18 }} />
+              </IconButton>
+              <IconButton size="small" onClick={stopPlayback} sx={{ color: themeColors.textMuted, p: 0.25 }} aria-label="Stop and rewind to start" title="Stop">
+                <StopIcon sx={{ fontSize: 16 }} />
+              </IconButton>
+            </Stack>
+            {loop ? (
+              <Slider ref={playbackSliderRef} value={[loopStart, visibleSliceIdx, effectiveLoopEnd]} onPointerDownCapture={handleLoopSliderPointerDownCapture} onChange={(_, v) => { const vals = v as number[]; if (vals[0] !== loopStart) setLoopStart(vals[0]); if (vals[1] !== visibleSliceIdx) scrubToSlice(vals[1]); if (vals[2] !== effectiveLoopEnd) setLoopEnd(vals[2]); }} onChangeCommitted={(_, v) => { const vals = v as number[]; if (vals[0] !== loopStart) setLoopStart(vals[0]); commitSlice(vals[1]); if (vals[2] !== effectiveLoopEnd) setLoopEnd(vals[2]); }} disableSwap min={0} max={nSlices - 1} size="small" valueLabelDisplay="auto" valueLabelFormat={(v) => formatFrameValueLabel(v)} marks={bookmarkedFrameMarks} aria-label={`Loop range and current ${dimLabel.toLowerCase()} (frame ${visibleSliceIdx + 1} of ${nSlices}, loop ${loopStart + 1} to ${effectiveLoopEnd + 1})`} sx={{ ...sliderStyles.small, width: 150, flex: "0 1 150px", minWidth: 90, "& .MuiSlider-thumb[data-index='0']": { width: 8, height: 8, bgcolor: themeColors.textMuted }, "& .MuiSlider-thumb[data-index='1']": { width: 12, height: 12 }, "& .MuiSlider-thumb[data-index='2']": { width: 8, height: 8, bgcolor: themeColors.textMuted }, "& .MuiSlider-mark": { bgcolor: "#ffc107", width: 5, height: 5, borderRadius: "50%", top: "50%", transform: "translate(-50%, -50%)" }, "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px", maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }} />
+            ) : (
+              <Slider ref={playbackSliderRef} value={visibleSliceIdx} onPointerDownCapture={handleLoopSliderPointerDownCapture} onChange={(_, v) => scrubToSlice(v as number)} onChangeCommitted={(_, v) => commitSlice(v as number)} min={0} max={nSlices - 1} size="small" valueLabelDisplay="auto" valueLabelFormat={(v) => formatFrameValueLabel(v)} marks={bookmarkedFrameMarks} aria-label={`Current ${dimLabel.toLowerCase()} (${visibleSliceIdx + 1} of ${nSlices})`} sx={{ ...sliderStyles.small, width: 150, flex: "0 1 150px", minWidth: 90, "& .MuiSlider-mark": { bgcolor: "#ffc107", width: 5, height: 5, borderRadius: "50%", top: "50%", transform: "translate(-50%, -50%)" }, "& .MuiSlider-valueLabel": { maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }} />
+            )}
+            <span
+              key={`${visibleSliceIdx}/${nSlices}`}
+              ref={playbackLiveCountRef}
+              data-show3d-playback-count="true"
+              style={{
+                fontSize: 10,
+                fontFamily: UI_FONT,
+                color: themeColors.textMuted,
+                minWidth: `${String(nSlices).length * 2 + 1}ch`,
+                fontVariantNumeric: "tabular-nums",
+                textAlign: "right",
+                flexShrink: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {`${visibleSliceIdx + 1}/${nSlices}`}
+            </span>
+            <IconButton size="small" onClick={() => toggleFrameBookmark(visibleSliceIdx)} aria-pressed={currentFrameBookmarked} aria-label={`${currentFrameBookmarked ? "Unstar" : "Star"} frame ${visibleSliceIdx + 1}`} title={`${currentFrameBookmarked ? "Unstar" : "Star"} this frame (s)`} sx={{ color: currentFrameBookmarked ? "#ffc107" : themeColors.textMuted, p: 0.25, width: 22, height: 22, flexShrink: 0, "&:hover": { color: currentFrameBookmarked ? "#ffc107" : themeColors.text } }}>
+              {currentFrameBookmarked ? <StarIcon sx={{ fontSize: 18 }} /> : <StarBorderIcon sx={{ fontSize: 18 }} />}
+            </IconButton>
+            <Badge
+              badgeContent={playbackPathLength > 0 ? 1 : 0}
+              invisible={playbackPathLength === 0}
+              sx={{ "& .MuiBadge-badge": { bgcolor: themeColors.accent, color: "#fff", fontSize: 9, fontWeight: 600, minWidth: 12, height: 12, px: 0.25 } }}
+            >
+              <Button
+                size="small"
+                sx={{ minWidth: 0, px: 0.6, py: 0.1, fontSize: 10, lineHeight: 1.2, textTransform: "none", color: playbackPathLength > 0 ? themeColors.accent : themeColors.textMuted, flexShrink: 0 }}
+                onClick={(e) => setPlaybackStyleMenuAnchor(e.currentTarget)}
+                aria-label="More playback style options"
+                aria-haspopup="menu"
+                title={`Playback style: ${playbackStyleSummary}`}
+              >
+                More
+              </Button>
+            </Badge>
+            <Menu
+              anchorEl={playbackStyleMenuAnchor}
+              open={Boolean(playbackStyleMenuAnchor)}
+              onClose={() => setPlaybackStyleMenuAnchor(null)}
+              {...themedMenuProps}
+              slotProps={{ ...themedMenuProps.slotProps, list: { "aria-label": "Playback style options" } }}
+            >
+              <Box sx={{ px: 1.5, py: 0.75, minWidth: 240 }}>
+                <Typography sx={{ fontSize: 11, fontWeight: 700, color: themeColors.text, mb: 0.5 }}>Play Style</Typography>
+                <Typography sx={{ fontSize: 10, color: themeColors.textMuted, mb: 0.75 }} title="Changes only playback_path. Loop, Bounce, fps, and range stay user-controlled in the playback row.">
+                  {playbackStyleSummary} · uses current range
+                </Typography>
+                <Box sx={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 0.5 }}>
+                  <Button size="small" sx={playbackStyleButtonSx("linear")} aria-pressed={playbackStyleActive === "linear"} onClick={() => applyPlaybackStylePreset("linear")} title="Use the current loop range at constant frame spacing.">Linear</Button>
+                  <Button size="small" sx={playbackStyleButtonSx("power-in")} aria-pressed={playbackStyleActive === "power-in"} onClick={() => applyPlaybackStylePreset("power-in")} title="Start slowly, then accelerate through the current range.">Power In</Button>
+                  <Button size="small" sx={playbackStyleButtonSx("power-out")} aria-pressed={playbackStyleActive === "power-out"} onClick={() => applyPlaybackStylePreset("power-out")} title="Move quickly at first, then settle near the end of the current range.">Power Out</Button>
+                  <Button size="small" sx={playbackStyleButtonSx("ease-in-out")} aria-pressed={playbackStyleActive === "ease-in-out"} onClick={() => applyPlaybackStylePreset("ease-in-out")} title="Smoothly accelerate, then decelerate through the current range.">Ease In/Out</Button>
+                </Box>
+              </Box>
+            </Menu>
+          </Box>
+          <Box sx={{ ...controlRow, ...mobileControlRowSx, width: "fit-content", maxWidth: "100%", flexWrap: "wrap", border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg, boxSizing: "border-box" }}>
+            <Box sx={{ display: "flex", alignItems: "center", gap: isMobileViewport ? "4px" : `${SPACING.SM}px`, flexShrink: 0 }}>
+              <Typography sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, flexShrink: 0 }}>fps</Typography>
+              <Slider value={playbackFps} min={1} max={MAX_PLAYBACK_FPS} step={1} onChange={(_, v) => setPlaybackFps(v as number)} size="small" sx={{ ...sliderStyles.small, width: isMobileViewport ? 72 : 44, mx: isMobileViewport ? "6px" : 0, flexShrink: 0 }} aria-label="Playback frames per second" valueLabelDisplay="auto" />
+              <Typography sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, minWidth: isMobileViewport ? 16 : 20, flexShrink: 0 }}>{Math.round(playbackFps)}</Typography>
+            </Box>
+            <Box title="Moving average window" sx={{ display: "flex", alignItems: "center", gap: isMobileViewport ? "4px" : `${SPACING.SM}px`, flexShrink: 0 }}>
+              <Typography sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, flexShrink: 0 }}>avg</Typography>
+              <LiveNumberSlider
+                value={avgWindow}
+                min={1}
+                max={15}
+                step={1}
+                onLiveChange={previewAvgWindow}
+                onCommit={commitAvgWindow}
+                sx={{ ...sliderStyles.small, width: isMobileViewport ? 40 : 44, mx: isMobileViewport ? "3px" : 0, flexShrink: 0 }}
+                ariaLabel="Moving average window"
+              />
+              <Typography ref={avgWindowLabelRef} sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, minWidth: 16, flexShrink: 0 }}>{Math.round(avgWindow || 1)}</Typography>
+            </Box>
+            <Box sx={{ display: "flex", alignItems: "center", gap: isMobileViewport ? "4px" : `${SPACING.SM}px`, flexShrink: 0 }}>
+              <Typography sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, flexShrink: 0 }}>Loop</Typography>
+              <Switch size="small" checked={loop} onChange={() => setLoop(!loop)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={{ input: { "aria-label": "Toggle loop playback" } }} />
+            </Box>
+            <Box sx={{ display: "flex", alignItems: "center", gap: isMobileViewport ? "4px" : `${SPACING.SM}px`, flexShrink: 0 }}>
+              <Typography sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, flexShrink: 0 }}>Bounce</Typography>
+              <Switch size="small" checked={boomerang} onChange={() => setBoomerang(!boomerang)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={{ input: { "aria-label": "Toggle bounce playback" } }} />
+            </Box>
+          </Box>
+        </Box>
+      </Box>
+      {showLens && (
+        <Box sx={{ mt: `${SPACING.XS}px`, display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, width: "fit-content" }}>
+          <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
+            <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Lens {lensMag}×</Typography>
+            <Slider value={lensMag} min={2} max={8} step={1} onChange={(_, v) => setLensMag(v as number)} size="small" sx={{ ...sliderStyles.small, width: 35 }} aria-label="Lens magnification" valueLabelDisplay="auto" />
+            <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>{lensDisplaySize}px</Typography>
+            <Slider value={lensDisplaySize} min={64} max={256} step={16} onChange={(_, v) => setLensDisplaySize(v as number)} size="small" sx={{ ...sliderStyles.small, width: 35 }} aria-label="Lens display size in pixels" valueLabelDisplay="auto" />
+          </Box>
+        </Box>
+      )}
+    </>
+  ) : null;
+
+  const fftControlsBlock = controlsVisible ? (
+    <Box
+      sx={{
+        mt: `${SPACING.SM}px`,
+        display: "flex",
+        gap: `${SPACING.SM}px`,
+        width: "100%",
+        maxWidth: Math.max(canvasW, SIDE_CONTROLS_MIN_WIDTH),
+        minWidth: decoupleBottomControls ? `min(100%, ${SIDE_CONTROLS_MIN_WIDTH}px)` : undefined,
+        flex: decoupleBottomControls ? "1 1 350px" : undefined,
+        boxSizing: "border-box",
+        flexWrap: isMobileViewport ? "wrap" : "nowrap",
+      }}
+    >
+      <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, flex: 1, minWidth: 0, justifyContent: "center" }}>
+        <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
+          <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Scale</Typography>
+          <Select value={fftLogScale ? "log" : "linear"} onChange={(e) => setFftLogScale(e.target.value === "log")} size="small" sx={{ ...themedSelect, minWidth: 45, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "FFT intensity scale (linear or logarithmic)" }}>
+            <MenuItem value="linear">Lin</MenuItem>
+            <MenuItem value="log">Log</MenuItem>
+          </Select>
+          <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Auto</Typography>
+          <Switch checked={fftAuto} onChange={(e) => setFftAuto(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle automatic FFT contrast" } }} />
+          {roiFftActive && fftCropDims && (
+            <>
+              <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Win</Typography>
+              <Switch checked={fftWindow} onChange={(e) => setFftWindow(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle Hann windowing before FFT" } }} />
+            </>
+          )}
+        </Box>
+        <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
+          <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Color</Typography>
+          <Select value={fftColormap} onChange={(e) => setFftColormap(String(e.target.value))} size="small" sx={{ ...themedSelect, minWidth: 60, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "FFT colormap" }}>
+            {COLORMAP_NAMES.map((name) => (<MenuItem key={name} value={name}>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>))}
+          </Select>
+          <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Colorbar</Typography>
+          <Switch checked={fftShowColorbar} onChange={(e) => setFftShowColorbar(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle FFT colorbar overlay" } }} />
+        </Box>
+      </Box>
+      <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end", justifyContent: "center" }}>
+        <Histogram
+          data={fftHistogramData}
+          pinBinsToRange
+          vminPct={fftVminPct}
+          vmaxPct={fftVmaxPct}
+          onRangeChange={(min, max) => { setFftVminPct(min); setFftVmaxPct(max); }}
+          width={110}
+          height={58}
+          valueDecimals={2}
+          labelFontFamily={UI_FONT}
+          theme={themeInfo.theme}
+          dataMin={fftDataRange.min}
+          dataMax={fftDataRange.max}
+        />
+      </Box>
+    </Box>
+  ) : null;
+
+  const kymoControlsBlock = controlsVisible ? (
+    <Box
+      sx={{
+        mt: `${SPACING.SM}px`,
+        display: "flex",
+        gap: `${SPACING.SM}px`,
+        width: "100%",
+        maxWidth: decoupleBottomControls ? Math.max(canvasW, SIDE_CONTROLS_MIN_WIDTH) : Math.max(canvasW, SIDE_CONTROLS_MIN_WIDTH),
+        minWidth: decoupleBottomControls ? `min(100%, ${SIDE_CONTROLS_MIN_WIDTH}px)` : undefined,
+        flex: decoupleBottomControls ? "1 1 350px" : undefined,
+        boxSizing: "border-box",
+        flexWrap: isMobileViewport ? "wrap" : "nowrap",
+      }}
+    >
+      <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, flex: 1, minWidth: 0, justifyContent: "center" }}>
+        <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
+          <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Scale</Typography>
+          <Select value={kymoLogScale ? "log" : "linear"} onChange={(e) => setKymoLogScale(e.target.value === "log")} size="small" sx={{ ...themedSelect, minWidth: 45, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "Kymograph intensity scale (linear or logarithmic)" }}>
+            <MenuItem value="linear">Lin</MenuItem>
+            <MenuItem value="log">Log</MenuItem>
+          </Select>
+          <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Auto</Typography>
+          <Switch checked={kymoAuto} onChange={(e) => setKymoAuto(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle automatic kymograph contrast" } }} />
+        </Box>
+        <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
+          <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Color</Typography>
+          <Select value={kymoColormap} onChange={(e) => setKymoColormap(String(e.target.value))} size="small" sx={{ ...themedSelect, minWidth: 60, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "Kymograph colormap" }}>
+            {COLORMAP_NAMES.map((name) => (<MenuItem key={name} value={name}>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>))}
+          </Select>
+          <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Colorbar</Typography>
+          <Switch checked={kymoShowColorbar} onChange={(e) => setKymoShowColorbar(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle kymograph colorbar overlay" } }} />
+        </Box>
+      </Box>
+      <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end", justifyContent: "center" }}>
+        <Histogram
+          data={kymoHistogramData}
+          pinBinsToRange
+          vminPct={kymoVminPct}
+          vmaxPct={kymoVmaxPct}
+          onRangeChange={(min, max) => {
+            kymoRangePctLiveRef.current = { vminPct: min, vmaxPct: max };
+            const kymoGpu = kymoGpuRef.current;
+            if (kymoGpuActiveRef.current && kymoGpu && kymoGpu.hasResidentStack()) {
+              const gpuCtx = ensureKymoGpuContext(canvasW, canvasH);
+              const dims = kymoGpu.getDims();
+              if (gpuCtx && dims.lineLen >= 2 && dims.nFrames >= 1) {
+                const params = buildKymoDisplayParams(dims);
+                params.vminPct = min;
+                params.vmaxPct = max;
+                kymoGpu.renderOnly(gpuCtx, params, false);
+              }
+            }
+            setKymoVminPct(min);
+            setKymoVmaxPct(max);
+          }}
+          width={110}
+          height={58}
+          valueDecimals={2}
+          labelFontFamily={UI_FONT}
+          theme={themeInfo.theme}
+          dataMin={kymoDataRange.min}
+          dataMax={kymoDataRange.max}
+        />
+      </Box>
+    </Box>
+  ) : null;
+
   return (
     <Box
       ref={rootRef}
@@ -10682,30 +11393,9 @@ function Show3D() {
       )}
       {!folderWaiting && (canRenderLive || !hasSavedStaticFallback) && (
       <>
-      <Stack
-        direction="row"
-        spacing={`${SPACING.SM}px`}
-        alignItems="flex-start"
-        sx={{
-          flexWrap: showFft && fftLayoutBottom ? "wrap" : "nowrap",
-          width: "100%",
-          maxWidth: "100%",
-          minWidth: 0,
-          boxSizing: "border-box",
-          "@media (max-width: 900px)": {
-            flexDirection: "column",
-            alignItems: "stretch",
-            flexWrap: "nowrap",
-            "& > :not(style) + :not(style)": {
-              marginLeft: "0 !important",
-              marginTop: `${SPACING.SM}px`,
-            },
-          },
-        }}
-      >
-        <Box sx={{ width: mainPanelWidth, maxWidth: "100%", flexShrink: showFft && fftLayoutBottom ? 0 : 1, boxSizing: "border-box" }}>
+      <Box sx={{ width: "100%", maxWidth: topBarMaxWidth, boxSizing: "border-box" }}>
           {/* Title row */}
-          {showTitle && <Typography variant="caption" sx={{ ...typography.label, color: themeColors.accent, mb: `${SPACING.XS}px`, display: "block", height: 16, lineHeight: "16px", overflow: "hidden" }}>
+          {showTitle && <Typography variant="caption" sx={{ ...typography.label, color: themeColors.accent, mb: `${SPACING.XS}px`, display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: "4px", rowGap: "2px", minHeight: 16, lineHeight: "16px" }}>
             {title || "Image"}
             <RenderPathBadge
               colors={themeColors}
@@ -10925,7 +11615,7 @@ function Show3D() {
           )}
           {/* Analysis and display controls row. */}
           {controlsVisible && (
-          <Box ref={toolControlsRef} data-show3d-tool-controls="true" sx={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "4px", mb: `${SPACING.XS}px`, minHeight: 28 }}>
+          <Box data-show3d-tool-controls="true" sx={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "4px", mb: `${SPACING.XS}px`, minHeight: 28 }}>
             {visiblePanelCount > 1 && (
               <>
                 <Typography sx={{ ...typography.label, fontSize: 10, ml: "2px" }}>Columns</Typography>
@@ -10972,7 +11662,23 @@ function Show3D() {
             {profileActive && (
               <>
                 <Typography sx={{ ...typography.label, fontSize: 10, ml: "4px" }}>W</Typography>
-                <Slider value={profileWidth} min={1} max={15} step={1} onChange={(_, v) => setProfileWidth(v as number)} size="small" valueLabelDisplay="auto" sx={{ width: 60, ml: "2px" }} aria-label={`Profile width ${profileWidth} px`} />
+                <LiveNumberSlider
+                  value={profileWidth}
+                  min={1}
+                  max={15}
+                  step={1}
+                  onLiveChange={(nextW) => {
+                    liveProfileWidthRef.current = nextW;
+                    const activePts = liveProfilePointsRef.current ?? profilePoints;
+                    if (activePts.length === 2) scheduleLiveProfileDragUpdate(activePts, nextW);
+                  }}
+                  onCommit={(nextW) => {
+                    liveProfileWidthRef.current = null;
+                    setProfileWidth(nextW);
+                  }}
+                  sx={{ width: 60, ml: "2px", mr: "6px" }}
+                  ariaLabel={`Profile width ${profileWidth} px`}
+                />
               </>
             )}
             {(nPanels || 1) === 1 && (
@@ -11596,6 +12302,36 @@ function Show3D() {
             </Box>
           </Box>
           )}
+      </Box>
+      <Stack
+        direction={stackSidePanels ? "column" : "row"}
+        spacing={`${SPACING.SM}px`}
+        alignItems="flex-start"
+        sx={{
+          flexWrap: showFft && fftLayoutBottom ? "wrap" : "nowrap",
+          width: "100%",
+          maxWidth: "100%",
+          minWidth: 0,
+          boxSizing: "border-box",
+          ...(stackSidePanels ? {
+            alignItems: "stretch",
+            "& > :not(style) + :not(style)": {
+              marginLeft: "0 !important",
+              marginTop: `${SPACING.SM}px`,
+            },
+          } : {}),
+        }}
+      >
+        <Box
+          sx={{
+            width: hasSidePanel && !stackSidePanels ? mainPanelWidth : "100%",
+            maxWidth: hasSidePanel && !stackSidePanels
+              ? canvasW + thumbnailsGapW
+              : Math.max(canvasW + thumbnailsGapW, COMBINED_BOTTOM_MIN_WIDTH),
+            flexShrink: showFft && fftLayoutBottom ? 0 : 1,
+            boxSizing: "border-box",
+          }}
+        >
           {/* The frame's label, above the one panel. Both lines share one grid cell: the hidden longest label holds the
               height and the visible one, written straight to the page while playing, follows the frame. */}
           {showPanelTitles !== false && (nPanels || 1) <= 1 && longestFrameLabel && (
@@ -12254,7 +12990,7 @@ function Show3D() {
           )}
           {/* Line profile sparkline */}
           {profileActive && (
-            <Box sx={{ mt: `${SPACING.XS}px`, boxSizing: "border-box" }}>
+            <Box sx={{ mt: `${SPACING.XS}px`, width: "100%", maxWidth: hasSidePanel && !stackSidePanels ? canvasW : Math.max(canvasW, 360), boxSizing: "border-box" }}>
               <canvas
                 ref={profileCanvasRef}
                 onMouseMove={handleProfileMouseMove}
@@ -12273,7 +13009,7 @@ function Show3D() {
           )}
           {/* ROI sparkline plot */}
           {effectiveRoiActive && showRoiPlot && roiPlotData && roiPlotData.byteLength >= 4 && (
-            <Box sx={{ mt: `${SPACING.XS}px`, boxSizing: "border-box" }}>
+            <Box sx={{ mt: `${SPACING.XS}px`, width: "100%", maxWidth: canvasW, boxSizing: "border-box" }}>
               <canvas
                 ref={roiPlotCanvasRef}
                 style={{ width: "100%", height: 76, display: "block", border: `1px solid ${themeColors.border}` }}
@@ -12282,262 +13018,12 @@ function Show3D() {
               />
             </Box>
           )}
-          {/* Image controls stay content-sized so multi-panel stacks do not
-              create a large empty gutter between display and playback rows. */}
-          {controlsVisible && (
-            <Box sx={{ mt: `${SPACING.SM}px`, display: "flex", columnGap: `${SPACING.SM}px`, rowGap: `${SPACING.XS}px`, alignItems: "flex-start", justifyContent: "flex-start", width: "fit-content", maxWidth: "100%", boxSizing: "border-box", flexWrap: "wrap" }}>
-              <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, flex: isMobileViewport ? "1 1 100%" : "0 0 auto", width: isMobileViewport ? "100%" : "auto", maxWidth: "100%", minWidth: 0, justifyContent: "center" }}>
-                {/* True-color figure stacks: hide colormap / intensity / Smooth;
-                    paper figures are already final pixels. */}
-                {!isRgb && (<>
-                {/* Scale and Color rows, the histogram beside them as tall as both: no gap under the image */}
-                <Box sx={{ display: "flex", alignItems: "stretch", gap: `${SPACING.SM}px`, flexWrap: isMobileViewport ? "wrap" : "nowrap" }}>
-                  <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, minWidth: 0 }}>
-                    {/* Row 1: Scale + Auto + Colorbar */}
-                    <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Scale</Typography>
-                      <Select value={logScale ? "log" : "linear"} onChange={(e) => changeLogScale(e.target.value === "log")} size="small" sx={{ ...themedSelect, minWidth: 45, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "Intensity scale (linear or logarithmic)" }}>
-                        <MenuItem value="linear">Lin</MenuItem>
-                        <MenuItem value="log">Log</MenuItem>
-                      </Select>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title={perPanelHistogramEnabled ? "Stack-wide auto contrast. Turn off for independent panel clips." : "Automatic percentile-based contrast."}>
-                        {perPanelHistogramEnabled ? "Auto stack" : "Auto"}
-                      </Typography>
-                      <Switch checked={autoContrast} onChange={(e) => handleAutoContrastChange(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": perPanelHistogramEnabled ? "Toggle stack-wide automatic contrast" : "Toggle automatic percentile-based contrast" } }} />
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Colorbar</Typography>
-                      <Switch checked={showColorbar} onChange={(e) => setShowColorbar(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle colorbar overlay" } }} />
-                    </Box>
-                    {/* Row 2: Color + Smooth + Diff */}
-                    <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Color</Typography>
-                      <Select
-                        size="small"
-                        value={panelCmapFor(colorTargetPanel)}
-                        onChange={(e) => setCmapForPanel(
-                          colorTargetPanel,
-                          e.target.value,
-                        )}
-                        MenuProps={themedFastMenuProps}
-                        sx={{ ...themedSelect, minWidth: 60, fontSize: 10 }}
-                        inputProps={{ "aria-label": nPanels > 1 ? (colorShared ? "Shared colormap for all panels" : "Selected panel colormap") : "Image colormap" }}
-                      >
-                        {COLORMAP_NAMES.map((name) => (<MenuItem key={name} value={name} dense>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>))}
-                      </Select>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Smooth</Typography>
-                      <Switch checked={smooth} onChange={(e) => setSmooth(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle bilinear smoothing" } }} />
-                      {!showDenoise && displayFilterBanner && (
-                        /* House rule: an active reduction is never invisible,
-                           even with the denoise controls row hidden. */
-                        <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.accent }} title={displayFilterBanner}>
-                          {displayFilterBanner.split(" (")[0]}
-                        </Typography>
-                      )}
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Diff</Typography>
-                      <Select value={diffMode} onChange={(e) => setDiffMode(e.target.value)} size="small" sx={{ ...themedSelect, minWidth: 45, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "Difference mode (off, previous frame, first frame)" }}>
-                        <MenuItem value="off">Off</MenuItem>
-                        <MenuItem value="previous">Prev</MenuItem>
-                        <MenuItem value="first">First</MenuItem>
-                      </Select>
-                    </Box>
-                  </Box>
-                  {histogramPanel}
-                </Box>
-                {/* Row 3 (toggle-gated): display-only denoise for sparse map stacks (EDS, low dose) */}
-                {showDenoise && (
-                <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
-                  {nPanels > 1 && (
-                    <>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title="Link denoise settings across all panels. Off edits only the selected panel.">Link Denoise</Typography>
-                      <Switch checked={denoiseScopeAll} onChange={() => setDenoiseScope(denoiseScopeAll ? "panel" : "all")} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle linked denoise settings across panels" } }} />
-                    </>
-                  )}
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title="Poisson (Anscombe): count-respecting smoothing for sparse EDS/counting data - recommended with Bin 2, sigma 6-10. Gaussian: simple smooth for decent-dose images. None: raw counts (use for anything quantitative).">Denoise</Typography>
-                  <Select size="small" value={denoiseKnobsForPanel(scopedPanelForEdit).mode} onChange={(e) => { const value = String(e.target.value); setDisplayFilter(value); syncDenoisePanelKnob("mode", value); if (value !== "none" || (denoiseKnobsForPanel(scopedPanelForEdit).bin || 1) > 1) setDenoiseEnabled(true); }} MenuProps={themedMenuProps} sx={{ ...themedSelect, minWidth: 88, fontSize: 10 }} inputProps={{ "aria-label": denoiseScopeAll ? "Display-only denoise method for all panels" : "Display-only denoise method for selected panel" }}>
-                    {[["none", "None"], ["gaussian", "Gaussian"], ["anscombe", "Poisson (Anscombe)"]].map(([mode, label]) => (
-                      <MenuItem key={mode} value={mode}>{label}</MenuItem>
-                    ))}
-                  </Select>
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted, minWidth: 40, display: "inline-block" }}>σ {(sigmaDraft ?? denoiseKnobsForPanel(scopedPanelForEdit).sigma).toFixed(1)}</Typography>
-                  <Slider
-                    value={sigmaDraft ?? denoiseKnobsForPanel(scopedPanelForEdit).sigma}
-                    min={0} max={20} step={0.5}
-                    onChange={(_, v) => { if (displayFilterOff) { setDisplayFilter("gaussian"); syncDenoisePanelKnob("mode", "gaussian"); } setSigmaDraft(v as number); }}
-                    onChangeCommitted={(_, v) => { setDisplaySigma(v as number); syncDenoisePanelKnob("sigma", v as number); setSigmaDraft(null); if (displayFilterOff) { setDisplayFilter("gaussian"); syncDenoisePanelKnob("mode", "gaussian"); } setDenoiseEnabled(true); }}
-                    size="small" sx={{ ...sliderStyles.small, width: 60 }}
-                    aria-label="Display filter sigma in pixels"
-                  />
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title="Display-side 2x bin passes for SNR, combined with the denoise method. 1 is lossless.">Bin</Typography>
-                  <Select size="small" value={String(denoiseKnobsForPanel(scopedPanelForEdit).bin || 1)} onChange={(e) => { const b = parseInt(e.target.value, 10); setSpatialBin(b); syncDenoisePanelKnob("bin", b); if (b > 1 || denoiseKnobsForPanel(scopedPanelForEdit).mode !== "none") setDenoiseEnabled(true); }} MenuProps={themedMenuProps} sx={{ ...themedSelect, minWidth: 40, fontSize: 10 }} inputProps={{ "aria-label": denoiseScopeAll ? "Display spatial bin factor for all panels" : "Display spatial bin factor for selected panel" }}>
-                    {[1, 2, 4].map((b) => (<MenuItem key={b} value={String(b)}>{b}</MenuItem>))}
-                  </Select>
-                </Box>
-                )}
-                {showFrequencyFilter && (
-                <Box sx={{ ...controlRow, ...mobileControlRowSx, width: "100%", maxWidth: "100%", border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
-                  {nPanels > 1 && (
-                    <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px`, flexWrap: "nowrap" }}>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title="Link frequency filter settings across all panels. Off edits only the selected panel.">Link Filter</Typography>
-                      <Switch checked={frequencyFilterScopeAll} onChange={() => setFrequencyFilterScope(frequencyFilterScopeAll ? "panel" : "all")} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle linked frequency filter settings across panels" } }} />
-                    </Box>
-                  )}
-                  <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px`, flexWrap: "nowrap" }}>
-                    <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }} title="Low-pass removes fine detail; High-pass removes slow background; Band-pass isolates a periodicity.">Filter</Typography>
-                    <Select size="small" value={frequencyKnobsForPanel(scopedPanelForEdit).mode} onChange={(event) => { const mode = String(event.target.value); setFrequencyFilter(mode); syncFrequencyPanelKnob("mode", mode); if (mode !== "none") setFrequencyFilterEnabled(true); }} MenuProps={themedMenuProps} sx={{ ...themedSelect, minWidth: 84, fontSize: 10 }} inputProps={{ "aria-label": frequencyFilterScopeAll ? "Frequency filter mode for all panels" : "Frequency filter mode for selected panel" }}>
-                      <MenuItem value="none">None</MenuItem>
-                      <MenuItem value="lowpass">Low-pass</MenuItem>
-                      <MenuItem value="highpass">High-pass</MenuItem>
-                      <MenuItem value="bandpass">Band-pass</MenuItem>
-                    </Select>
-                  </Box>
-                  {frequencyKnobsForPanel(scopedPanelForEdit).mode === "bandpass" ? (<>
-                    <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px`, flexWrap: "nowrap" }}>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted, minWidth: 84, display: "inline-block" }}>Center {frequencyValueLabel(frequencyDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).center)}</Typography>
-                      <Slider value={frequencyDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).center} min={0} max={1} step={0.005} onChange={(_, value) => setFrequencyDraft(value as number)} onChangeCommitted={(_, value) => { setFrequencyFilterCenter(value as number); syncFrequencyPanelKnob("center", value as number); setFrequencyDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Band-pass center as fraction of Nyquist" />
-                    </Box>
-                    <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px`, flexWrap: "nowrap" }}>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted, minWidth: 80, display: "inline-block" }}>Width {frequencyValueLabel(frequencyWidthDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).width)}</Typography>
-                      <Slider value={frequencyWidthDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).width} min={0.01} max={1} step={0.005} onChange={(_, value) => setFrequencyWidthDraft(value as number)} onChangeCommitted={(_, value) => { setFrequencyFilterWidth(value as number); syncFrequencyPanelKnob("width", value as number); setFrequencyWidthDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Band-pass width as fraction of Nyquist" />
-                    </Box>
-                  </>) : (<>
-                    <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px`, flexWrap: "nowrap" }}>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted, minWidth: 84, display: "inline-block" }}>Cutoff {frequencyValueLabel(frequencyDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).cutoff)}</Typography>
-                      <Slider value={frequencyDraft ?? frequencyKnobsForPanel(scopedPanelForEdit).cutoff} min={0} max={1} step={0.005} disabled={!frequencyFilterActive(frequencyKnobsForPanel(scopedPanelForEdit).mode)} onChange={(_, value) => setFrequencyDraft(value as number)} onChangeCommitted={(_, value) => { setFrequencyFilterCutoff(value as number); syncFrequencyPanelKnob("cutoff", value as number); setFrequencyDraft(null); }} size="small" sx={{ ...sliderStyles.small, width: 72 }} aria-label="Frequency cutoff as fraction of Nyquist" />
-                    </Box>
-                  </>)}
-                </Box>
-                )}
-                </>)}
-              </Box>
-              {/* Playback: 2 rows side-by-side with Display + Histogram. */}
-              <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: `${SPACING.XS}px`, flex: "0 1 auto", minWidth: 0, maxWidth: "100%", justifyContent: "center" }}>
-                <Box sx={{ ...controlRow, ...mobileControlRowSx, width: "fit-content", maxWidth: "100%", flexWrap: "nowrap", border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg, boxSizing: "border-box" }}>
-                  <Stack direction="row" spacing={0} sx={{ flexShrink: 0, mr: 0.5 }}>
-                    <IconButton size="small" onClick={() => playFromCurrentFrame(-1)} sx={{ color: reverse && playing ? themeColors.accent : themeColors.textMuted, p: 0.25 }} aria-label="Play in reverse" title="Play reverse">
-                      <FastRewindIcon sx={{ fontSize: 18 }} />
-                    </IconButton>
-                    <PlayPauseButton playing={playing} color={themeColors.accent}
-                      onToggle={() => { if (playing) pausePlayback(); else playFromCurrentFrame(); }} />
-                    <IconButton size="small" onClick={() => playFromCurrentFrame(1)} sx={{ color: !reverse && playing ? themeColors.accent : themeColors.textMuted, p: 0.25 }} aria-label="Play forward" title="Play forward">
-                      <FastForwardIcon sx={{ fontSize: 18 }} />
-                    </IconButton>
-                    <IconButton size="small" onClick={stopPlayback} sx={{ color: themeColors.textMuted, p: 0.25 }} aria-label="Stop and rewind to start" title="Stop">
-                      <StopIcon sx={{ fontSize: 16 }} />
-                    </IconButton>
-                  </Stack>
-                  {loop ? (
-                    <Slider ref={playbackSliderRef} value={[loopStart, visibleSliceIdx, effectiveLoopEnd]} onPointerDownCapture={handleLoopSliderPointerDownCapture} onChange={(_, v) => { const vals = v as number[]; if (vals[0] !== loopStart) setLoopStart(vals[0]); if (vals[1] !== visibleSliceIdx) scrubToSlice(vals[1]); if (vals[2] !== effectiveLoopEnd) setLoopEnd(vals[2]); }} onChangeCommitted={(_, v) => { const vals = v as number[]; if (vals[0] !== loopStart) setLoopStart(vals[0]); commitSlice(vals[1]); if (vals[2] !== effectiveLoopEnd) setLoopEnd(vals[2]); }} disableSwap min={0} max={nSlices - 1} size="small" valueLabelDisplay="auto" valueLabelFormat={(v) => formatFrameValueLabel(v)} marks={bookmarkedFrameMarks} aria-label={`Loop range and current ${dimLabel.toLowerCase()} (frame ${visibleSliceIdx + 1} of ${nSlices}, loop ${loopStart + 1} to ${effectiveLoopEnd + 1})`} sx={{ ...sliderStyles.small, width: 150, flex: "0 1 150px", minWidth: 90, "& .MuiSlider-thumb[data-index='0']": { width: 8, height: 8, bgcolor: themeColors.textMuted }, "& .MuiSlider-thumb[data-index='1']": { width: 12, height: 12 }, "& .MuiSlider-thumb[data-index='2']": { width: 8, height: 8, bgcolor: themeColors.textMuted }, "& .MuiSlider-mark": { bgcolor: "#ffc107", width: 5, height: 5, borderRadius: "50%", top: "50%", transform: "translate(-50%, -50%)" }, "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px", maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }} />
-                  ) : (
-                    <Slider ref={playbackSliderRef} value={visibleSliceIdx} onPointerDownCapture={handleLoopSliderPointerDownCapture} onChange={(_, v) => scrubToSlice(v as number)} onChangeCommitted={(_, v) => commitSlice(v as number)} min={0} max={nSlices - 1} size="small" valueLabelDisplay="auto" valueLabelFormat={(v) => formatFrameValueLabel(v)} marks={bookmarkedFrameMarks} aria-label={`Current ${dimLabel.toLowerCase()} (${visibleSliceIdx + 1} of ${nSlices})`} sx={{ ...sliderStyles.small, width: 150, flex: "0 1 150px", minWidth: 90, "& .MuiSlider-mark": { bgcolor: "#ffc107", width: 5, height: 5, borderRadius: "50%", top: "50%", transform: "translate(-50%, -50%)" }, "& .MuiSlider-valueLabel": { maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }} />
-                  )}
-                  <span
-                    // writeLiveFrameControls replaces this text node during a gesture; the key remounts the span whenever React's
-                    // own text changes, so a streamed append (new total) or a kernel-side frame change always reaches the screen
-                    key={`${visibleSliceIdx}/${nSlices}`}
-                    ref={playbackLiveCountRef}
-                    data-show3d-playback-count="true"
-                    style={{
-                      fontSize: 10,
-                      fontFamily: UI_FONT,
-                      color: themeColors.textMuted,
-                      minWidth: `${String(nSlices).length * 2 + 1}ch`,
-                      fontVariantNumeric: "tabular-nums",
-                      textAlign: "right",
-                      flexShrink: 0,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {`${visibleSliceIdx + 1}/${nSlices}`}
-                  </span>
-                  <IconButton size="small" onClick={() => toggleFrameBookmark(visibleSliceIdx)} aria-pressed={currentFrameBookmarked} aria-label={`${currentFrameBookmarked ? "Unstar" : "Star"} frame ${visibleSliceIdx + 1}`} title={`${currentFrameBookmarked ? "Unstar" : "Star"} this frame (s)`} sx={{ color: currentFrameBookmarked ? "#ffc107" : themeColors.textMuted, p: 0.25, width: 22, height: 22, flexShrink: 0, "&:hover": { color: currentFrameBookmarked ? "#ffc107" : themeColors.text } }}>
-                    {currentFrameBookmarked ? <StarIcon sx={{ fontSize: 18 }} /> : <StarBorderIcon sx={{ fontSize: 18 }} />}
-                  </IconButton>
-                  <Badge
-                    badgeContent={playbackPathLength > 0 ? 1 : 0}
-                    invisible={playbackPathLength === 0}
-                    sx={{ "& .MuiBadge-badge": { bgcolor: themeColors.accent, color: "#fff", fontSize: 9, fontWeight: 600, minWidth: 12, height: 12, px: 0.25 } }}
-                  >
-                    <Button
-                      size="small"
-                      sx={{ minWidth: 0, px: 0.6, py: 0.1, fontSize: 10, lineHeight: 1.2, textTransform: "none", color: playbackPathLength > 0 ? themeColors.accent : themeColors.textMuted, flexShrink: 0 }}
-                      onClick={(e) => setPlaybackStyleMenuAnchor(e.currentTarget)}
-                      aria-label="More playback style options"
-                      aria-haspopup="menu"
-                      title={`Playback style: ${playbackStyleSummary}`}
-                    >
-                      More
-                    </Button>
-                  </Badge>
-                  <Menu
-                    anchorEl={playbackStyleMenuAnchor}
-                    open={Boolean(playbackStyleMenuAnchor)}
-                    onClose={() => setPlaybackStyleMenuAnchor(null)}
-                    {...themedMenuProps}
-                    slotProps={{ ...themedMenuProps.slotProps, list: { "aria-label": "Playback style options" } }}
-                  >
-                    <Box sx={{ px: 1.5, py: 0.75, minWidth: 240 }}>
-                      <Typography sx={{ fontSize: 11, fontWeight: 700, color: themeColors.text, mb: 0.5 }}>Play Style</Typography>
-                      <Typography sx={{ fontSize: 10, color: themeColors.textMuted, mb: 0.75 }} title="Changes only playback_path. Loop, Bounce, fps, and range stay user-controlled in the playback row.">
-                        {playbackStyleSummary} · uses current range
-                      </Typography>
-                      <Box sx={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 0.5 }}>
-                        <Button size="small" sx={playbackStyleButtonSx("linear")} aria-pressed={playbackStyleActive === "linear"} onClick={() => applyPlaybackStylePreset("linear")} title="Use the current loop range at constant frame spacing.">Linear</Button>
-                        <Button size="small" sx={playbackStyleButtonSx("power-in")} aria-pressed={playbackStyleActive === "power-in"} onClick={() => applyPlaybackStylePreset("power-in")} title="Start slowly, then accelerate through the current range.">Power In</Button>
-                        <Button size="small" sx={playbackStyleButtonSx("power-out")} aria-pressed={playbackStyleActive === "power-out"} onClick={() => applyPlaybackStylePreset("power-out")} title="Move quickly at first, then settle near the end of the current range.">Power Out</Button>
-                        <Button size="small" sx={playbackStyleButtonSx("ease-in-out")} aria-pressed={playbackStyleActive === "ease-in-out"} onClick={() => applyPlaybackStylePreset("ease-in-out")} title="Smoothly accelerate, then decelerate through the current range.">Ease In/Out</Button>
-                      </Box>
-                    </Box>
-                  </Menu>
-                </Box>
-                <Box sx={{ ...controlRow, ...mobileControlRowSx, width: "fit-content", maxWidth: "100%", flexWrap: "wrap", border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg, boxSizing: "border-box" }}>
-                  <Box sx={{ display: "flex", alignItems: "center", gap: isMobileViewport ? "4px" : `${SPACING.SM}px`, flexShrink: 0 }}>
-                    <Typography sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, flexShrink: 0 }}>fps</Typography>
-                    <Slider value={playbackFps} min={1} max={MAX_PLAYBACK_FPS} step={1} onChange={(_, v) => setPlaybackFps(v as number)} size="small" sx={{ ...sliderStyles.small, width: isMobileViewport ? 72 : 44, mx: isMobileViewport ? "6px" : 0, flexShrink: 0 }} aria-label="Playback frames per second" valueLabelDisplay="auto" />
-                    <Typography sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, minWidth: isMobileViewport ? 16 : 20, flexShrink: 0 }}>{Math.round(playbackFps)}</Typography>
-                  </Box>
-                  <Box
-                    title="Moving average window"
-                    sx={{ display: "flex", alignItems: "center", gap: isMobileViewport ? "4px" : `${SPACING.SM}px`, flexShrink: 0 }}
-                  >
-                    <Typography sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, flexShrink: 0 }}>avg</Typography>
-                    <LiveNumberSlider
-                      value={avgWindow}
-                      min={1}
-                      max={15}
-                      step={1}
-                      onLiveChange={previewAvgWindow}
-                      onCommit={commitAvgWindow}
-                      sx={{ ...sliderStyles.small, width: isMobileViewport ? 40 : 44, mx: isMobileViewport ? "3px" : 0, flexShrink: 0 }}
-                      ariaLabel="Moving average window"
-                    />
-                    <Typography ref={avgWindowLabelRef} sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, minWidth: 16, flexShrink: 0 }}>{Math.round(avgWindow || 1)}</Typography>
-                  </Box>
-                  <Box sx={{ display: "flex", alignItems: "center", gap: isMobileViewport ? "4px" : `${SPACING.SM}px`, flexShrink: 0 }}>
-                    <Typography sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, flexShrink: 0 }}>Loop</Typography>
-                    <Switch size="small" checked={loop} onChange={() => setLoop(!loop)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={{ input: { "aria-label": "Toggle loop playback" } }} />
-                  </Box>
-                  <Box sx={{ display: "flex", alignItems: "center", gap: isMobileViewport ? "4px" : `${SPACING.SM}px`, flexShrink: 0 }}>
-                    <Typography sx={{ ...typography.label, color: themeColors.textMuted, fontSize: isMobileViewport ? 10 : typography.label.fontSize, flexShrink: 0 }}>Bounce</Typography>
-                    <Switch size="small" checked={boomerang} onChange={() => setBoomerang(!boomerang)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={{ input: { "aria-label": "Toggle bounce playback" } }} />
-                  </Box>
-                </Box>
-              </Box>
-            </Box>
-          )}
-          {/* Lens settings row (when Lens is active) */}
-          {showLens && (
-            <Box sx={{ mt: `${SPACING.XS}px`, display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, width: "fit-content" }}>
-              <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
-                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Lens {lensMag}×</Typography>
-                <Slider value={lensMag} min={2} max={8} step={1} onChange={(_, v) => setLensMag(v as number)} size="small" sx={{ ...sliderStyles.small, width: 35 }} aria-label="Lens magnification" valueLabelDisplay="auto" />
-                <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>{lensDisplaySize}px</Typography>
-                <Slider value={lensDisplaySize} min={64} max={256} step={16} onChange={(_, v) => setLensDisplaySize(v as number)} size="small" sx={{ ...sliderStyles.small, width: 35 }} aria-label="Lens display size in pixels" valueLabelDisplay="auto" />
-              </Box>
-            </Box>
-          )}
+          {/* Image controls: stay under Main unless a shrunk side-by-side image
+              would squeeze them below MAIN_CONTROLS_MIN_WIDTH (then they move
+              into the shared full-width controls band below the image row). */}
+          {!decoupleBottomControls && mainControlsBlock}
           {/* ROI settings row (when ROI is active) */}
-          {effectiveRoiActive && (
+          {controlsVisible && effectiveRoiActive && (
             <Box sx={{ mt: `${SPACING.XS}px`, display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, width: "fit-content" }}>
               <Box sx={{ border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg, px: 1, py: 0.5, display: "flex", flexDirection: "column", gap: `${SPACING.XS}px` }}>
                 {/* ROI: shape + add/duplicate + plot + dim */}
@@ -12644,11 +13130,8 @@ function Show3D() {
 
         {/* Preview Panel - ROI crop at full resolution with aspect ratio */}
         {previewVisible && (
-          <Box sx={{ width: "100%", maxWidth: canvasW, boxSizing: "border-box" }}>
-            {/* Spacer - matches main panel title row height for canvas alignment */}
-            <Box sx={{ mb: `${SPACING.XS}px`, height: 16 }} />
-            {/* Header row - matches main panel controls row height */}
-            <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: `${SPACING.XS}px`, minHeight: 28, height: "auto", flexWrap: "wrap", gap: `${SPACING.XS}px` }}>
+          <Box sx={{ width: "100%", maxWidth: previewCanvasDims.w, boxSizing: "border-box" }}>
+            <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: `${SPACING.XS}px`, minHeight: 22, height: "auto", flexWrap: "wrap", gap: `${SPACING.XS}px` }}>
               <Typography sx={{ ...typography.label, color: themeColors.accentGreen }}>
                 Preview{previewCropDims ? ` (${previewCropDims.w}\u00d7${previewCropDims.h})` : ""}
               </Typography>
@@ -12679,7 +13162,6 @@ function Show3D() {
                 <Box onPointerDown={handleMainResizeStart} title="Resize image" sx={{ position: "absolute", bottom: 0, right: 0, ...resizeGripSx }} />
               )}
             </Box>
-            {/* All-ROI Stats - one row per ROI, same style as main stats bar */}
             {showStats && allRoiStats.length > 0 && (
               <Box sx={{ mt: `${SPACING.XS}px`, display: "flex", flexDirection: "column", gap: 0.5, width: "100%", maxWidth: previewCanvasDims.w, boxSizing: "border-box" }}>
                 {allRoiStats.map((stats, i) => {
@@ -12702,28 +13184,14 @@ function Show3D() {
         {showFft && !fftLayoutOverlay && (
           <Box sx={{
             width: "100%",
-            maxWidth: fftLayoutBottom ? "100%" : canvasW,
+            maxWidth: fftLayoutBottom ? "100%" : Math.max(canvasW, decoupleBottomControls ? canvasW : SIDE_CONTROLS_MIN_WIDTH),
             flex: fftLayoutBottom ? "1 0 100%" : `0 1 min(100%, ${canvasW}px)`,
             minWidth: fftLayoutBottom ? "100%" : undefined,
             ml: fftLayoutBottom ? "0 !important" : undefined,
             mt: fftLayoutBottom ? "0 !important" : undefined,
             boxSizing: "border-box",
           }}>
-            {/* Spacer - matches main panel title row height for canvas alignment */}
-            {!fftLayoutBottom && <Box sx={{ mb: `${SPACING.XS}px`, height: 16 }} />}
-            {!fftLayoutBottom && controlsVisible && isPaged && (
-              <Box
-                aria-hidden="true"
-                sx={{
-                  minHeight: 28,
-                  mb: "3px",
-                  pb: "3px",
-                  borderBottom: `1px solid ${themeColors.border}`,
-                }}
-              />
-            )}
-            {/* Controls row - mirrors the measured main toolbar height, including wraps. */}
-            {(!fftLayoutBottom || (roiFftActive && fftCropDims)) && (
+            {((!fftLayoutBottom && longestFrameLabel) || (roiFftActive && fftCropDims)) && (
               <Stack
                 direction="row"
                 justifyContent="space-between"
@@ -12731,8 +13199,8 @@ function Show3D() {
                 data-show3d-fft-tool-spacer="true"
                 sx={{
                   mb: `${SPACING.XS}px`,
-                  minHeight: 28,
-                  height: !fftLayoutBottom && controlsVisible ? toolControlsHeight : "auto",
+                  minHeight: 20,
+                  height: "auto",
                   flexWrap: "wrap",
                   gap: `${SPACING.XS}px`,
                 }}
@@ -12857,7 +13325,6 @@ function Show3D() {
                 });
               })()}
             </Box>
-            {/* FFT Statistics bar */}
             {showStats && (
               <Box sx={{ mt: 0.5, px: 1, py: 0.5, bgcolor: themeColors.bgAlt, display: "flex", gap: 2, flexWrap: "wrap" }}>
                 {statsReadouts(fftStats)}
@@ -12875,83 +13342,20 @@ function Show3D() {
                 </Typography>
               </Box>
             )}
-            {/* FFT Controls - two rows with histogram on right (like Show4DSTEM) */}
-            {controlsVisible && <Box sx={{ mt: `${SPACING.SM}px`, display: "flex", gap: `${SPACING.SM}px`, width: "100%", maxWidth: canvasW, boxSizing: "border-box", flexWrap: "wrap" }}>
-              {/* Left: two rows of controls */}
-              <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, flex: 1, justifyContent: "center" }}>
-                {/* Row 1: Scale + Auto */}
-                <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Scale</Typography>
-                  <Select value={fftLogScale ? "log" : "linear"} onChange={(e) => setFftLogScale(e.target.value === "log")} size="small" sx={{ ...themedSelect, minWidth: 45, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "FFT intensity scale (linear or logarithmic)" }}>
-                    <MenuItem value="linear">Lin</MenuItem>
-                    <MenuItem value="log">Log</MenuItem>
-                  </Select>
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Auto</Typography>
-                  <Switch checked={fftAuto} onChange={(e) => setFftAuto(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle automatic FFT contrast" } }} />
-                  {roiFftActive && fftCropDims && (
-                    <>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Win</Typography>
-                      <Switch checked={fftWindow} onChange={(e) => setFftWindow(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle Hann windowing before FFT" } }} />
-                    </>
-                  )}
-                </Box>
-                {/* Row 2: Color + Colorbar */}
-                <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Color</Typography>
-                  <Select value={fftColormap} onChange={(e) => setFftColormap(String(e.target.value))} size="small" sx={{ ...themedSelect, minWidth: 60, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "FFT colormap" }}>
-                    {COLORMAP_NAMES.map((name) => (<MenuItem key={name} value={name}>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>))}
-                  </Select>
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Colorbar</Typography>
-                  <Switch checked={fftShowColorbar} onChange={(e) => setFftShowColorbar(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle FFT colorbar overlay" } }} />
-                </Box>
-              </Box>
-              {/* Right: Histogram spanning both rows */}
-              <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end", justifyContent: "center" }}>
-                <Histogram
-                  data={fftHistogramData}
-                  pinBinsToRange
-                  vminPct={fftVminPct}
-                  vmaxPct={fftVmaxPct}
-                  onRangeChange={(min, max) => { setFftVminPct(min); setFftVmaxPct(max); }}
-                  width={110}
-                  height={58}
-                  valueDecimals={2}
-                  labelFontFamily={UI_FONT}
-                  theme={themeInfo.theme}
-                  dataMin={fftDataRange.min}
-                  dataMax={fftDataRange.max}
-                />
-              </Box>
-            </Box>}
+            {(!decoupleBottomControls || fftLayoutBottom) && fftControlsBlock}
           </Box>
         )}
 
-        {/* Kymograph Panel - static space-time image (X = distance along line,
-            Y = frame/time). Shares the side slot with FFT (mutually exclusive).
-            Mirrors the FFT panel's adjustability (contrast, zoom/pan, colormap). */}
+        {/* Kymograph Panel - WebGPU space-time image (X = distance along line,
+            Y = frame/depth/time). Shares the side slot with FFT (mutually exclusive). */}
         {kymoReady && (
-          <Box sx={{ width: "100%", maxWidth: canvasW, boxSizing: "border-box" }}>
-            {/* Spacer - matches main panel title row height for canvas alignment */}
-            <Box sx={{ mb: `${SPACING.XS}px`, height: 16 }} />
-            {controlsVisible && isPaged && (
-              <Box
-                aria-hidden="true"
-                sx={{
-                  minHeight: 28,
-                  mb: "3px",
-                  pb: "3px",
-                  borderBottom: `1px solid ${themeColors.border}`,
-                }}
-              />
-            )}
-            {/* Controls row - title on left, Reset on right */}
-            <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: `${SPACING.XS}px`, minHeight: 28, height: "auto", flexWrap: "wrap", gap: `${SPACING.XS}px` }}>
+          <Box sx={{ width: "100%", maxWidth: decoupleBottomControls ? canvasW : Math.max(canvasW, SIDE_CONTROLS_MIN_WIDTH), flex: `0 1 min(100%, ${canvasW}px)`, boxSizing: "border-box" }}>
+            <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: `${SPACING.XS}px`, minHeight: 20, height: "auto", flexWrap: "wrap", gap: `${SPACING.XS}px` }}>
               <Typography sx={{ ...typography.label, color: themeColors.accentGreen }}>
-                Kymograph{singlePanelPageProfile ? ` · ${pageControlLabel}` : ""} ({kymoDataRef.current?.nFrames ?? nSlices} {dimUnit ? unitSymbol(dimUnit) : "frames"} &times; {kymoDataRef.current?.lineLen ?? 0} px)
+                Kymograph{singlePanelPageProfile ? ` · ${pageControlLabel}` : ""} (<span ref={kymoHeaderDimsRef}>{formatKymoHeaderDims(kymoInitialDims.nFrames, kymoInitialDims.lineLen, dimSampling, dimUnit)}</span>)
               </Typography>
               <Button size="small" sx={compactButton} disabled={!kymoNeedsReset} onClick={handleKymoReset} aria-label="Reset kymograph zoom and pan">Reset</Button>
             </Stack>
-            {/* Kymograph canvas - same size as main image */}
             <Box
               ref={kymoContainerRef}
               sx={{
@@ -12974,75 +13378,55 @@ function Show3D() {
               onTouchEnd={handleKymoTouchEnd}
               onTouchCancel={handleKymoTouchEnd}
             >
-              <canvas ref={kymoCanvasRef} width={canvasW} height={canvasH} style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", imageRendering: "pixelated", touchAction: "none" }} role="img" aria-label={`Kymograph${singlePanelPageProfile ? ` for ${pageControlLabel}` : ""}: distance along profile line versus frame index`} />
+              <canvas ref={kymoCanvasRef} width={canvasW} height={canvasH} style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", imageRendering: smooth ? "auto" : "pixelated", touchAction: "none", opacity: kymoGpuActive ? 0 : 1 }} role="img" aria-label={`Kymograph${singlePanelPageProfile ? ` for ${pageControlLabel}` : ""}: distance along profile line versus frame index`} />
+              <canvas ref={kymoGpuCanvasRef} data-quantem-kymo-webgpu={kymoGpuActive ? "true" : "false"} width={canvasW} height={canvasH} style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", imageRendering: smooth ? "auto" : "pixelated", pointerEvents: "none", opacity: kymoGpuActive ? 1 : 0 }} aria-hidden="true" />
               <canvas ref={kymoOverlayRef} width={Math.round(canvasW * dpr)} height={Math.round(canvasH * dpr)} style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", pointerEvents: "none" }} aria-hidden="true" />
+              {showResizeControls && (
+                <Box onPointerDown={handleMainResizeStart} title="Resize image" sx={{ position: "absolute", bottom: 0, right: 0, ...resizeGripSx }} />
+              )}
             </Box>
-            {/* Axis labels - kymograph-specific footer */}
             <Box sx={{ display: "flex", justifyContent: "space-between", mt: 0.5, px: 0.5 }}>
               <Typography sx={{ fontSize: 9, color: themeColors.textMuted }}>
-                {dimUnit ? `time (${unitSymbol(dimUnit)})${dimSampling && dimSampling !== 1 ? `, ${(dimSampling).toFixed(2)}/frame` : ""} ↓` : "frame ↓"}
+                {dimUnit ? `${(dimLabel || "time").toLowerCase()} (${unitSymbol(dimUnit)})${dimSampling && dimSampling !== 1 ? `, ${dimSampling.toFixed(2)}/frame` : ""} ↓` : "frame ↓"}
               </Typography>
               <Typography sx={{ fontSize: 9, color: themeColors.textMuted }}>distance along line →</Typography>
             </Box>
-            {/* Kymograph Statistics bar */}
+            {kymoClickInfo && (
+              <Box sx={{ mt: 0.5, px: 1, py: 0.35, bgcolor: themeColors.bgAlt, border: `1px solid ${themeColors.border}`, display: "flex", gap: 1.25, alignItems: "center", flexWrap: "wrap", width: "fit-content", maxWidth: canvasW, boxSizing: "border-box" }}>
+                <Typography sx={{ fontSize: 10, color: themeColors.textMuted }}>
+                  {dimLabel ? dimLabel.toLowerCase().charAt(0) : "t"} = <Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(kymoClickInfo.timeVal)} {kymoClickInfo.timeUnit}</Box>{" | d = "}<Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(kymoClickInfo.distVal)} {kymoClickInfo.distUnit}</Box>{" | I = "}<Box component="span" sx={{ color: themeColors.accent, fontWeight: "bold" }}>{formatNumber(kymoClickInfo.intensity)}</Box>
+                </Typography>
+              </Box>
+            )}
             {showStats && (
               <Box sx={{ mt: 0.5, px: 1, py: 0.5, bgcolor: themeColors.bgAlt, display: "flex", gap: 2, flexWrap: "wrap" }}>
                 {statsReadouts(kymoStats)}
-                {kymoClickInfo && (
-                  <>
-                    <Box sx={{ borderLeft: `1px solid ${themeColors.border}`, height: 14 }} />
-                    <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>
-                      t = <Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(kymoClickInfo.timeVal)} {kymoClickInfo.timeUnit}</Box>{" | d = "}<Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(kymoClickInfo.distVal)} {kymoClickInfo.distUnit}</Box>{" | I = "}<Box component="span" sx={{ color: themeColors.accent, fontWeight: "bold" }}>{formatNumber(kymoClickInfo.intensity)}</Box>
-                    </Typography>
-                  </>
-                )}
               </Box>
             )}
-            {/* Kymograph Controls - two rows with histogram on right (mirror FFT) */}
-            {controlsVisible && <Box sx={{ mt: `${SPACING.SM}px`, display: "flex", gap: `${SPACING.SM}px`, width: "100%", maxWidth: canvasW, boxSizing: "border-box", flexWrap: "wrap" }}>
-              {/* Left: two rows of controls */}
-              <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, flex: 1, justifyContent: "center" }}>
-                {/* Row 1: Scale + Auto */}
-                <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Scale</Typography>
-                  <Select value={kymoLogScale ? "log" : "linear"} onChange={(e) => setKymoLogScale(e.target.value === "log")} size="small" sx={{ ...themedSelect, minWidth: 45, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "Kymograph intensity scale (linear or logarithmic)" }}>
-                    <MenuItem value="linear">Lin</MenuItem>
-                    <MenuItem value="log">Log</MenuItem>
-                  </Select>
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Auto</Typography>
-                  <Switch checked={kymoAuto} onChange={(e) => setKymoAuto(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle automatic kymograph contrast" } }} />
-                </Box>
-                {/* Row 2: Color + Colorbar */}
-                <Box sx={{ ...controlRow, ...mobileControlRowSx, border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Color</Typography>
-                  <Select value={kymoColormap} onChange={(e) => setKymoColormap(String(e.target.value))} size="small" sx={{ ...themedSelect, minWidth: 60, fontSize: 10 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "Kymograph colormap" }}>
-                    {COLORMAP_NAMES.map((name) => (<MenuItem key={name} value={name}>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>))}
-                  </Select>
-                  <Typography sx={{ ...typography.label, fontSize: 10, color: themeColors.textMuted }}>Colorbar</Typography>
-                  <Switch checked={kymoShowColorbar} onChange={(e) => setKymoShowColorbar(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle kymograph colorbar overlay" } }} />
-                </Box>
-              </Box>
-              {/* Right: Histogram spanning both rows */}
-              <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end", justifyContent: "center" }}>
-                <Histogram
-                  data={kymoHistogramData}
-                  pinBinsToRange
-                  vminPct={kymoVminPct}
-                  vmaxPct={kymoVmaxPct}
-                  onRangeChange={(min, max) => { setKymoVminPct(min); setKymoVmaxPct(max); }}
-                  width={110}
-                  height={58}
-                  valueDecimals={2}
-                  labelFontFamily={UI_FONT}
-                  theme={themeInfo.theme}
-                  dataMin={kymoDataRange.min}
-                  dataMax={kymoDataRange.max}
-                />
-              </Box>
-            </Box>}
+            {!decoupleBottomControls && kymoControlsBlock}
           </Box>
         )}
       </Stack>
+      {decoupleBottomControls && (
+        <Box
+          data-show3d-decoupled-controls="true"
+          sx={{
+            mt: `${SPACING.XS}px`,
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "flex-start",
+            columnGap: `${SPACING.MD}px`,
+            rowGap: `${SPACING.XS}px`,
+            width: "100%",
+            maxWidth: Math.max(imageRowWidth, COMBINED_BOTTOM_MIN_WIDTH),
+            boxSizing: "border-box",
+          }}
+        >
+          {mainControlsBlock}
+          {hasKymoSidePanel && kymoControlsBlock}
+          {hasFftSidePanel && fftControlsBlock}
+        </Box>
+      )}
       </>
       )}
     </Box>

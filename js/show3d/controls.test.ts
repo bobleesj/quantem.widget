@@ -410,3 +410,71 @@ it("writes the frame's label above a single panel and follows the frame", async 
   // the longest label holds the line's height, so the image does not move as shorter labels play
   expect(el.querySelector("[data-show3d-frame-label]")!.previousElementSibling!.textContent).toBe("probe held, 10 free modes");
 });
+
+it("shows physical depth extent and dim_label in the Kymograph panel header and y-axis", async () => {
+  const model = new Model({
+    n_slices: 20,
+    width: 16,
+    height: 16,
+    _offline_float_stack: new DataView(new Float32Array(20 * 16 * 16).buffer),
+    profile_line: [{ row: 8, col: 1 }, { row: 8, col: 14 }],
+    dim_label: "Depth",
+    dim_sampling: 25,
+    dim_unit: "A",
+  });
+  await mount(model);
+  const kymoSwitch = el.querySelector<HTMLInputElement>('input[aria-label="Toggle kymograph space-time panel"]')!;
+  act(() => { kymoSwitch.click(); });
+  await settle();
+  const bodyText = el.textContent ?? "";
+  expect(bodyText).toContain("20×14 · 50.0 nm");
+  expect(bodyText).toContain("depth (Å), 25.00/frame");
+});
+
+it("commits profile_line once on mouseup when dragging a profile endpoint", async () => {
+  const model = new Model({
+    panel_width_px: 160,
+    profile_line: [{ row: 2, col: 2 }, { row: 2, col: 14 }],
+  });
+  await mount(model);
+  const kymoSwitch = el.querySelector<HTMLInputElement>('input[aria-label="Toggle kymograph space-time panel"]')!;
+  act(() => { kymoSwitch.click(); });
+  await settle();
+  const canvas = el.querySelector<HTMLCanvasElement>('canvas[data-quantem-scientific-output="show3d-image"]')!;
+  const rect = { left: 0, top: 0, width: 160, height: 160, right: 160, bottom: 160 } as DOMRect;
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(rect);
+  vi.spyOn(canvas.parentElement!, "getBoundingClientRect").mockReturnValue(rect);
+  model.writes = [];
+  const fireMouse = (type: string, clientX: number, clientY: number) => act(() => {
+    canvas.dispatchEvent(new MouseEvent(type, {
+      bubbles: true, cancelable: true, clientX, clientY, button: 0, buttons: type === "mouseup" ? 0 : 1,
+    }));
+  });
+  fireMouse("mousedown", 140, 20);
+  fireMouse("mousemove", 120, 40);
+  fireMouse("mousemove", 100, 60);
+  expect(model.written("profile_line")).toEqual([]);
+  fireMouse("mousemove", 80, 100);
+  fireMouse("mouseup", 80, 100);
+  await settle();
+  const writes = model.written("profile_line");
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toEqual([{ row: 2, col: 2 }, { row: 10, col: 8 }]);
+});
+
+it("decouples shrunk side-by-side controls into an uncrushed full-width band with min widths", async () => {
+  const model = new Model({
+    panel_width_px: 220,
+    profile_line: [{ row: 2, col: 2 }, { row: 2, col: 14 }],
+  });
+  await mount(model);
+  const kymoSwitch = el.querySelector<HTMLInputElement>('input[aria-label="Toggle kymograph space-time panel"]')!;
+  act(() => { kymoSwitch.click(); });
+  await settle();
+  const decoupled = el.querySelector<HTMLElement>('[data-show3d-decoupled-controls="true"]');
+  expect(decoupled).not.toBeNull();
+  expect(parseFloat(getComputedStyle(decoupled!).maxWidth)).toBeGreaterThanOrEqual(740);
+  const mainControls = decoupled!.querySelector<HTMLElement>('[data-show3d-controls="true"]');
+  expect(mainControls).not.toBeNull();
+  expect(parseFloat(getComputedStyle(mainControls!).maxWidth)).toBeGreaterThanOrEqual(740);
+});
