@@ -347,9 +347,9 @@ const KYMO_HIST_BIN_WGSL = KYMO_RANGE_WGSL + /* wgsl */ `
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let m = minmax_in[0];
   let total = bitcast<u32>(m.z);
-  let span = m.y - m.x;
-  if (total == 0u || !(span > 0.0)) { return; }
-  let scale = ${HIST_BINS}.0 / span;
+  let half_span = m.y * 0.5 - m.x * 0.5;
+  if (total == 0u || !(half_span > 0.0)) { return; }
+  let scale = ${HIST_BINS}.0 / (half_span * 2.0);
   let stride = max(p.groups, 1u) * 256u;
   let steps = min(p.count / stride + 1u, 1024u);
   for (var step = 0u; step < steps; step = step + 1u) {
@@ -461,9 +461,9 @@ ${FULLSCREEN_VERTEX_WGSL}
   }
   if (p.flip_sign == 1u) { val = 0.0 - val; }
   let r = range_in[0];
-  let span = r.y - r.x;
-  let vmin = r.x + span * (p.vmin_pct / 100.0);
-  let vmax = r.x + span * (p.vmax_pct / 100.0);
+  let half_span = r.y * 0.5 - r.x * 0.5;
+  let vmin = r.x + half_span * (2.0 * clamp(p.vmin_pct, 0.0, 100.0) / 100.0);
+  let vmax = r.x + half_span * (2.0 * clamp(p.vmax_pct, 0.0, 100.0) / 100.0);
   let t = display_normalize(val, vmin, vmax);
   let lut_idx = min(u32(t * 255.0), 255u);
   return unpack_rgb(lut[lut_idx]);
@@ -666,9 +666,9 @@ export class GPUKymographEngine {
       this.stackUseTexture = false;
     }
 
-    this.stackIsQuantized = isQuantized;
-    this.stackLow = decoding.low;
-    this.stackScale = decoding.scale;
+    this.stackIsQuantized = isQuantized && this.stackUseTexture;
+    this.stackLow = this.stackIsQuantized ? decoding.low : 0;
+    this.stackScale = this.stackIsQuantized ? decoding.scale : 1;
     this.stackWidth = width;
     this.stackHeight = height;
     this.stackSlices = nSlices;

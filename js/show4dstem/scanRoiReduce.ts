@@ -31,6 +31,10 @@ fn sampleF(gp: u32, mode: u32) -> f32 {
   return f32(select(w >> 16u, w & 0xffffu, (gp & 1u) == 0u));
 }
 
+fn isFiniteF32(v: f32) -> bool {
+  return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let k = gid.x;
@@ -38,12 +42,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let detSize = u.y;
   let mode = u.z;
   if (k >= detSize || nSel == 0u) { return; }
-  var best = select(outMax[k], sampleF(selectedScans[0] * detSize + k, mode), u.w != 0u);
-  for (var i = 1u; i < nSel; i = i + 1u) {
-    let v = sampleF(selectedScans[i] * detSize + k, mode);
-    best = max(best, v);
+  var hasBest = u.w == 0u;
+  var best = 0.0;
+  if (hasBest) {
+    let prev = outMax[k];
+    hasBest = isFiniteF32(prev);
+    best = select(0.0, prev, hasBest);
   }
-  outMax[k] = best;
+  for (var i = 0u; i < nSel; i = i + 1u) {
+    let v = sampleF(selectedScans[i] * detSize + k, mode);
+    if (isFiniteF32(v) && (!hasBest || v > best)) {
+      best = v;
+      hasBest = true;
+    }
+  }
+  outMax[k] = select(bitcast<f32>(0x7fc00000u), best, hasBest);
 }`;
 
 const maxPipeCache = new WeakMap<GPUDevice, GPUComputePipeline>();
@@ -94,9 +107,12 @@ export function reduceCpuStackMax(
 
   if (mode === 1) {
     const firstBase = selected[0] * detSize;
-    for (let k = 0; k < detSize; k++) out[k] = cpuStack[firstBase + k];
+    if (firstBase + detSize <= cpuStack.length) {
+      for (let k = 0; k < detSize; k++) out[k] = cpuStack[firstBase + k];
+    }
     for (let i = 1; i < selected.length; i++) {
       const base = selected[i] * detSize;
+      if (base + detSize > cpuStack.length) continue;
       for (let k = 0; k < detSize; k++) {
         const v = cpuStack[base + k];
         if (v > out[k]) out[k] = v;
@@ -106,23 +122,29 @@ export function reduceCpuStackMax(
     const floats = (cpuStack.byteOffset & 3) === 0
       ? new Float32Array(cpuStack.buffer, cpuStack.byteOffset, Math.floor(cpuStack.byteLength / 4))
       : new Float32Array(cpuStack.slice().buffer);
-    const firstBase = selected[0] * detSize;
-    for (let k = 0; k < detSize; k++) out[k] = floats[firstBase + k];
-    for (let i = 1; i < selected.length; i++) {
+    out.fill(Number.NEGATIVE_INFINITY);
+    for (let i = 0; i < selected.length; i++) {
       const base = selected[i] * detSize;
+      if (base + detSize > floats.length) continue;
       for (let k = 0; k < detSize; k++) {
         const v = floats[base + k];
-        if (v > out[k]) out[k] = v;
+        if (Number.isFinite(v) && v > out[k]) out[k] = v;
       }
+    }
+    for (let k = 0; k < detSize; k++) {
+      if (!Number.isFinite(out[k])) out[k] = 0;
     }
   } else if (mode === 3) {
     const u32 = (cpuStack.byteOffset & 3) === 0
       ? new Uint32Array(cpuStack.buffer, cpuStack.byteOffset, Math.floor(cpuStack.byteLength / 4))
       : new Uint32Array(cpuStack.slice().buffer);
     const firstBase = selected[0] * detSize;
-    for (let k = 0; k < detSize; k++) out[k] = u32[firstBase + k];
+    if (firstBase + detSize <= u32.length) {
+      for (let k = 0; k < detSize; k++) out[k] = u32[firstBase + k];
+    }
     for (let i = 1; i < selected.length; i++) {
       const base = selected[i] * detSize;
+      if (base + detSize > u32.length) continue;
       for (let k = 0; k < detSize; k++) {
         const v = u32[base + k];
         if (v > out[k]) out[k] = v;
@@ -132,9 +154,12 @@ export function reduceCpuStackMax(
     // mode === 0: little-endian uint16
     const view = new DataView(cpuStack.buffer, cpuStack.byteOffset, cpuStack.byteLength);
     const firstBase = selected[0] * detSize * 2;
-    for (let k = 0; k < detSize; k++) out[k] = view.getUint16(firstBase + k * 2, true);
+    if (firstBase + detSize * 2 <= cpuStack.byteLength) {
+      for (let k = 0; k < detSize; k++) out[k] = view.getUint16(firstBase + k * 2, true);
+    }
     for (let i = 1; i < selected.length; i++) {
       const base = selected[i] * detSize * 2;
+      if (base + detSize * 2 > cpuStack.byteLength) continue;
       for (let k = 0; k < detSize; k++) {
         const v = view.getUint16(base + k * 2, true);
         if (v > out[k]) out[k] = v;
@@ -165,17 +190,20 @@ export async function reduceGpuChunksMax(
 
   const pipe = getMaxPipeline(device);
   const outBytes = detSize * 4;
-  const outBuf = device.createBuffer({
-    size: outBytes,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-  });
-  const readBuf = device.createBuffer({
-    size: outBytes,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
+  let outBuf: GPUBuffer | null = null;
+  let readBuf: GPUBuffer | null = null;
+  let mapped = false;
   const tempBuffers: GPUBuffer[] = [];
 
   try {
+    outBuf = device.createBuffer({
+      size: outBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    readBuf = device.createBuffer({
+      size: outBytes,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
     const enc = device.createCommandEncoder();
     let initialized = false;
     for (const chunk of chunks) {
@@ -229,14 +257,22 @@ export async function reduceGpuChunksMax(
     enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, outBytes);
     device.queue.submit([enc.finish()]);
     await readBuf.mapAsync(GPUMapMode.READ);
+    mapped = true;
     const out = new Float32Array(readBuf.getMappedRange()).slice();
-    readBuf.unmap();
+    for (let k = 0; k < detSize; k++) {
+      if (!Number.isFinite(out[k])) out[k] = 0;
+    }
     zeroBadPixels(out, badPx);
     return out;
   } finally {
-    for (const buf of tempBuffers) buf.destroy();
-    outBuf.destroy();
-    readBuf.destroy();
+    if (mapped || (readBuf as { mapState?: string } | null)?.mapState === "mapped") {
+      try { readBuf?.unmap(); } catch {}
+    }
+    for (const buf of tempBuffers) {
+      try { buf.destroy(); } catch {}
+    }
+    try { outBuf?.destroy(); } catch {}
+    try { readBuf?.destroy(); } catch {}
   }
 }
 
@@ -275,17 +311,21 @@ export async function reduceComputeFramesByMode(
   const out = new Float32Array(detSize);
   if (selected.length === 0 || detSize <= 0) return out;
 
-  const first = await compute.frameAt(selected[0]);
-  out.set(first.subarray(0, detSize));
+  out.fill(Number.NEGATIVE_INFINITY);
   const batchSize = 8;
-  for (let start = 1; start < selected.length; start += batchSize) {
+  for (let start = 0; start < selected.length; start += batchSize) {
     const batch = selected.slice(start, start + batchSize);
     const frames = await Promise.all(batch.map((idx) => compute.frameAt(idx)));
     for (const frame of frames) {
-      for (let k = 0; k < detSize; k++) {
-        if (frame[k] > out[k]) out[k] = frame[k];
+      const limit = Math.min(detSize, frame.length);
+      for (let k = 0; k < limit; k++) {
+        const v = frame[k];
+        if (Number.isFinite(v) && v > out[k]) out[k] = v;
       }
     }
+  }
+  for (let k = 0; k < detSize; k++) {
+    if (!Number.isFinite(out[k])) out[k] = 0;
   }
   zeroBadPixels(out, compute.badPx);
   return out;

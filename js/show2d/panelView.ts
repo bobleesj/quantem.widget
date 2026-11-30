@@ -103,3 +103,81 @@ export function sampledSourceIndex(width: number, height: number, placement: Pan
   }
   return covered > 0 ? index : null;
 }
+
+/** Convert packed uint8 pixels cleanly into an independent float32 buffer. */
+export function ensureFloat32Frame(frame: Float32Array | Uint8Array): Float32Array {
+  return frame instanceof Uint8Array ? new Float32Array(frame) : frame;
+}
+
+/** Normalize quarter-turn rotation count into {0, 1, 2, 3}. */
+export function normalizeQuarterTurns(rotationTurns: number): number {
+  return ((Math.trunc(rotationTurns) % 4) + 4) % 4;
+}
+
+/** Rotate a vector by `rotationTurns * 90°` counter-clockwise in screen y-down space. */
+export function rotateVecByTurns(x: number, y: number, rotationTurns: number): { x: number; y: number } {
+  const turns = normalizeQuarterTurns(rotationTurns);
+  if (turns === 1) return { x: y, y: -x };
+  if (turns === 2) return { x: -x, y: -y };
+  if (turns === 3) return { x: -y, y: x };
+  return { x, y };
+}
+
+/** Inverse-rotate a screen delta back into pre-rotation panel coordinates. */
+export function rotateDeltaToPanelSpace(dx: number, dy: number, rotationTurns: number): { x: number; y: number } {
+  return rotateVecByTurns(dx, dy, -rotationTurns);
+}
+
+/** Map source image `(imgRow, imgCol)` into panel screen coordinates matching `applyPanelTransform`. */
+export function imagePointToScreen(
+  imgRow: number,
+  imgCol: number,
+  width: number,
+  height: number,
+  placement: PanelPlacement,
+  outerCanvasW = placement.canvasW,
+  outerCanvasH = placement.canvasH,
+): { x: number; y: number } {
+  if (width <= 0 || height <= 0 || placement.canvasW <= 0 || placement.canvasH <= 0) {
+    return { x: 0, y: 0 };
+  }
+  const rotated = normalizeQuarterTurns(placement.rotationTurns) % 2 !== 0;
+  const drawW = rotated ? placement.canvasH : placement.canvasW;
+  const drawH = rotated ? placement.canvasW : placement.canvasH;
+  const x0 = (imgCol / width) * drawW;
+  const y0 = (imgRow / height) * drawH;
+  const x1 = placement.flipX ? drawW - x0 : x0;
+  const y1 = placement.flipY ? drawH - y0 : y0;
+  const dx = placement.panX + placement.zoom * (x1 - drawW / 2);
+  const dy = placement.panY + placement.zoom * (y1 - drawH / 2);
+  const offset = rotateVecByTurns(dx, dy, placement.rotationTurns);
+  return { x: outerCanvasW / 2 + offset.x, y: outerCanvasH / 2 + offset.y };
+}
+
+/** Inverse-map panel screen coordinates `(screenX, screenY)` back into source image `(imgCol, imgRow)`. */
+export function screenPointToImage(
+  screenX: number,
+  screenY: number,
+  width: number,
+  height: number,
+  placement: PanelPlacement,
+  outerCanvasW = placement.canvasW,
+  outerCanvasH = placement.canvasH,
+): { imgCol: number; imgRow: number } {
+  if (width <= 0 || height <= 0 || placement.canvasW <= 0 || placement.canvasH <= 0 || placement.zoom === 0) {
+    return { imgCol: 0, imgRow: 0 };
+  }
+  const rotated = normalizeQuarterTurns(placement.rotationTurns) % 2 !== 0;
+  const drawW = rotated ? placement.canvasH : placement.canvasW;
+  const drawH = rotated ? placement.canvasW : placement.canvasH;
+  const unrot = rotateDeltaToPanelSpace(
+    screenX - outerCanvasW / 2,
+    screenY - outerCanvasH / 2,
+    placement.rotationTurns,
+  );
+  const x1 = (unrot.x - placement.panX) / placement.zoom + drawW / 2;
+  const y1 = (unrot.y - placement.panY) / placement.zoom + drawH / 2;
+  const x0 = placement.flipX ? drawW - x1 : x1;
+  const y0 = placement.flipY ? drawH - y1 : y1;
+  return { imgCol: (x0 / drawW) * width, imgRow: (y0 / drawH) * height };
+}

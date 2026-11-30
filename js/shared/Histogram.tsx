@@ -92,8 +92,10 @@ export const Histogram = React.memo(function Histogram({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
+    const backingW = Math.round(width * dpr);
+    const backingH = Math.round(height * dpr);
+    if (canvas.width !== backingW) canvas.width = backingW;
+    if (canvas.height !== backingH) canvas.height = backingH;
     // setTransform (not scale) so React 19 StrictMode double-invoke doesn't stack.
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = colors.bg;
@@ -166,10 +168,14 @@ export const Histogram = React.memo(function Histogram({
       emitRangeCommit(pending[0], pending[1]);
     }
   }, [applyRangePreview, emitRangeCommit]);
+  const activeDragCleanupRef = React.useRef<(() => void) | null>(null);
   React.useEffect(() => () => {
     if (rangeRafRef.current != null) window.cancelAnimationFrame(rangeRafRef.current);
+    activeDragCleanupRef.current?.();
+    activeDragCleanupRef.current = null;
   }, []);
   const beginRangeDrag = React.useCallback((event: React.PointerEvent, dragWidth: number, lo0: number, hi0: number, handle?: "lower" | "upper", startPct = 0) => {
+    activeDragCleanupRef.current?.();
     const startX = event.clientX;
     const span = Math.max(1, hi0 - lo0);
     const previousCursor = document.body.style.cursor;
@@ -202,14 +208,19 @@ export const Histogram = React.memo(function Histogram({
       moveEvent.preventDefault();
       update(moveEvent.clientX);
     };
-    const onUp = (endEvent: PointerEvent) => {
-      if (endEvent.pointerId !== event.pointerId) return;
+    const cleanupListeners = () => {
       document.removeEventListener("pointermove", onMove);
       document.removeEventListener("pointerup", onUp);
       document.removeEventListener("pointercancel", onUp);
       document.body.style.cursor = previousCursor;
+      activeDragCleanupRef.current = null;
+    };
+    const onUp = (endEvent: PointerEvent) => {
+      if (endEvent.pointerId !== event.pointerId) return;
+      cleanupListeners();
       flushRangePreview();
     };
+    activeDragCleanupRef.current = cleanupListeners;
     document.addEventListener("pointermove", onMove);
     document.addEventListener("pointerup", onUp);
     document.addEventListener("pointercancel", onUp);

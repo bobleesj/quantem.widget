@@ -9,10 +9,12 @@
  */
 
 import { type GPUColormapEngine } from "./colormapEngine";
-import { guardGPUMemory } from "./device";
+import { guardGPUMemory, onGPULost } from "./device";
 import { DISPLAY_NORMALIZE_WGSL, FULLSCREEN_VERTEX_WGSL } from "./displayShaders";
 import { nextPow2, requireWebGPUFFT, type WebGPUFFT } from "./fft";
 import { computePipeline, renderPipeline } from "./pipelines";
+
+const DISPLAY_HIST_BINS = 256;
 
 export interface FftDisplayOptions {
   srcWidth: number;
@@ -481,6 +483,36 @@ fn main() {
 }
 `;
 
+const FFT_DISPLAY_HIST_WGSL = FFT_RANGE_COMMON_WGSL + /* wgsl */ `
+@group(0) @binding(0) var<uniform> p: RangeParams;
+@group(0) @binding(1) var<storage, read> mag_data: array<f32>;
+@group(0) @binding(2) var<storage, read> range_in: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> display_bins: array<atomic<u32>>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let r = range_in[0];
+  let lo = r.x;
+  let hi = r.y;
+  let half_span = hi * 0.5 - lo * 0.5;
+  if (!(half_span > 0.0)) { return; }
+  let scale = ${DISPLAY_HIST_BINS}.0 / (half_span * 2.0);
+  let mask_dc = select(0u, p.dc_radius_sq, p.auto_clip == 1u);
+  let stride = max(p.groups, 1u) * 256u;
+  let steps = min(p.count / stride + 1u, 1024u);
+  for (var step = 0u; step < steps; step = step + 1u) {
+    let i = gid.x + step * stride;
+    if (i >= p.count) { break; }
+    if (is_masked_dc(i, p.pw, p.ph, mask_dc)) { continue; }
+    let val = fft_sample_val(mag_data[i], p.log_scale);
+    if (display_is_finite(val) && val >= lo && val <= hi) {
+      let bin = min(${DISPLAY_HIST_BINS - 1}u, u32(max(0.0, floor((val - lo) * scale))));
+      atomicAdd(&display_bins[bin], 1u);
+    }
+  }
+}
+`;
+
 const FFT_RENDER_WGSL = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
 struct RenderParams {
   fft_w: u32,
@@ -573,6 +605,7 @@ export class GPUFftDisplayEngine {
   private coarseSelectPipeline: GPUComputePipeline | null = null;
   private refinedHistPipeline: GPUComputePipeline | null = null;
   private quantileFinishPipeline: GPUComputePipeline | null = null;
+  private displayHistPipeline: GPUComputePipeline | null = null;
   private renderPipeline: GPURenderPipeline | null = null;
 
   // Persistent GPU buffers
@@ -587,6 +620,7 @@ export class GPUFftDisplayEngine {
   private coarseOutBuffer: GPUBuffer;
   private coarseHistBuffer: GPUBuffer;
   private refinedHistBuffer: GPUBuffer;
+  private displayHistBuffer: GPUBuffer;
   private rangeBuffer: GPUBuffer;
 
   private srcBuffer: GPUBuffer | null = null;
@@ -598,10 +632,10 @@ export class GPUFftDisplayEngine {
 
   // Staging readbacks
   private rangeHistReadBuffer: GPUBuffer;
-  private rangeHistInFlight = false;
+  private rangeHistPromise: Promise<FftRangeHistResult | null> | null = null;
   private magReadBuffer: GPUBuffer | null = null;
   private magReadCapacityBytes = 0;
-  private magReadInFlight = false;
+  private magReadPromise: Promise<{ data: Float32Array; width: number; height: number } | null> | null = null;
 
   // Cached bind groups
   private meanPartialsBindSrc: GPUBuffer | null = null;
@@ -620,6 +654,7 @@ export class GPUFftDisplayEngine {
   private coarseSelectBindGroup: GPUBindGroup | null = null;
   private refinedHistBindGroup: GPUBindGroup | null = null;
   private quantileFinishBindGroup: GPUBindGroup | null = null;
+  private displayHistBindGroup: GPUBindGroup | null = null;
   private renderBindGroup: GPUBindGroup | null = null;
   private renderBindLut: GPUBuffer | null = null;
   private renderBindMag: GPUBuffer | null = null;
@@ -638,6 +673,7 @@ export class GPUFftDisplayEngine {
   private currentFftW = 0;
   private currentFftH = 0;
   private disposed = false;
+  private unsubGpuLost: (() => void) | null = null;
 
   constructor(engine: GPUColormapEngine) {
     this.engine = engine;
@@ -653,8 +689,11 @@ export class GPUFftDisplayEngine {
     this.coarseOutBuffer = this.device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
     this.coarseHistBuffer = this.device.createBuffer({ size: HIST_BINS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
     this.refinedHistBuffer = this.device.createBuffer({ size: HIST_BINS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.displayHistBuffer = this.device.createBuffer({ size: DISPLAY_HIST_BINS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
     this.rangeBuffer = this.device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-    this.rangeHistReadBuffer = this.device.createBuffer({ size: 16 + HIST_BINS * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    this.rangeHistReadBuffer = this.device.createBuffer({ size: 16 + DISPLAY_HIST_BINS * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    this.unsubGpuLost = onGPULost(() => this.dispose());
+    void this.device.lost.then(() => this.dispose(), () => this.dispose());
     void this.ensureReady();
   }
 
@@ -664,10 +703,17 @@ export class GPUFftDisplayEngine {
     if (!this.fftPromise) {
       this.fftPromise = requireWebGPUFFT("FFT display")
         .then((fft) => {
-          if (!this.disposed) this.fft = fft;
+          if (this.disposed || fft.getDevice() !== this.device) {
+            this.fftPromise = null;
+            return null;
+          }
+          this.fft = fft;
           return fft;
         })
-        .catch(() => null);
+        .catch(() => {
+          this.fftPromise = null;
+          return null;
+        });
     }
     return this.fftPromise.then((fft) => Boolean(fft && !this.disposed));
   }
@@ -691,6 +737,7 @@ export class GPUFftDisplayEngine {
     this.coarseSelectPipeline ??= computePipeline(this.device, FFT_COARSE_SELECT_WGSL);
     this.refinedHistPipeline ??= computePipeline(this.device, FFT_REFINED_HIST_WGSL);
     this.quantileFinishPipeline ??= computePipeline(this.device, FFT_QUANTILE_FINISH_WGSL);
+    this.displayHistPipeline ??= computePipeline(this.device, FFT_DISPLAY_HIST_WGSL);
     this.renderPipeline ??= renderPipeline(this.device, FFT_RENDER_WGSL, format);
   }
 
@@ -800,6 +847,15 @@ export class GPUFftDisplayEngine {
           { binding: 4, resource: { buffer: this.rangeBuffer } },
         ],
       });
+      this.displayHistBindGroup = this.device.createBindGroup({
+        layout: this.displayHistPipeline!.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.rangeParamsBuffer } },
+          { binding: 1, resource: { buffer: this.magBuffer } },
+          { binding: 2, resource: { buffer: this.rangeBuffer } },
+          { binding: 3, resource: { buffer: this.displayHistBuffer } },
+        ],
+      });
     }
 
     const p1 = encoder.beginComputePass();
@@ -814,14 +870,14 @@ export class GPUFftDisplayEngine {
     p2.dispatchWorkgroups(1);
     p2.end();
 
-    encoder.clearBuffer(this.coarseHistBuffer, 0, HIST_BINS * 4);
-    const p3 = encoder.beginComputePass();
-    p3.setPipeline(this.coarseHistPipeline!);
-    p3.setBindGroup(0, this.coarseHistBindGroup!);
-    p3.dispatchWorkgroups(groups);
-    p3.end();
-
     if (opts.autoContrast) {
+      encoder.clearBuffer(this.coarseHistBuffer, 0, HIST_BINS * 4);
+      const p3 = encoder.beginComputePass();
+      p3.setPipeline(this.coarseHistPipeline!);
+      p3.setBindGroup(0, this.coarseHistBindGroup!);
+      p3.dispatchWorkgroups(groups);
+      p3.end();
+
       const p4 = encoder.beginComputePass();
       p4.setPipeline(this.coarseSelectPipeline!);
       p4.setBindGroup(0, this.coarseSelectBindGroup!);
@@ -841,6 +897,13 @@ export class GPUFftDisplayEngine {
       p6.dispatchWorkgroups(1);
       p6.end();
     }
+
+    encoder.clearBuffer(this.displayHistBuffer, 0, DISPLAY_HIST_BINS * 4);
+    const p7 = encoder.beginComputePass();
+    p7.setPipeline(this.displayHistPipeline!);
+    p7.setBindGroup(0, this.displayHistBindGroup!);
+    p7.dispatchWorkgroups(groups);
+    p7.end();
   }
 
   private encodeRenderPass(encoder: GPUCommandEncoder, ctx: GPUCanvasContext, opts: FftDisplayOptions): boolean {
@@ -1061,71 +1124,99 @@ export class GPUFftDisplayEngine {
     return true;
   }
 
-  /** Non-blocking 4 KB readback for histogram bins and display range labels. */
-  async readRangeAndHistAsync(): Promise<FftRangeHistResult | null> {
-    if (this.disposed || this.rangeHistInFlight || this.currentFftW < 2) return null;
-    this.rangeHistInFlight = true;
-    try {
-      const encoder = this.device.createCommandEncoder();
-      encoder.copyBufferToBuffer(this.rangeBuffer, 0, this.rangeHistReadBuffer, 0, 16);
-      encoder.copyBufferToBuffer(this.coarseHistBuffer, 0, this.rangeHistReadBuffer, 16, HIST_BINS * 4);
-      this.device.queue.submit([encoder.finish()]);
-      await this.rangeHistReadBuffer.mapAsync(GPUMapMode.READ);
-      if (this.disposed) return null;
-      const mapped = this.rangeHistReadBuffer.getMappedRange();
-      const head = new Float32Array(mapped.slice(0, 16));
-      const bins = new Uint32Array(mapped.slice(16, 16 + HIST_BINS * 4));
-      this.rangeHistReadBuffer.unmap();
-      return {
-        displayMin: head[0],
-        displayMax: head[1],
-        rawMin: head[2],
-        rawMax: head[3],
-        bins,
-      };
-    } catch {
-      try { this.rangeHistReadBuffer.unmap(); } catch { /* ignore */ }
-      return null;
-    } finally {
-      this.rangeHistInFlight = false;
-    }
+  /** Non-blocking 1 KB readback for display-range histogram bins and range labels. */
+  readRangeAndHistAsync(): Promise<FftRangeHistResult | null> {
+    if (this.disposed || this.currentFftW < 2) return Promise.resolve(null);
+    const prev = this.rangeHistPromise;
+    const next = (prev ? prev.catch(() => null) : Promise.resolve(null)).then(async () => {
+      if (this.disposed || this.currentFftW < 2) return null;
+      let mapped = false;
+      try {
+        const encoder = this.device.createCommandEncoder();
+        encoder.copyBufferToBuffer(this.rangeBuffer, 0, this.rangeHistReadBuffer, 0, 16);
+        encoder.copyBufferToBuffer(this.displayHistBuffer, 0, this.rangeHistReadBuffer, 16, DISPLAY_HIST_BINS * 4);
+        this.device.queue.submit([encoder.finish()]);
+        await this.rangeHistReadBuffer.mapAsync(GPUMapMode.READ);
+        mapped = true;
+        if (this.disposed) return null;
+        const mappedBuf = this.rangeHistReadBuffer.getMappedRange();
+        const head = new Float32Array(mappedBuf.slice(0, 16));
+        const bins = new Uint32Array(mappedBuf.slice(16, 16 + DISPLAY_HIST_BINS * 4));
+        this.rangeHistReadBuffer.unmap();
+        mapped = false;
+        return {
+          displayMin: head[0],
+          displayMax: head[1],
+          rawMin: head[2],
+          rawMax: head[3],
+          bins,
+        };
+      } catch {
+        if (mapped) {
+          try { this.rangeHistReadBuffer.unmap(); } catch { /* ignore */ }
+        }
+        return null;
+      }
+    });
+    const tracked = next.finally(() => {
+      if (this.rangeHistPromise === tracked) this.rangeHistPromise = null;
+    });
+    this.rangeHistPromise = tracked;
+    return tracked;
   }
 
   /** Lazy readback of raw shifted linear magnitudes (for click peak snap / d-spacing). */
-  async readMagnitudeAsync(): Promise<{ data: Float32Array; width: number; height: number } | null> {
-    if (this.disposed || this.magReadInFlight || !this.magBuffer || this.currentFftW < 2 || this.currentFftH < 2) return null;
-    const width = this.currentFftW;
-    const height = this.currentFftH;
-    const byteLength = width * height * 4;
-    if (!this.magReadBuffer || this.magReadCapacityBytes < byteLength) {
-      this.magReadBuffer?.destroy();
-      this.magReadBuffer = this.device.createBuffer({
-        size: Math.max(byteLength, 256),
-        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-      });
-      this.magReadCapacityBytes = Math.max(byteLength, 256);
-    }
-    this.magReadInFlight = true;
-    try {
-      const encoder = this.device.createCommandEncoder();
-      encoder.copyBufferToBuffer(this.magBuffer, 0, this.magReadBuffer, 0, byteLength);
-      this.device.queue.submit([encoder.finish()]);
-      await this.magReadBuffer.mapAsync(GPUMapMode.READ, 0, byteLength);
-      if (this.disposed) return null;
-      const data = new Float32Array(this.magReadBuffer.getMappedRange(0, byteLength).slice(0));
-      this.magReadBuffer.unmap();
-      return { data, width, height };
-    } catch {
-      try { this.magReadBuffer?.unmap(); } catch { /* ignore */ }
-      return null;
-    } finally {
-      this.magReadInFlight = false;
-    }
+  readMagnitudeAsync(): Promise<{ data: Float32Array; width: number; height: number } | null> {
+    if (this.disposed || !this.magBuffer || this.currentFftW < 2 || this.currentFftH < 2) return Promise.resolve(null);
+    const prev = this.magReadPromise;
+    const next = (prev ? prev.catch(() => null) : Promise.resolve(null)).then(async () => {
+      if (this.disposed || !this.magBuffer || this.currentFftW < 2 || this.currentFftH < 2) return null;
+      const width = this.currentFftW;
+      const height = this.currentFftH;
+      const byteLength = width * height * 4;
+      if (!this.magReadBuffer || this.magReadCapacityBytes < byteLength) {
+        this.magReadBuffer?.destroy();
+        this.magReadBuffer = this.device.createBuffer({
+          size: Math.max(byteLength, 256),
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        });
+        this.magReadCapacityBytes = Math.max(byteLength, 256);
+      }
+      let mapped = false;
+      try {
+        const encoder = this.device.createCommandEncoder();
+        encoder.copyBufferToBuffer(this.magBuffer, 0, this.magReadBuffer, 0, byteLength);
+        this.device.queue.submit([encoder.finish()]);
+        await this.magReadBuffer.mapAsync(GPUMapMode.READ, 0, byteLength);
+        mapped = true;
+        if (this.disposed) return null;
+        const data = new Float32Array(this.magReadBuffer.getMappedRange(0, byteLength).slice(0));
+        this.magReadBuffer.unmap();
+        mapped = false;
+        return { data, width, height };
+      } catch {
+        if (mapped) {
+          try { this.magReadBuffer?.unmap(); } catch { /* ignore */ }
+        }
+        return null;
+      }
+    });
+    const tracked = next.finally(() => {
+      if (this.magReadPromise === tracked) this.magReadPromise = null;
+    });
+    this.magReadPromise = tracked;
+    return tracked;
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.unsubGpuLost?.();
+    this.unsubGpuLost = null;
+    this.fft = null;
+    this.fftPromise = null;
+    this.rangeHistPromise = null;
+    this.magReadPromise = null;
     this.srcBuffer?.destroy();
     this.srcBuffer = null;
     this.complexBuffer?.destroy();
@@ -1143,20 +1234,30 @@ export class GPUFftDisplayEngine {
     this.coarseOutBuffer.destroy();
     this.coarseHistBuffer.destroy();
     this.refinedHistBuffer.destroy();
+    this.displayHistBuffer.destroy();
     this.rangeBuffer.destroy();
     this.rangeHistReadBuffer.destroy();
     this.magReadBuffer?.destroy();
     this.magReadBuffer = null;
+    this.meanPartialsBindSrc = null;
     this.meanPartialsBindGroup = null;
     this.meanFinishBindGroup = null;
+    this.prepareBindSrc = null;
+    this.prepareBindComplex = null;
     this.prepareBindGroup = null;
+    this.magShiftBindComplex = null;
+    this.magShiftBindMag = null;
     this.magShiftBindGroup = null;
+    this.rangeBindMag = null;
     this.minmaxPartialsBindGroup = null;
     this.minmaxFinishBindGroup = null;
     this.coarseHistBindGroup = null;
     this.coarseSelectBindGroup = null;
     this.refinedHistBindGroup = null;
     this.quantileFinishBindGroup = null;
+    this.displayHistBindGroup = null;
     this.renderBindGroup = null;
+    this.renderBindLut = null;
+    this.renderBindMag = null;
   }
 }

@@ -549,3 +549,193 @@ it("shows column snap dropdown when Profile is active and snaps off-center endpo
   expect(Math.hypot(snapped[0].row - p0.row, snapped[0].col - p0.col)).toBeLessThan(0.3);
   expect(Math.hypot(snapped[1].row - p1.row, snapped[1].col - p1.col)).toBeLessThan(0.3);
 });
+
+it("applies overlay rotation once with flips and non-square aspect, matching screenToImg", async () => {
+  type Mat = [number, number, number, number, number, number];
+  const mul = (m1: Mat, m2: Mat): Mat => [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ];
+  const applyPt = (m: Mat, x: number, y: number): [number, number] => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+
+  const arcRecords = new Map<HTMLCanvasElement, { x: number; y: number; r: number; angle: number }[]>();
+  const origGetContext = HTMLCanvasElement.prototype.getContext;
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement, kind: string) {
+    if (kind !== "2d") return origGetContext.call(this, kind as never);
+    let ctm: Mat = [1, 0, 0, 1, 0, 0];
+    const stack: Mat[] = [];
+    const target: Record<string, unknown> = {
+      save: () => { stack.push([...ctm] as Mat); },
+      restore: () => { const prev = stack.pop(); if (prev) ctm = prev; },
+      setTransform: (a: number, b: number, c: number, d: number, e: number, f: number) => { ctm = [a, b, c, d, e, f]; },
+      translate: (tx: number, ty: number) => { ctm = mul(ctm, [1, 0, 0, 1, tx, ty]); },
+      scale: (sx: number, sy: number) => { ctm = mul(ctm, [sx, 0, 0, sy, 0, 0]); },
+      rotate: (rad: number) => {
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        ctm = mul(ctm, [cos, sin, -sin, cos, 0, 0]);
+      },
+      clearRect: () => { if (arcRecords.has(this)) arcRecords.set(this, []); },
+      arc: (x: number, y: number, r: number) => {
+        const [sx, sy] = applyPt(ctm, x, y);
+        const angle = Math.atan2(ctm[1], ctm[0]);
+        const list = arcRecords.get(this) ?? [];
+        list.push({ x: sx, y: sy, r, angle });
+        arcRecords.set(this, list);
+      },
+      measureText: (text: string) => ({ width: text.length * 6 }),
+      getImageData: (...args: number[]) => new TestImageData(new Uint8ClampedArray(args[args.length - 2] * args[args.length - 1] * 4), args[args.length - 2], args[args.length - 1]),
+      createImageData: (...args: number[]) => new TestImageData(new Uint8ClampedArray(args[args.length - 2] * args[args.length - 1] * 4), args[args.length - 2], args[args.length - 1]),
+    };
+    return new Proxy(target, {
+      get: (obj, prop: string) => (prop in obj ? obj[prop] : () => undefined),
+      set: (obj, prop: string, val: unknown) => { obj[prop] = val; return true; },
+    }) as never;
+  });
+
+  const width = 16;
+  const height = 32;
+  const frames = Float32Array.from({ length: FRAMES * width * height }, (_, i) => Math.sin(i / 7));
+  const model = new Model({
+    width,
+    height,
+    panel_width_px: 160,
+    _offline_float_stack: new DataView(frames.buffer),
+    image_rotation: 1,
+    flip_horizontal: true,
+    flip_vertical: false,
+    profile_line: [{ row: 4, col: 2 }, { row: 24, col: 12 }],
+  });
+  await mount(model);
+
+  const imageCanvas = el.querySelector<HTMLCanvasElement>('canvas[data-quantem-scientific-output="show3d-image"]')!;
+  const overlayCanvas = imageCanvas.parentElement!.querySelectorAll("canvas")[2] as HTMLCanvasElement;
+  expect([imageCanvas.width, imageCanvas.height]).toEqual([160, 80]);
+
+  const arcs = arcRecords.get(overlayCanvas) ?? [];
+  // Endpoint circles have radius 8 (halo 10); for 90 deg rotation + flip_horizontal,
+  // screen positions are (20, 10) for (row=4, col=2) and (120, 60) for (row=24, col=12).
+  const endpointCenters = arcs.filter((a) => Math.abs(a.r - 8) < 0.1);
+  expect(endpointCenters).toHaveLength(2);
+  expect(endpointCenters[0].x).toBeCloseTo(20, 1);
+  expect(endpointCenters[0].y).toBeCloseTo(10, 1);
+  expect(endpointCenters[1].x).toBeCloseTo(120, 1);
+  expect(endpointCenters[1].y).toBeCloseTo(60, 1);
+  // Under flip_horizontal + 90 deg rotation (applied once, not twice), det(M) < 0 and atan2(M[1], M[0]) = +90 deg.
+  expect(Math.abs(endpointCenters[0].angle - Math.PI / 2)).toBeLessThan(1e-3);
+
+  // Flip vertically too and verify overlay updates via flipRows dependency.
+  act(() => model.set("flip_vertical", true));
+  await settle();
+  const flippedCenters = (arcRecords.get(overlayCanvas) ?? []).filter((a) => Math.abs(a.r - 8) < 0.1);
+  expect(flippedCenters[0].x).toBeCloseTo(20, 1);
+  expect(flippedCenters[0].y).toBeCloseTo(70, 1);
+  expect(flippedCenters[1].x).toBeCloseTo(120, 1);
+  expect(flippedCenters[1].y).toBeCloseTo(20, 1);
+
+  // Drag endpoint 2 back with flip_vertical off: (100, 40) in canvas px -> (row=20, col=8).
+  act(() => model.set("flip_vertical", false));
+  await settle();
+  const rect = { left: 0, top: 0, width: 160, height: 80, right: 160, bottom: 80 } as DOMRect;
+  vi.spyOn(imageCanvas, "getBoundingClientRect").mockReturnValue(rect);
+  vi.spyOn(imageCanvas.parentElement!, "getBoundingClientRect").mockReturnValue(rect);
+  model.writes = [];
+  const fireMouse = (type: string, clientX: number, clientY: number) => act(() => {
+    imageCanvas.dispatchEvent(new MouseEvent(type, {
+      bubbles: true, cancelable: true, clientX, clientY, button: 0, buttons: type === "mouseup" ? 0 : 1,
+    }));
+  });
+  fireMouse("mousedown", 120, 60);
+  fireMouse("mousemove", 100, 40);
+  fireMouse("mouseup", 100, 40);
+  await settle();
+  const writes = model.written("profile_line");
+  expect(writes).toHaveLength(1);
+  expect((writes[0] as { row: number; col: number }[])[1]).toEqual({ row: 20, col: 8 });
+});
+
+it("detects columns for the clicked panel before snapping point 1 in multi-panel mode", async () => {
+  const panelW = 48;
+  const height = 48;
+  const width = 96;
+  const stack = new Float32Array(2 * height * width);
+  for (let f = 0; f < 2; f++) {
+    for (let r = 0; r < height; r++) {
+      for (let c = 0; c < width; c++) {
+        // Panel 0 peak at (16, 16); Panel 1 peaks at (18, 20) [global col 68] and (30, 30) [global col 78]
+        const d0 = (r - 16) ** 2 + (c - 16) ** 2;
+        const d1 = (r - 18) ** 2 + (c - 68) ** 2;
+        const d2 = (r - 30) ** 2 + (c - 78) ** 2;
+        const d3 = (r - 18) ** 2 + (c - 78) ** 2;
+        const d4 = (r - 30) ** 2 + (c - 68) ** 2;
+        stack[f * height * width + r * width + c] =
+          10 * Math.exp(-d0 / 4.5) +
+          10 * Math.exp(-d1 / 4.5) +
+          10 * Math.exp(-d2 / 4.5) +
+          10 * Math.exp(-d3 / 4.5) +
+          10 * Math.exp(-d4 / 4.5);
+      }
+    }
+  }
+  const model = new Model({
+    width,
+    height,
+    n_panels: 2,
+    num_panel_cols: panelW,
+    columns: 2,
+    n_slices: 2,
+    _offline_float_stack: new DataView(stack.buffer),
+    profile_line: [{ row: 24, col: 24 }, { row: 24, col: 36 }],
+  });
+  await mount(model);
+
+  const snapBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Column snap options"]')!;
+  act(() => { snapBtn.click(); });
+  await settle();
+  const snapToggle = document.querySelector<HTMLInputElement>('input[aria-label="Toggle snap to atomic columns"]')!;
+  act(() => { snapToggle.click(); });
+  await settle();
+
+  const canvas = el.querySelector<HTMLCanvasElement>('canvas[data-quantem-scientific-output="show3d-image"]')!;
+  const rect = { left: 0, top: 0, width: canvas.width, height: canvas.height, right: canvas.width, bottom: canvas.height } as DOMRect;
+  vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(rect);
+  vi.spyOn(canvas.parentElement!, "getBoundingClientRect").mockReturnValue(rect);
+
+  // Click inside Panel 1 near (row=18.8, globalCol=68.9) where canvas maps linearly to [0..width, 0..height].
+  const clickX = (68.9 / width) * canvas.width;
+  const clickY = (18.8 / height) * canvas.height;
+  model.writes = [];
+  act(() => {
+    canvas.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, clientX: clickX, clientY: clickY, button: 0, buttons: 1 }));
+    canvas.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, clientX: clickX, clientY: clickY, button: 0, buttons: 0 }));
+  });
+  await settle();
+
+  const writes = model.written("profile_line");
+  expect(writes.length).toBeGreaterThanOrEqual(1);
+  const firstPt = (writes[writes.length - 1] as { row: number; col: number }[])[0];
+  expect(Math.hypot(firstPt.row - 18, firstPt.col - 68)).toBeLessThan(0.35);
+});
+
+it("emits no MUI Menu Fragment or uncontrolled Switch warnings", async () => {
+  const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const model = new Model({
+    profile_line: [{ row: 4, col: 2 }, { row: 4, col: 12 }],
+  });
+  await mount(model);
+  const moreBtn = el.querySelector<HTMLButtonElement>('button[aria-label="More tools"]')!;
+  act(() => { moreBtn.click(); });
+  await settle();
+  const kymoSwitch = el.querySelector<HTMLInputElement>('input[aria-label="Toggle kymograph space-time panel"]')!;
+  act(() => { kymoSwitch.click(); });
+  await settle();
+
+  const messages = [...errSpy.mock.calls, ...warnSpy.mock.calls].flat().map(String);
+  const bad = messages.filter((msg) => /Fragment|SwitchBase|uncontrolled/i.test(msg));
+  expect(bad).toEqual([]);
+});

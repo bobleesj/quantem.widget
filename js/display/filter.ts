@@ -216,8 +216,8 @@ function resampleBilinearCPU(
 type Plane = { data: Float32Array; width: number; height: number };
 
 function bin2CPU(plane: Plane, sigma: number | null): Plane {
-  const outW = pythonRound(plane.width * 0.5);
-  const outH = pythonRound(plane.height * 0.5);
+  const outW = Math.max(1, pythonRound(plane.width * 0.5));
+  const outH = Math.max(1, pythonRound(plane.height * 0.5));
   let binned = resampleBilinearCPU(plane.data, plane.width, plane.height, outW, outH);
   if (sigma !== null) binned = gaussianBlurCPU(binned, outW, outH, Math.max(1.0, sigma / 2.5));
   const up = resampleBilinearCPU(binned, outW, outH, plane.width, plane.height);

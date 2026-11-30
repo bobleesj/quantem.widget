@@ -20,27 +20,42 @@ export function createResidentHoverReader(onError: (error: unknown) => void = co
   let readbackDevice: GPUDevice | null = null;
   const drain = async () => {
     reading = true;
-    while (pending && !closed) {
-      const request = pending;
-      pending = null;
-      if (!request.isCurrent()) continue;
-      const { view, pixel } = request;
-      if (readbackDevice !== view.device) {
-        readback?.destroy();
-        readbackDevice = view.device;
-        readback = view.device.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    try {
+      while (pending && !closed) {
+        const request = pending;
+        pending = null;
+        if (!request.isCurrent()) continue;
+        const { view, pixel } = request;
+        if (readbackDevice !== view.device) {
+          readback?.destroy();
+          readbackDevice = view.device;
+          readback = view.device.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        }
+        const target = readback!;
+        let mapped = false;
+        try {
+          const encoder = view.device.createCommandEncoder();
+          encoder.copyBufferToBuffer(view.buffer, view.byteOffset + pixel * 4, target, 0, 4);
+          view.device.queue.submit([encoder.finish()]);
+          await target.mapAsync(GPUMapMode.READ);
+          mapped = true;
+          if (closed) break;
+          const count = new Uint32Array(target.getMappedRange())[0];
+          if (request.token === token && request.isCurrent()) request.publish(count);
+        } finally {
+          if (mapped || (target as { mapState?: string }).mapState === "mapped") {
+            try { target.unmap(); } catch {}
+          }
+        }
       }
-      const target = readback!;
-      const encoder = view.device.createCommandEncoder();
-      encoder.copyBufferToBuffer(view.buffer, view.byteOffset + pixel * 4, target, 0, 4);
-      view.device.queue.submit([encoder.finish()]);
-      await target.mapAsync(GPUMapMode.READ);
-      const count = new Uint32Array(target.getMappedRange())[0];
-      target.unmap();
-      if (!closed && request.token === token && request.isCurrent()) request.publish(count);
+    } finally {
+      reading = false;
+      if (closed) {
+        try { readback?.destroy(); } catch {}
+        readback = null;
+        readbackDevice = null;
+      }
     }
-    reading = false;
-    if (closed) readback?.destroy();
   };
   return {
     /** Read `pixel` (row * cols + col) of `view`; `publish` receives its count. */

@@ -105,14 +105,19 @@ class Show2DStaticPng:
         has_panel_range = [panel_vmins[i] is not None and panel_vmaxs[i] is not None for i in range(n_frames)]
         base_ranges: list[tuple[float, float]] = []
         for i, frame in enumerate(frames):
+            display_frame = -frame if (self.value_flip and not is_rgb[i]) else frame
             if is_rgb[i]:
                 base_ranges.append((0.0, 1.0))
             elif has_panel_range[i]:
-                base_ranges.append(display_window(panel_vmins[i], panel_vmaxs[i], self.log_scale))
+                lo = -panel_vmaxs[i] if self.value_flip else panel_vmins[i]
+                hi = -panel_vmins[i] if self.value_flip else panel_vmaxs[i]
+                base_ranges.append(display_window(lo, hi, self.log_scale))
             elif has_absolute:
-                base_ranges.append(display_window(self.vmin, self.vmax, self.log_scale))
+                lo = -self.vmax if self.value_flip else self.vmin
+                hi = -self.vmin if self.value_flip else self.vmax
+                base_ranges.append(display_window(lo, hi, self.log_scale))
             else:
-                base_ranges.append(display_window(frame.min(), frame.max(), self.log_scale))
+                base_ranges.append(display_window(display_frame.min(), display_frame.max(), self.log_scale))
         linked_shared = (
             self.link_contrast and len(gray) >= 2 and not has_absolute and not any(has_panel_range)
         )
@@ -126,7 +131,8 @@ class Show2DStaticPng:
                 if has_panel_range[i] or is_rgb[i]:
                     auto_ranges.append(base_ranges[i])
                     continue
-                auto_ranges.append(auto_window(frame, self.log_scale))
+                display_frame = -frame if self.value_flip else frame
+                auto_ranges.append(auto_window(display_frame, self.log_scale))
             if linked_shared:
                 shared_auto = (min(auto_ranges[i][0] for i in gray), max(auto_ranges[i][1] for i in gray))
         ranges: list[tuple[float, float]] = []
@@ -189,7 +195,11 @@ class Show2DStaticPng:
         for i in self._visible_panels():
             label = self._panel_title_for_index(i) if is_gallery and self.show_panel_titles else ""
             panel_rgb = display_rgb[i]
-            frame = self._flipped(panel_rgb if panel_rgb is not None else frames[i], i)
+            raw_frame = self._flipped(panel_rgb if panel_rgb is not None else frames[i], i)
+            frame = -raw_frame if (self.value_flip and panel_rgb is None) else raw_frame
+            s_mean = -self.stats_mean[i] if (self.value_flip and panel_rgb is None) else self.stats_mean[i]
+            s_min = -self.stats_max[i] if (self.value_flip and panel_rgb is None) else self.stats_min[i]
+            s_max = -self.stats_min[i] if (self.value_flip and panel_rgb is None) else self.stats_max[i]
             specs.append({
                 # RGB panels pass their display-ready pixels straight through:
                 # no colormap, no log, no contrast window (stats stay luminance).
@@ -200,7 +210,7 @@ class Show2DStaticPng:
                 "cmap": self._panel_cmap_for_index(i),
                 "apply_log": self.log_scale and panel_rgb is None,
                 "label": label,
-                "stats": stats_line(self.stats_mean[i], self.stats_min[i], self.stats_max[i], self.stats_std[i]),
+                "stats": stats_line(s_mean, s_min, s_max, self.stats_std[i]),
                 "panel_index": i,
             })
         if self.diff_mode and len(frames) >= 2:
@@ -212,7 +222,7 @@ class Show2DStaticPng:
                 # a display-ready color composite is meaningless.
                 if other == reference or (other < len(self.is_rgb) and self.is_rgb[other]):
                     continue
-                diff = frames[reference] - frames[other]
+                diff = (-frames[reference] - (-frames[other])) if self.value_flip else (frames[reference] - frames[other])
                 # Symmetric window centers zero on the diverging map's midpoint,
                 # so positive and negative residuals read with equal weight.
                 half_range = float(max(abs(float(diff.min())), abs(float(diff.max())))) or 1.0

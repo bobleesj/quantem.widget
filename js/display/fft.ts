@@ -268,13 +268,37 @@ export class WebGPUFFT implements DisplayFFT {
       return this.sharedScratchBuffer;
     }
     const nextBytes = Math.max(byteSize, Math.ceil(this.sharedScratchBytes * 1.5), 4096);
-    this.sharedScratchBuffer?.destroy();
+    const previous = this.sharedScratchBuffer;
     this.sharedScratchBuffer = this.device.createBuffer({
       size: nextBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     this.sharedScratchBytes = nextBytes;
+    if (previous) {
+      // Wait for already-encoded GPU work referencing `previous` to complete before destroying it.
+      void this.device.queue.onSubmittedWorkDone().then(
+        () => previous.destroy(),
+        () => previous.destroy(),
+      );
+    }
     return this.sharedScratchBuffer;
+  }
+
+  dispose(): void {
+    this.sharedScratchBuffer?.destroy();
+    this.sharedScratchBuffer = null;
+    this.sharedScratchBytes = 0;
+    for (const entry of this.sharedUniformCache.values()) {
+      entry.row1.destroy();
+      entry.trans1.destroy();
+      entry.row2.destroy();
+      entry.trans2.destroy();
+    }
+    this.sharedUniformCache.clear();
+  }
+
+  getDevice(): GPUDevice {
+    return this.device;
   }
 
   private getSharedUniforms(width: number, height: number, inverse: boolean): SharedPassUniforms {

@@ -54,6 +54,7 @@ import {
   cropMaskedRegionBrowser,
   findFFTPeakBrowser,
   sampleLineProfileBrowser,
+  sampleLineProfileUint8Browser,
 } from "../display/geometry";
 import { COLORMAPS, COLORMAP_NAMES, displayLog, displayNormalize, GPUColormapEngine, renderToOffscreen } from "../display/colormaps";
 import { createLatestFrameQueue } from "../show4dstem/latestFrameQueue";
@@ -106,7 +107,16 @@ import {
   transitionContrastLinkState,
   type ContrastPreviewQueue,
 } from "./contrastPreview";
-import { applyPanelTransform, sampledSourceIndex, type PanelPlacement } from "./panelView";
+import {
+  applyPanelTransform,
+  ensureFloat32Frame,
+  imagePointToScreen,
+  normalizeQuarterTurns,
+  rotateDeltaToPanelSpace,
+  sampledSourceIndex,
+  screenPointToImage,
+  type PanelPlacement,
+} from "./panelView";
 import {
   drawInsetPlot,
   insetHoverAt,
@@ -128,8 +138,17 @@ import {
   wrapSvgTextLines,
 } from "./svgExport";
 import { formatLength } from "../show3d/lengthLabel";
+import {
+  displayColormap,
+  shownHistogramBins,
+  shownHistogramWindow,
+  shownLimits,
+  shownStats,
+  shownValue,
+  storedClipPercent,
+} from "../show3d/flipSign";
 
-const SHOW2D_STANDALONE_VIEW_STATE_KEYS = [
+export const SHOW2D_STANDALONE_VIEW_STATE_KEYS = [
   "auto_contrast",
   "cmap",
   "col_markers",
@@ -212,6 +231,7 @@ const SHOW2D_STANDALONE_VIEW_STATE_KEYS = [
   "show_zoom_indicator",
   "smooth",
   "starred",
+  "value_flip",
   "view_box",
   "vmax",
   "vmaxs",
@@ -261,12 +281,16 @@ function renderScaledPanelBitmaps(
   logScale: boolean,
   cmapNames: string[],
   offscreens: (HTMLCanvasElement | null | undefined)[],
+  flipSign = false,
+  isRgbFlags?: boolean[] | null,
 ): Promise<(ImageBitmap | null)[]> {
   return Promise.all(panels.map((panel, k) => {
     const offscreen = offscreens[panel];
     const name = cmapNames[panel];
+    const flipPanel = Boolean(flipSign) && !(isRgbFlags?.[panel]);
+    const { name: lutName, lut } = displayColormap(name, flipPanel);
     return offscreen
-      ? engine.renderSlotScaledToImageBitmapAsync(panel, ranges[k] || { vmin: 0, vmax: 1 }, logScale, offscreen.width, offscreen.height, name, COLORMAPS[name] || COLORMAPS.inferno)
+      ? engine.renderSlotScaledToImageBitmapAsync(panel, ranges[k] || { vmin: 0, vmax: 1 }, logScale, offscreen.width, offscreen.height, lutName, lut)
       : Promise.resolve(null);
   }));
 }
@@ -822,6 +846,10 @@ function Show2D() {
 
   const [logScale, setLogScale] = useModelState<boolean>("log_scale");
   const [valueFlip, setValueFlip] = useModelState<boolean>("value_flip");
+  const valueFlipRef = React.useRef(valueFlip);
+  valueFlipRef.current = valueFlip;
+  const isGalleryRef = React.useRef(isGallery);
+  isGalleryRef.current = isGallery;
   const [autoContrast, setAutoContrast] = useModelState<boolean>("auto_contrast");
   const [traitVmin] = useModelState<number | null>("vmin");
   const [traitVmax] = useModelState<number | null>("vmax");
@@ -1719,9 +1747,11 @@ function Show2D() {
         const previewSourcePixels = previewIndices.length * width * height;
         const gpuColormapsPreview = engine instanceof GPUColormapEngine && previewSourcePixels <= GPU_PREVIEW_MAX_SOURCE_PIXELS;
         if (!gpuColormapsPreview && paintSampledPreviewRef.current(previewIndices, bitmapRanges, previewLogScale, cmapNames)) return;
+        const flipPreview = Boolean(valueFlipRef.current);
+        const singleCmap = displayColormap(cmapNames[0], flipPreview);
         const bitmaps = uint8FolderPreviewModeRef.current || cmapNames.some(name => name !== cmapNames[0])
-          ? await renderScaledPanelBitmaps(engine, previewIndices, bitmapRanges, previewLogScale, cmapNames, mainOffscreensRef.current)
-          : await engine.renderSlotsToImageBitmapAsync(previewIndices, bitmapRanges, previewLogScale, cmapNames[0], COLORMAPS[cmapNames[0]] || COLORMAPS.inferno);
+          ? await renderScaledPanelBitmaps(engine, previewIndices, bitmapRanges, previewLogScale, cmapNames, mainOffscreensRef.current, flipPreview, isRgbFlags)
+          : await engine.renderSlotsToImageBitmapAsync(previewIndices, bitmapRanges, previewLogScale, singleCmap.name, singleCmap.lut);
         if (previewGeneration !== contrastPreviewGenerationRef.current) {
           bitmaps?.forEach((bitmap) => bitmap?.close());
           return;
@@ -1730,8 +1760,8 @@ function Show2D() {
           try {
             for (let k = 0; k < bitmaps.length; k++) {
               const bitmap = bitmaps[k];
-              if (!bitmap) continue;
               const panel = previewIndices[k];
+              if (!bitmap || isRgbFlags?.[panel]) continue;
               const offscreen = mainOffscreensRef.current[panel];
               if (offscreen) offscreen.getContext("2d")?.drawImage(bitmap, 0, 0);
             }
@@ -2061,6 +2091,7 @@ function Show2D() {
   // WebGPU canvas per gallery panel, layered over its 2D canvas (see drawGpuPanels).
   const gpuPanelCanvasRefs = React.useRef<(HTMLCanvasElement | null)[]>([]);
   const gpuPanelContextsRef = React.useRef(new WeakMap<HTMLCanvasElement, { engine: GPUColormapEngine; ctx: GPUCanvasContext; w: number; h: number }>());
+  const configuredGpuContextsRef = React.useRef(new Set<GPUCanvasContext>());
   const gpuPanelsToRetainRef = React.useRef(new Set<number>());
   const gpuPanelRetainTimerRef = React.useRef(0);
   const mainImgDatasRef = React.useRef<ImageData[]>([]);
@@ -2519,9 +2550,23 @@ function Show2D() {
   }, [isGallery, selectedIdx, selectedPanels, setSelectedPanels, visibleImageIndices]);
   const clampedNcols = Math.max(1, Math.min(ncols || 1, visibleImageCount, MAX_PANEL_COLUMNS));
   const effectiveNcols = clampedNcols + diffPanelCount;
-  const displayScale = canvasSize / Math.max(1, width);
-  const canvasW = Math.round(width * displayScale);
-  const canvasH = Math.round(height * displayScale);
+  const displayBoxDims = React.useMemo(() => {
+    if (!offlineForTheme || width <= 0 || height <= 0) return { w: width, h: height };
+    let maxW = 0;
+    let maxH = 0;
+    const indices = visibleImageIndices.length > 0 ? visibleImageIndices : [0];
+    for (const p of indices) {
+      const odd = rotationForPanel(p) % 2 !== 0;
+      const pw = odd ? height : width;
+      const ph = odd ? width : height;
+      if (pw > maxW) maxW = pw;
+      if (ph > maxH) maxH = ph;
+    }
+    return { w: maxW || width, h: maxH || height };
+  }, [offlineForTheme, visibleImageIndices, rotationForPanel, width, height]);
+  const displayScale = canvasSize / Math.max(1, displayBoxDims.w);
+  const canvasW = Math.round(displayBoxDims.w * displayScale);
+  const canvasH = Math.round(displayBoxDims.h * displayScale);
   const panelGapPx = Math.max(0, Number.isFinite(panelGapPxState) ? panelGapPxState : 0);
   const galleryGapColorResolved = String(interPanelGapColorState || "");
   const galleryOuterBorderPx = isGallery ? Math.max(0, Number.isFinite(galleryOuterBorderPxState) ? galleryOuterBorderPxState : 0) : 0;
@@ -2552,10 +2597,10 @@ function Show2D() {
   }), []);
   const applyResizeViewAnchor = React.useCallback((nextSize: number) => {
     const anchor = canvasResizeViewAnchorRef.current;
-    if (!anchor || width <= 0 || height <= 0) return;
-    const nextScale = nextSize / Math.max(1, width);
-    const nextCanvasW = Math.round(width * nextScale);
-    const nextCanvasH = Math.round(height * nextScale);
+    if (!anchor || displayBoxDims.w <= 0 || displayBoxDims.h <= 0) return;
+    const nextScale = nextSize / Math.max(1, displayBoxDims.w);
+    const nextCanvasW = Math.round(displayBoxDims.w * nextScale);
+    const nextCanvasH = Math.round(displayBoxDims.h * nextScale);
     if (nextCanvasW <= 0 || nextCanvasH <= 0) return;
     setLinkedZoomState(zoomAnchorToState(anchor.linked, nextCanvasW, nextCanvasH));
     setZoomStates(prevStates => {
@@ -2569,7 +2614,7 @@ function Show2D() {
       return next;
     });
     if (anchor.reset) resetZoomStateRef.current = zoomAnchorToState(anchor.reset, nextCanvasW, nextCanvasH);
-  }, [width, height, zoomAnchorToState, zoomStateToAnchor, initialZoomState]);
+  }, [displayBoxDims, zoomAnchorToState, zoomStateToAnchor, initialZoomState]);
   const responsivePanelSx = {
     position: "relative",
     bgcolor: "#000",
@@ -2891,11 +2936,22 @@ function Show2D() {
         setGpuCmapReadyVersion(version => version + 1);
       }
     }).catch(error => console.error("[Show2D] colormap engine failed to start", error));
+    const unconfigureAllGpuContexts = () => {
+      for (const ctx of configuredGpuContextsRef.current) {
+        try {
+          ctx.unconfigure();
+        } catch {
+          // Canvas context may already be detached during teardown.
+        }
+      }
+      configuredGpuContextsRef.current.clear();
+    };
     // A lost device (GPU process crash, or its watchdog resetting a hung queue)
     // never completes another paint or readback. Move the slots to the Canvas2D
     // engine; the reconcile effect re-uploads the current frames and repaints.
     const stopWatchingLoss = onGPULost(() => {
       if (disposed || !(gpuCmapRef.current instanceof GPUColormapEngine)) return;
+      unconfigureAllGpuContexts();
       const lost = gpuCmapRef.current;
       gpuCmapRef.current = createCPUColormapEngine();
       lost.destroy();
@@ -2912,6 +2968,7 @@ function Show2D() {
       gpuCmapReadyRef.current = false;
       window.clearTimeout(fftGpuRetainTimerRef.current);
       if (fftContrastRafRef.current) window.cancelAnimationFrame(fftContrastRafRef.current);
+      unconfigureAllGpuContexts();
       fftDisplayEngineRef.current?.fftEngine.dispose();
       fftDisplayEngineRef.current = null;
       const engine = gpuCmapRef.current;
@@ -3081,6 +3138,10 @@ function Show2D() {
       }
     }
     const diffLimit = Math.max(Math.abs(diffMin), Math.abs(diffMax));
+    const flipDiff = Boolean(valueFlip) && !(isRgbFlags?.[ref]) && !(isRgbFlags?.[otherIdx]);
+    if (flipDiff) {
+      for (let k = 0; k < diff.length; k++) diff[k] = 0 - diff[k];
+    }
     // Diff is signed around zero: use a diverging cmap (RdBu) if the user picked a sequential one.
     const sequentialCmaps = new Set(["inferno", "viridis", "plasma", "magma", "hot", "gray", "turbo"]);
     const diffCmap = sequentialCmaps.has(cmap) ? "RdBu" : cmap;
@@ -3092,7 +3153,7 @@ function Show2D() {
     ctx.drawImage(offscreen, 0, 0);
     }
   }, [showDiffPanel, diffOtherIndices, effectiveDiffReference, nImages, dataVersion, width, height, cmap, smooth, canvasW, canvasH,
-      getZoomState, linkedZoom, linkPan, linkedZoomState, zoomStates, canvasRepaintSignal]);
+      getZoomState, linkedZoom, linkPan, linkedZoomState, zoomStates, canvasRepaintSignal, valueFlip, isRgbFlags]);
 
   // --- Browser-side display filtering -------------------------------------
   // The kernel ships raw frames; the WGSL compute port (../display/filter.ts,
@@ -3140,8 +3201,9 @@ function Show2D() {
     return { mode: base.mode, cutoff, center, width: widthVal };
   }, [committedPanelFrequencyKnobs, frequencyDraft, frequencyWidthDraft, frequencyFilterScopeAll, frequencyDraftPanel]);
   const filterFramePairForPanel = React.useCallback(async (panel: number, frame: Float32Array): Promise<{ denoised: Float32Array; displayed: Float32Array }> => {
-    if (isRgbFlags && isRgbFlags[panel]) return { denoised: frame, displayed: frame };
-    let denoised = frame;
+    const floatFrame = ensureFloat32Frame(frame);
+    if (isRgbFlags && isRgbFlags[panel]) return { denoised: floatFrame, displayed: floatFrame };
+    let denoised = floatFrame;
     if (browserFilterActive) {
       const { mode, sigma, bin } = panelFilterKnobs(panel);
       if (filterKnobsActive(mode, bin) && browserFilterSupported(mode)) {
@@ -3574,15 +3636,17 @@ function Show2D() {
       const data = arrays[i];
       if (!data || record[i] === data) continue;
       if (uint8FolderPreviewMode) {
-        if (!ArrayBuffer.isView(data) || data.BYTES_PER_ELEMENT !== 1) {
-          // The engine-ready effect can beat the folder fetch/commit by one
-          // render and still see the old float placeholder. The data-version
-          // rerun uploads the authoritative byte frame; never reinterpret the
-          // placeholder as packed uint8.
+        const frame = data as Float32Array | Uint8Array;
+        if (frame instanceof Uint8Array) {
+          const bytes = new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength);
+          engine.uploadUint8Data(i, bytes, width, height, uint8CanvasPixels);
+        } else if (frame instanceof Float32Array && filterInputSourceRef.current?.allFloats === allFloats) {
+          // Filtered output committed from the current uint8 folder frame uploads as float32.
+          engine.uploadData(i, frame, width, height);
+        } else {
+          // Wait for the data-version commit before uploading stale placeholders.
           continue;
         }
-        const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-        engine.uploadUint8Data(i, bytes, width, height, uint8CanvasPixels);
       } else {
         engine.uploadData(i, data, width, height);
       }
@@ -3597,7 +3661,7 @@ function Show2D() {
   // hover and drag frame re-renders the widget, and re-scanning (and, with
   // Log on, re-transforming) every visible panel per render stalled the
   // pointer on large galleries. A new frame is a new array, so it misses.
-  const panelHistogramsRef = React.useRef(new WeakMap<Float32Array, { logScale: boolean; bins: number[]; range: { min: number; max: number } }>());
+  const panelHistogramsRef = React.useRef(new WeakMap<Float32Array | Uint8Array, { logScale: boolean; bins: number[]; range: { min: number; max: number } }>());
   // Ref mirrors for async GPU callbacks (avoid stale closures)
   const logScaleRef = React.useRef(logScale);
   logScaleRef.current = logScale;
@@ -3772,8 +3836,8 @@ function Show2D() {
     };
     const panelCmapNames = Array.from({ length: nImages }, (_, i) => panelCmapFor(i));
     const hasMixedPanelCmaps = panelCmapNames.some(name => name !== panelCmapNames[0]);
-    const lutName = panelCmapNames[0] || cmap;
-    const lut = COLORMAPS[lutName] || COLORMAPS.inferno;
+    const flipDisplay = Boolean(valueFlip);
+    const { name: lutName, lut } = displayColormap(panelCmapNames[0] || cmap, flipDisplay);
 
     // RGB panels bypass the LUT + contrast pipeline entirely: their
     // display-ready (r, g, b) floats are packed into the offscreen once per data
@@ -3928,6 +3992,8 @@ function Show2D() {
               capturedLogScale,
               panelCmapNames,
               renderTargets,
+              flipDisplay,
+              isRgbFlags,
             );
             if (!isCurrentRender()) return;
             if (panels.some((_, k) => !bitmaps[k])) return;
@@ -4008,7 +4074,7 @@ function Show2D() {
       cancelled = true;
       if (renderRaf !== null) window.cancelAnimationFrame(renderRaf);
     };
-  }, [dataVersion, gpuCmapVersion, rangeVersion, autoContrastVersion, nImages, width, height, uint8FolderPreviewMode ? canvasW : 0, uint8FolderPreviewMode ? canvasH : 0, cmap, panelCmaps, panelCmapFor, logScale, autoContrast, linkedContrast, linkedContrastState, contrastStates, traitVmin, traitVmax, traitVmins, traitVmaxs, diffMode, isRgbFlags, canvasRepaintSignal, visibleImageIndices, uint8FolderPreviewMode]);
+  }, [dataVersion, gpuCmapVersion, rangeVersion, autoContrastVersion, nImages, width, height, uint8FolderPreviewMode ? canvasW : 0, uint8FolderPreviewMode ? canvasH : 0, cmap, panelCmaps, panelCmapFor, logScale, valueFlip, autoContrast, linkedContrast, linkedContrastState, contrastStates, traitVmin, traitVmax, traitVmins, traitVmaxs, diffMode, isRgbFlags, canvasRepaintSignal, visibleImageIndices, uint8FolderPreviewMode]);
 
   // -------------------------------------------------------------------------
   // Maps-style detail fetch (preview binned only, display_bin > 1).
@@ -4133,17 +4199,18 @@ function Show2D() {
   // CPU renderToOffscreen is fine: tiles are ≤ 2 M pixels.
   React.useEffect(() => {
     if (detailTilesRef.current.size === 0) return;
-    const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
     let painted = false;
     detailTilesRef.current.forEach((tile, i) => {
       const range = panelRangesRef.current[i];
       if (!range) return;
+      const flipTile = Boolean(valueFlip) && !(isRgbFlags?.[i]);
+      const { lut } = displayColormap(panelCmapFor(i), flipTile);
       const processed = logScale ? applyLogScale(tile.floats) : tile.floats;
       tile.canvas = renderToOffscreen(processed, tile.cols, tile.rows, lut, range.vmin, range.vmax);
       painted = true;
     });
     if (painted) setDetailPaintVersion(version => version + 1);
-  }, [detailVersion, offscreenVersion, cmap, logScale]);
+  }, [detailVersion, offscreenVersion, cmap, panelCmapFor, logScale, valueFlip, isRgbFlags]);
 
   // -------------------------------------------------------------------------
   // Draw: zoom/pan changes are cheap, just drawImage from cached offscreens.
@@ -4151,10 +4218,21 @@ function Show2D() {
   // histogram drag repaints its panels without re-rendering the widget tree.
   // useLayoutEffect prevents black flash when canvas dimensions change (resize)
   // -------------------------------------------------------------------------
+  const panelTargetDims = (panel: number): { w: number; h: number } => {
+    if (!offlineForTheme) return { w: canvasW, h: canvasH };
+    const odd = rotationForPanel(panel) % 2 !== 0;
+    const dispW = odd ? height : width;
+    const dispH = odd ? width : height;
+    return {
+      w: dispW === displayBoxDims.w ? canvasW : Math.max(1, Math.round(dispW * displayScale)),
+      h: dispH === displayBoxDims.h ? canvasH : Math.max(1, Math.round(dispH * displayScale)),
+    };
+  };
   const panelPlacement = (panel: number): PanelPlacement => {
     const view = getImmediateZoomState(panel);
+    const { w: targetW, h: targetH } = panelTargetDims(panel);
     return {
-      canvasW, canvasH, zoom: view.zoom, panX: view.panX, panY: view.panY,
+      canvasW: targetW, canvasH: targetH, zoom: view.zoom, panX: view.panX, panY: view.panY,
       // Live notebook sessions still apply display rotations on the Python
       // side so static PNG/state exports see the same orientation. Kernel-less
       // standalone HTML cannot do that round trip, so it needs the canvas
@@ -4185,7 +4263,10 @@ function Show2D() {
     const cached = gpuPanelContextsRef.current.get(canvas);
     if (cached && cached.engine === engine && cached.w === w && cached.h === h) return cached.ctx;
     const ctx = engine.configureCanvas(canvas, w, h);
-    if (ctx) gpuPanelContextsRef.current.set(canvas, { engine, ctx, w, h });
+    if (ctx) {
+      gpuPanelContextsRef.current.set(canvas, { engine, ctx, w, h });
+      configuredGpuContextsRef.current.add(ctx);
+    }
     return ctx;
   };
   /** Show `panel`'s 2D canvas, which a 2D paint or the retained copy has just drawn. */
@@ -4236,9 +4317,10 @@ function Show2D() {
       const ctx = gpuPanelContext(engine, panel);
       if (!ctx) continue;
       const name = panelCmapFor(panel);
+      const flipPanel = Boolean(valueFlip) && !(isRgbFlags && isRgbFlags[panel]);
       draws.push({
         slot: panel, ctx, range, logScale: panelLogScale,
-        lut: { name, lut: COLORMAPS[name] || COLORMAPS.inferno },
+        lut: displayColormap(name, flipPanel),
         // Zoom about the canvas centre, as applyPanelTransform draws it.
         transform: { zoom: placement.zoom, panX: canvasW / 2 * (1 - placement.zoom) + placement.panX, panY: canvasH / 2 * (1 - placement.zoom) + placement.panY },
         overlay,
@@ -4285,13 +4367,25 @@ function Show2D() {
   retainGpuPanelsRef.current = retainGpuPanels;
   React.useEffect(() => () => window.clearTimeout(gpuPanelRetainTimerRef.current), []);
 
+  const frequencyFilterEnabledRef = React.useRef(frequencyFilterEnabled);
+  frequencyFilterEnabledRef.current = frequencyFilterEnabled;
   const frequencyGpuPreviewRef = React.useRef<{
     inFlight: boolean;
+    generation: number;
     pending: {
       panels: number[];
       optionsByPanel: Map<number, { mode: "none" | "lowpass" | "highpass" | "bandpass"; cutoff: number; center: number; width: number }>;
     } | null;
-  }>({ inFlight: false, pending: null });
+  }>({ inFlight: false, generation: 0, pending: null });
+  React.useEffect(() => {
+    // Invalidate in-flight frequency previews when filtering turns off or source pixels change.
+    frequencyGpuPreviewRef.current.generation += 1;
+    frequencyGpuPreviewRef.current.pending = null;
+  }, [frequencyFilterEnabled, frequencyFilter, frequencyFilterModes, dataVersion, uint8FolderPreviewMode]);
+  React.useEffect(() => () => {
+    frequencyGpuPreviewRef.current.generation += 1;
+    frequencyGpuPreviewRef.current.pending = null;
+  }, []);
   const triggerFrequencyGpuPreview = React.useCallback((
     panelHint: number,
     draftCenterOrCutoff?: number,
@@ -4327,21 +4421,42 @@ function Show2D() {
     void (async () => {
       try {
         while (frequencyGpuPreviewRef.current.pending) {
+          const batchGen = frequencyGpuPreviewRef.current.generation;
           const batch = frequencyGpuPreviewRef.current.pending;
           frequencyGpuPreviewRef.current.pending = null;
           const activeEngine = gpuCmapRef.current;
-          if (!(activeEngine instanceof GPUColormapEngine) || !gpuCmapReadyRef.current) break;
+          const isPreviewValid = () => (
+            Boolean(frequencyFilterEnabledRef.current)
+            && !uint8FolderPreviewModeRef.current
+            && gpuCmapRef.current === activeEngine
+            && gpuCmapReadyRef.current
+            && frequencyGpuPreviewRef.current.generation === batchGen
+          );
+          if (!(activeEngine instanceof GPUColormapEngine) || !isPreviewValid()) {
+            frequencyGpuPreviewRef.current.pending = null;
+            break;
+          }
           const appliedPanels: number[] = [];
           for (const p of batch.panels) {
+            if (!isPreviewValid()) break;
             const pre = preFrequencyFramesRef.current?.[p];
             const opts = batch.optionsByPanel.get(p);
             if (!pre || !opts) continue;
             const ok = await applyFrequencyFilterToSlot(activeEngine, p, pre, width, height, opts);
+            if (!isPreviewValid() || preFrequencyFramesRef.current?.[p] !== pre) break;
             if (ok) appliedPanels.push(p);
+          }
+          if (!isPreviewValid()) {
+            frequencyGpuPreviewRef.current.pending = null;
+            break;
           }
           if (appliedPanels.length === 0) continue;
           const currentLog = logScaleRef.current ?? false;
           const rawBatch = await activeEngine.computeRangeBatch(appliedPanels);
+          if (!isPreviewValid()) {
+            frequencyGpuPreviewRef.current.pending = null;
+            break;
+          }
           if (panelRangesRef.current.length < nImages) {
             panelRangesRef.current = new Array(nImages).fill(0).map(() => ({ vmin: 0, vmax: 1 }));
           }
@@ -4373,6 +4488,9 @@ function Show2D() {
             colorbarVmaxRef.current = panelRangesRef.current[0].vmax;
           }
           drawGpuPanelsRef.current(appliedPanels, panelRangesRef.current, currentLog);
+          if (!isGalleryRef.current && appliedPanels.includes(0)) {
+            paintOverlayForPanelRef.current(0);
+          }
         }
       } catch (err) {
         console.error("[Show2D] WebGPU slot frequency filter preview failed", err);
@@ -4406,12 +4524,16 @@ function Show2D() {
       ctx.save();
       // A growing footprint may change the panel aspect ratio. Keep the old
       // source geometry until its replacement is ready; do not stretch it.
-      const scale = Math.min(canvasW / completed.width, canvasH / completed.height);
-      const retainedW = imageResizePending(i) ? completed.width * scale : canvasW;
-      const retainedH = imageResizePending(i) ? completed.height * scale : canvasH;
+      const placement = panelPlacement(i);
+      const resizeRotated = normalizeQuarterTurns(placement.rotationTurns) % 2 !== 0;
+      const compW = resizeRotated ? completed.height : completed.width;
+      const compH = resizeRotated ? completed.width : completed.height;
+      const scale = Math.min(canvasW / Math.max(1, compW), canvasH / Math.max(1, compH));
+      const retainedW = imageResizePending(i) ? compW * scale : placement.canvasW;
+      const retainedH = imageResizePending(i) ? compH * scale : placement.canvasH;
       ctx.translate((canvasW - retainedW) / 2, (canvasH - retainedH) / 2);
       const { drawW, drawH } = applyPanelTransform(ctx, {
-        ...panelPlacement(i), canvasW: retainedW, canvasH: retainedH,
+        ...placement, canvasW: retainedW, canvasH: retainedH,
       });
       ctx.drawImage(offscreen, 0, 0, offscreen.width, offscreen.height, 0, 0, drawW, drawH);
       // Detail tile on top of the preview (same zoom/pan transform): tile
@@ -4467,6 +4589,7 @@ function Show2D() {
       const data = rawDataRef.current?.[panel];
       if (!canvas || !data || data.length !== width * height) return null;
       const placement = panelPlacement(panel);
+      if (placement.canvasW !== canvasW || placement.canvasH !== canvasH) return null;
       const key = JSON.stringify([placement, width, height]);
       let target = sampledPreviewTargetsRef.current.get(panel);
       if (target?.key !== key) {
@@ -4481,7 +4604,9 @@ function Show2D() {
     panels.forEach((panel, k) => {
       const { canvas, data, target } = targets[k]!;
       const name = cmapNames[panel];
-      colormapSampledPixels(data, target.index, ranges[k], logScale, COLORMAPS[name] || COLORMAPS.inferno, target.image);
+      const flipPanel = Boolean(valueFlipRef.current) && !(isRgbFlags?.[panel]);
+      const { lut } = displayColormap(name, flipPanel);
+      colormapSampledPixels(data, target.index, ranges[k], logScale, lut, target.image);
       canvas.getContext("2d")?.putImageData(target.image, 0, 0);
       hideGpuPanel(panel);
     });
@@ -4511,9 +4636,22 @@ function Show2D() {
     if (imageResizePending(i)) return;
     const view = getImmediateZoomState(i);
     const { zoom } = view;
-    // Image (row, col) to this overlay's CSS pixels at the panel's zoom and pan.
-    const toScreenX = (col: number) => (col * displayScale - canvasW / 2) * zoom + canvasW / 2 + view.panX;
-    const toScreenY = (row: number) => (row * displayScale - canvasH / 2) * zoom + canvasH / 2 + view.panY;
+    const placement = panelPlacement(i);
+    const panelRotated = normalizeQuarterTurns(placement.rotationTurns) % 2 !== 0;
+    const panelDrawW = panelRotated ? placement.canvasH : placement.canvasW;
+    const panelDrawH = panelRotated ? placement.canvasW : placement.canvasH;
+    // Image (row, col) to this overlay's CSS pixels at the panel's orientation, zoom, and pan.
+    const toScreen = (row: number, col: number) => imagePointToScreen(row, col, width, height, placement, canvasW, canvasH);
+    const toScreenLocalX = (col: number) => {
+      const x0 = width > 0 ? (col / width) * panelDrawW : 0;
+      const x1 = placement.flipX ? panelDrawW - x0 : x0;
+      return panelDrawW / 2 + view.panX + zoom * (x1 - panelDrawW / 2);
+    };
+    const toScreenLocalY = (row: number) => {
+      const y0 = height > 0 ? (row / height) * panelDrawH : 0;
+      const y1 = placement.flipY ? panelDrawH - y0 : y0;
+      return panelDrawH / 2 + view.panY + zoom * (y1 - panelDrawH / 2);
+    };
     if (panelHasScaleBar(i)) {
       const unit = pixelSize > 0 ? pixelUnit : "px";
       const barPixelSize = pixelSize > 0 ? pixelSize : 1;
@@ -4528,13 +4666,13 @@ function Show2D() {
       }
     }
 
-    // Colorbar (single image mode only) uses the cached vmin/vmax (live during histogram drags)
+    // Colorbar (single image mode only) uses shown limits (negated when sign-flipped) with the unflipped bar LUT.
     if (showColorbar && !isGallery) {
-      const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
+      const flipColorbar = Boolean(valueFlip) && !(isRgbFlags?.[0]);
+      const { lut } = displayColormap(panelCmapFor(0), false);
       const cssW = overlay.width / DPR;
       const cssH = overlay.height / DPR;
-      const vmin = colorbarVminRef.current;
-      const vmax = colorbarVmaxRef.current;
+      const { vmin, vmax } = shownLimits(colorbarVminRef.current, colorbarVmaxRef.current, flipColorbar);
 
       ctx.save();
       ctx.scale(DPR, DPR);
@@ -4561,9 +4699,12 @@ function Show2D() {
     if (panelOverlaySpecs.length > 0) {
       ctx.save();
       ctx.scale(DPR, DPR);
-      drawPanelOverlays(ctx, panelOverlaySpecs, toScreenX, toScreenY, width, height);
+      ctx.translate(canvasW / 2, canvasH / 2);
+      if (placement.rotationTurns !== 0) ctx.rotate(-placement.rotationTurns * Math.PI / 2);
+      ctx.translate(-panelDrawW / 2, -panelDrawH / 2);
+      drawPanelOverlays(ctx, panelOverlaySpecs, toScreenLocalX, toScreenLocalY, width, height);
       if (overlaySelection?.panel === i) {
-        drawPanelOverlaySelection(ctx, panelOverlaySpecs[overlaySelection.overlay], toScreenX, toScreenY, width, height);
+        drawPanelOverlaySelection(ctx, panelOverlaySpecs[overlaySelection.overlay], toScreenLocalX, toScreenLocalY, width, height);
       }
       ctx.restore();
     }
@@ -4571,6 +4712,7 @@ function Show2D() {
     // ROI overlay: every ROI plus the highlight mask
     const activeRoiList = overrides?.roiList ?? liveRoiListDraftRef.current ?? roiList;
     const activeDraggingRoi = overrides?.draggingRoi ?? isDraggingROI;
+    const roiScale = width > 0 ? panelDrawW / width : displayScale;
     if (roiActive && activeRoiList && activeRoiList.length > 0) {
       const highlightedRois = activeRoiList.filter(roi => roi.highlight);
       if (highlightedRois.length > 0) {
@@ -4580,9 +4722,8 @@ function Show2D() {
         ctx.fillRect(0, 0, canvasW, canvasH);
         ctx.globalCompositeOperation = "destination-out";
         for (const roi of highlightedRois) {
-          const screenX = toScreenX(roi.col);
-          const screenY = toScreenY(roi.row);
-          const screenRadius = roi.radius * displayScale * zoom;
+          const { x: screenX, y: screenY } = toScreen(roi.row, roi.col);
+          const screenRadius = roi.radius * roiScale * zoom;
           const shape = roi.shape || "circle";
           ctx.fillStyle = "rgba(0,0,0,1)";
           if (shape === "circle") {
@@ -4590,14 +4731,14 @@ function Show2D() {
           } else if (shape === "square") {
             ctx.fillRect(screenX - screenRadius, screenY - screenRadius, screenRadius * 2, screenRadius * 2);
           } else if (shape === "rectangle") {
-            const screenW = roi.width * displayScale * zoom;
-            const screenH = roi.height * displayScale * zoom;
+            const screenW = (panelRotated ? roi.height : roi.width) * roiScale * zoom;
+            const screenH = (panelRotated ? roi.width : roi.height) * roiScale * zoom;
             ctx.fillRect(screenX - screenW / 2, screenY - screenH / 2, screenW, screenH);
           } else if (shape === "annular") {
             ctx.beginPath(); ctx.arc(screenX, screenY, screenRadius, 0, Math.PI * 2); ctx.fill();
             ctx.globalCompositeOperation = "source-over";
             ctx.fillStyle = "rgba(0,0,0,0.6)";
-            const screenRadiusInner = roi.radius_inner * displayScale * zoom;
+            const screenRadiusInner = roi.radius_inner * roiScale * zoom;
             ctx.beginPath(); ctx.arc(screenX, screenY, screenRadiusInner, 0, Math.PI * 2); ctx.fill();
             ctx.globalCompositeOperation = "destination-out";
           }
@@ -4610,12 +4751,11 @@ function Show2D() {
       for (let roiIndex = 0; roiIndex < activeRoiList.length; roiIndex++) {
         const roi = activeRoiList[roiIndex];
         const isSelected = roiIndex === roiSelectedIdx;
-        const screenX = toScreenX(roi.col);
-        const screenY = toScreenY(roi.row);
-        const screenRadius = roi.radius * displayScale * zoom;
-        const screenW = roi.width * displayScale * zoom;
-        const screenH = roi.height * displayScale * zoom;
-        const screenRadiusInner = roi.radius_inner * displayScale * zoom;
+        const { x: screenX, y: screenY } = toScreen(roi.row, roi.col);
+        const screenRadius = roi.radius * roiScale * zoom;
+        const screenW = (panelRotated ? roi.height : roi.width) * roiScale * zoom;
+        const screenH = (panelRotated ? roi.width : roi.height) * roiScale * zoom;
+        const screenRadiusInner = roi.radius_inner * roiScale * zoom;
         const shape = (roi.shape || "circle") as "circle" | "square" | "rectangle" | "annular";
         ctx.lineWidth = roi.line_width || 2;
         drawROI(ctx, screenX, screenY, shape, screenRadius, screenW, screenH, roi.color || SERIES_COLORS[roiIndex % SERIES_COLORS.length], roi.color || SERIES_COLORS[roiIndex % SERIES_COLORS.length], isSelected && activeDraggingRoi, screenRadiusInner);
@@ -4641,16 +4781,14 @@ function Show2D() {
     if (profileActive && activeProfilePts.length > 0) {
       ctx.save();
       ctx.scale(DPR, DPR);
-      const ax = toScreenX(activeProfilePts[0].col);
-      const ay = toScreenY(activeProfilePts[0].row);
+      const { x: ax, y: ay } = toScreen(activeProfilePts[0].row, activeProfilePts[0].col);
       ctx.fillStyle = themeColors.accent;
       ctx.beginPath();
       ctx.arc(ax, ay, 4, 0, Math.PI * 2);
       ctx.fill();
 
       if (activeProfilePts.length === 2) {
-        const bx = toScreenX(activeProfilePts[1].col);
-        const by = toScreenY(activeProfilePts[1].row);
+        const { x: bx, y: by } = toScreen(activeProfilePts[1].row, activeProfilePts[1].col);
 
         ctx.strokeStyle = themeColors.accent;
         ctx.lineWidth = 1.5;
@@ -4676,16 +4814,14 @@ function Show2D() {
       ctx.shadowColor = "rgba(0,0,0,0.6)";
       ctx.shadowBlur = 3;
 
-      const ax = toScreenX(measurePoints[0].col);
-      const ay = toScreenY(measurePoints[0].row);
+      const { x: ax, y: ay } = toScreen(measurePoints[0].row, measurePoints[0].col);
       ctx.fillStyle = "#fff";
       ctx.beginPath();
       ctx.arc(ax, ay, 4, 0, Math.PI * 2);
       ctx.fill();
 
       if (measurePoints.length === 2) {
-        const bx = toScreenX(measurePoints[1].col);
-        const by = toScreenY(measurePoints[1].row);
+        const { x: bx, y: by } = toScreen(measurePoints[1].row, measurePoints[1].col);
 
         ctx.strokeStyle = "#fff";
         ctx.lineWidth = 1.5;
@@ -4733,7 +4869,7 @@ function Show2D() {
     for (const i of paintIndices) {
       paintOverlayForPanel(i);
     }
-  }, [nImages, pixelSize, pixelUnit, panelHasScaleBar, scaleBarPosition, scaleBarLength, scaleBarLabel, scaleBarStyle, showZoomIndicator, selectedIdx, isGallery, canvasW, canvasH, width, height, displayScale, linkedZoom, linkPan, linkedZoomState, zoomStates, dataVersion, showColorbar, cmap, offscreenVersion, logScale, profileActive, profilePoints, roiActive, roiList, roiSelectedIdx, isDraggingROI, themeColors, measureActive, measurePoints, canvasRepaintSignal, insetPlots, insetPlotSpecFor, insetDragVersion, showInsetPlots, panelMarkerColor, viewportPaintImageIndices, panelOverlays, overlaySelection, settledViewPaintVersion]);
+  }, [nImages, pixelSize, pixelUnit, panelHasScaleBar, scaleBarPosition, scaleBarLength, scaleBarLabel, scaleBarStyle, showZoomIndicator, selectedIdx, isGallery, canvasW, canvasH, width, height, displayScale, linkedZoom, linkPan, linkedZoomState, zoomStates, dataVersion, showColorbar, cmap, panelCmaps, valueFlip, isRgbFlags, offscreenVersion, logScale, profileActive, profilePoints, roiActive, roiList, roiSelectedIdx, isDraggingROI, themeColors, measureActive, measurePoints, canvasRepaintSignal, insetPlots, insetPlotSpecFor, insetDragVersion, showInsetPlots, panelMarkerColor, viewportPaintImageIndices, panelOverlays, overlaySelection, settledViewPaintVersion, offlineForTheme, imageRotations, imageFlipsHorizontal, imageFlipsVertical]);
 
   // -------------------------------------------------------------------------
   // Inset magnifier (lens): magnified region at the cursor, bottom-left unless dragged
@@ -4750,15 +4886,15 @@ function Show2D() {
     if (!ctx) return;
 
     const raw = rawDataRef.current[0];
-    const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
+    const flipLens = Boolean(valueFlip) && !(isRgbFlags?.[0]);
+    const { lut } = displayColormap(panelCmapFor(0), flipLens);
     const vmin = colorbarVminRef.current;
     const vmax = colorbarVmaxRef.current;
+    const lensPlacement = panelPlacement(0);
 
     const regionSize = Math.max(4, Math.round(lensDisplaySize / lensMag));
     const lensSize = lensDisplaySize;
     const half = Math.floor(regionSize / 2);
-    const startRow = pos.row - half;
-    const startCol = pos.col - half;
 
     const regionCanvas = document.createElement("canvas");
     regionCanvas.width = regionSize;
@@ -4770,8 +4906,11 @@ function Show2D() {
     const high = Math.fround(vmax);
     for (let rowOffset = 0; rowOffset < regionSize; rowOffset++) {
       for (let colOffset = 0; colOffset < regionSize; colOffset++) {
-        const sourceRow = startRow + rowOffset;
-        const sourceCol = startCol + colOffset;
+        const unrot = rotateDeltaToPanelSpace(colOffset - half, rowOffset - half, lensPlacement.rotationTurns);
+        const dCol = lensPlacement.flipX ? -unrot.x : unrot.x;
+        const dRow = lensPlacement.flipY ? -unrot.y : unrot.y;
+        const sourceRow = pos.row + Math.round(dRow);
+        const sourceCol = pos.col + Math.round(dCol);
         const pixelOffset = (rowOffset * regionSize + colOffset) * 4;
         if (sourceRow < 0 || sourceRow >= height || sourceCol < 0 || sourceCol >= width) {
           imgData.data[pixelOffset] = 0; imgData.data[pixelOffset + 1] = 0; imgData.data[pixelOffset + 2] = 0; imgData.data[pixelOffset + 3] = 255;
@@ -4809,7 +4948,7 @@ function Show2D() {
   paintLensCanvasRef.current = paintLensCanvas;
   React.useEffect(() => {
     paintLensCanvas(lensPosRef.current);
-  }, [showLens, isGallery, cmap, logScale, offscreenVersion, width, height, canvasH, themeColors, lensMag, lensDisplaySize, lensAnchor, canvasRepaintSignal]);
+  }, [showLens, isGallery, cmap, panelCmaps, valueFlip, isRgbFlags, logScale, offscreenVersion, width, height, canvasH, themeColors, lensMag, lensDisplaySize, lensAnchor, canvasRepaintSignal, offlineForTheme, imageRotations, imageFlipsHorizontal, imageFlipsVertical]);
 
   // -------------------------------------------------------------------------
   // Profiles along profile_line (a drag, a click, or Python). Each sample
@@ -4828,7 +4967,9 @@ function Show2D() {
     const profiles = await Promise.all(frames.map((raw, index) => (
       hidden.has(index) || !raw
         ? Promise.resolve(null)
-        : sampleLineProfileBrowser(raw, imageWidth, imageHeight, start.row, start.col, end.row, end.col)
+        : raw instanceof Uint8Array
+          ? sampleLineProfileUint8Browser(raw, 0, 255, imageWidth, imageHeight, start.row, start.col, end.row, end.col)
+          : sampleLineProfileBrowser(raw, imageWidth, imageHeight, start.row, start.col, end.row, end.col)
     )));
     if (isCurrent()) setProfileDataAll(profiles);
   }, (error) => console.error("[Show2D] WebGPU line profile failed", error)), []);
@@ -4863,7 +5004,9 @@ function Show2D() {
     ctx.fillStyle = isDark ? "#1a1a1a" : "#f0f0f0";
     ctx.fillRect(0, 0, cssW, cssH);
 
-    const hasData = profiles.some(profile => profile && profile.length >= 2);
+    const activePanels = visibleImageIndices.length > 0 ? visibleImageIndices : [0];
+    const plottedPanels = activePanels.filter(panel => profiles[panel] && profiles[panel]!.length >= 2);
+    const hasData = plottedPanels.length > 0;
     if (!hasData) {
       ctx.font = `10px ${SYSTEM_FONT}`;
       ctx.fillStyle = isDark ? "#555" : "#999";
@@ -4881,26 +5024,31 @@ function Show2D() {
     const plotH = cssH - padTop - padBottom;
 
     let globalMin = Infinity, globalMax = -Infinity;
-    for (const profile of profiles) {
+    for (const panel of plottedPanels) {
+      const profile = profiles[panel];
       if (!profile) continue;
+      const flipPanel = Boolean(valueFlip) && !isRgbPanel(panel);
       for (let i = 0; i < profile.length; i++) {
-        if (profile[i] < globalMin) globalMin = profile[i];
-        if (profile[i] > globalMax) globalMax = profile[i];
+        const val = shownValue(profile[i], flipPanel);
+        if (val < globalMin) globalMin = val;
+        if (val > globalMax) globalMax = val;
       }
     }
     const range = globalMax - globalMin || 1;
 
-    const colors = profiles.length === 1 ? [themeColors.accent] : SERIES_COLORS;
-    for (let panel = 0; panel < profiles.length; panel++) {
+    const colors = activePanels.length <= 1 ? [themeColors.accent] : SERIES_COLORS;
+    for (const panel of plottedPanels) {
       const profile = profiles[panel];
       if (!profile || profile.length < 2) continue;
+      const flipPanel = Boolean(valueFlip) && !isRgbPanel(panel);
       ctx.strokeStyle = colors[panel % colors.length];
-      ctx.lineWidth = panel === selectedIdx || profiles.length === 1 ? 1.5 : 1;
-      ctx.globalAlpha = panel === selectedIdx || profiles.length === 1 ? 1 : 0.5;
+      ctx.lineWidth = panel === selectedIdx || plottedPanels.length === 1 ? 1.5 : 1;
+      ctx.globalAlpha = panel === selectedIdx || plottedPanels.length === 1 ? 1 : 0.5;
       ctx.beginPath();
       for (let i = 0; i < profile.length; i++) {
+        const val = shownValue(profile[i], flipPanel);
         const x = padLeft + (i / (profile.length - 1)) * plotW;
-        const y = padTop + plotH - ((profile[i] - globalMin) / range) * plotH;
+        const y = padTop + plotH - ((val - globalMin) / range) * plotH;
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
@@ -4908,7 +5056,7 @@ function Show2D() {
     }
     ctx.globalAlpha = 1;
 
-    const firstProfile = profiles.find(profile => profile);
+    const firstProfile = plottedPanels.length > 0 ? profiles[plottedPanels[0]] : null;
     let totalDist = (firstProfile?.length ?? 2) - 1;
     let xUnit = "px";
     if (points.length === 2) {
@@ -4962,12 +5110,13 @@ function Show2D() {
     ctx.lineTo(padLeft + plotW, padTop + plotH);
     ctx.stroke();
 
-    if (profiles.length > 1) {
+    if (plottedPanels.length > 1) {
       ctx.textAlign = "right";
       ctx.textBaseline = "top";
       ctx.font = `9px ${SYSTEM_FONT}`;
       let legendX = cssW - 4;
-      for (let panel = profiles.length - 1; panel >= 0; panel--) {
+      for (let k = plottedPanels.length - 1; k >= 0; k--) {
+        const panel = plottedPanels[k];
         if (!profiles[panel]) continue;
         const label = labels?.[panel] || `#${panel + 1}`;
         const color = colors[panel % colors.length];
@@ -4989,7 +5138,7 @@ function Show2D() {
   paintProfileSparklineRef.current = paintProfileSparkline;
   React.useEffect(() => {
     paintProfileSparkline(profileDataAll, profilePoints);
-  }, [profileDataAll, themeInfo.theme, themeColors.accent, profilePoints, pixelSize, selectedIdx, labels, profileCanvasWidth, profileHeight, canvasRepaintSignal]);
+  }, [profileDataAll, profileActive, valueFlip, visibleImageIndices, isRgbFlags, themeInfo.theme, themeColors.accent, profilePoints, pixelSize, selectedIdx, labels, profileCanvasWidth, profileHeight, canvasRepaintSignal]);
 
   // Profile hover: crosshair plus value readout over the saved base image
   const handleProfileMouseMove = React.useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -5001,7 +5150,7 @@ function Show2D() {
     if (!ctx) return;
 
     const rect = canvas.getBoundingClientRect();
-    const cssX = e.clientX - rect.left;
+    const cssX = (e.clientX - rect.left) * (profileCanvasWidth / Math.max(1, rect.width));
     const { padLeft, plotW, padTop, plotH, globalMin, globalMax, totalDist, xUnit } = layout;
     const range = globalMax - globalMin || 1;
 
@@ -5024,22 +5173,25 @@ function Show2D() {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Dot on each profile line + collect values
-    const colors = profileDataAll.length === 1 ? [themeColors.accent] : SERIES_COLORS;
+    // Dot on each plotted profile line + collect values
+    const activePanels = visibleImageIndices.length > 0 ? visibleImageIndices : [0];
+    const plottedPanels = activePanels.filter(panel => profileDataAll[panel] && profileDataAll[panel]!.length >= 2);
+    const colors = activePanels.length <= 1 ? [themeColors.accent] : SERIES_COLORS;
     const activeIdx = isGallery ? selectedIdx : 0;
     let displayVal: number | null = null;
-    for (let panel = 0; panel < profileDataAll.length; panel++) {
+    for (const panel of plottedPanels) {
       const profile = profileDataAll[panel];
       if (!profile || profile.length < 2) continue;
+      const flipPanel = Boolean(valueFlip) && !(isRgbFlags?.[panel]);
       const dataIdx = Math.min(profile.length - 1, Math.max(0, Math.round(frac * (profile.length - 1))));
-      const value = profile[dataIdx];
+      const value = shownValue(profile[dataIdx], flipPanel);
       const y = padTop + plotH - ((value - globalMin) / range) * plotH;
       ctx.fillStyle = colors[panel % colors.length];
-      ctx.globalAlpha = panel === activeIdx || profileDataAll.length === 1 ? 1 : 0.5;
+      ctx.globalAlpha = panel === activeIdx || plottedPanels.length === 1 ? 1 : 0.5;
       ctx.beginPath();
       ctx.arc(cssX, y, 3, 0, Math.PI * 2);
       ctx.fill();
-      if (panel === activeIdx || profileDataAll.length === 1) displayVal = value;
+      if (panel === activeIdx || plottedPanels.length === 1) displayVal = value;
     }
     ctx.globalAlpha = 1;
 
@@ -5061,7 +5213,7 @@ function Show2D() {
     }
 
     ctx.restore();
-  }, [profileDataAll, themeInfo.theme, themeColors.accent, isGallery, selectedIdx]);
+  }, [profileDataAll, themeInfo.theme, themeColors.accent, isGallery, selectedIdx, profileCanvasWidth, valueFlip, visibleImageIndices, isRgbFlags]);
 
   const handleProfileMouseLeave = React.useCallback(() => {
     const canvas = profileCanvasRef.current;
@@ -5102,7 +5254,10 @@ function Show2D() {
     const cached = fftDisplayContextRef.current.get(canvas);
     if (cached && cached.engine === engine && cached.w === w && cached.h === h) return cached.ctx;
     const ctx = engine.configureCanvas(canvas, w, h);
-    if (ctx) fftDisplayContextRef.current.set(canvas, { engine, ctx, w, h });
+    if (ctx) {
+      fftDisplayContextRef.current.set(canvas, { engine, ctx, w, h });
+      configuredGpuContextsRef.current.add(ctx);
+    }
     return ctx;
   }, [canvasW, canvasH]);
 
@@ -5708,8 +5863,9 @@ function Show2D() {
 
       // Helper: prep one image for FFT (crop, pad, window)
       const prepOne = async (idx: number): Promise<{ real: Float32Array; imag: Float32Array; width: number; height: number } | null> => {
-        const data = rawDataRef.current![idx];
-        if (!data) return null;
+        const raw = rawDataRef.current![idx];
+        if (!raw) return null;
+        const data = ensureFloat32Frame(raw);
         let inputData = data;
         let inputW = width, inputH = height;
         if (roi) {
@@ -6051,35 +6207,29 @@ function Show2D() {
     // In gallery mode, only allow zoom on the selected image (unless linked)
     if (isGallery && idx !== selectedIdx && !linkedZoom) return;
 
-    const canvas = canvasRefs.current[idx];
+    const canvas = canvasRefs.current[domPanelIdx(idx)] || canvasRefs.current[idx];
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     
     const view = getImmediateZoomState(idx);
     
     // Mouse position relative to canvas (in canvas pixel coordinates)
-    const mouseCanvasX = (e.clientX - rect.left) * (canvas.width / rect.width);
-    const mouseCanvasY = (e.clientY - rect.top) * (canvas.height / rect.height);
+    const mouseCanvasX = (e.clientX - rect.left) * (canvas.width / Math.max(1, rect.width));
+    const mouseCanvasY = (e.clientY - rect.top) * (canvas.height / Math.max(1, rect.height));
     
     const cx = canvas.width / 2;
     const cy = canvas.height / 2;
-    
-    // Mouse position relative to the current view (accounting for pan and zoom)
-    // The transformation is: translate(cx + panX, cy + panY) -> scale(zoom) -> translate(-cx, -cy)
-    // So a point on screen at (screenX, screenY) maps to image space as:
-    // imageX = (screenX - cx - panX) / zoom + cx
-    const mouseImageX = (mouseCanvasX - cx - view.panX) / view.zoom + cx;
-    const mouseImageY = (mouseCanvasY - cy - view.panY) / view.zoom + cy;
+    const placement = panelPlacement(idx);
+    const pre = rotateDeltaToPanelSpace(mouseCanvasX - cx, mouseCanvasY - cy, placement.rotationTurns);
+    const mouseImageX = (pre.x - view.panX) / view.zoom;
+    const mouseImageY = (pre.y - view.panY) / view.zoom;
 
     const zoomFactor = e.deltaY > 0 ? 0.9 : 1.1;
     const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, view.zoom * zoomFactor));
     
-    // Calculate new pan to keep the mouse position fixed on the same image point
-    // After zoom: screenX = (imageX - cx) * newZoom + cx + newPanX
-    // We want screenX to stay at mouseCanvasX, so:
-    // newPanX = mouseCanvasX - (imageX - cx) * newZoom - cx
-    const newPanX = mouseCanvasX - (mouseImageX - cx) * newZoom - cx;
-    const newPanY = mouseCanvasY - (mouseImageY - cy) * newZoom - cy;
+    // Keep the image point under the pointer stationary in pre-rotation panel coordinates.
+    const newPanX = pre.x - mouseImageX * newZoom;
+    const newPanY = pre.y - mouseImageY * newZoom;
 
     const nextState = { zoom: newZoom, panX: newPanX, panY: newPanY };
     beginViewInteraction(idx);
@@ -6149,6 +6299,7 @@ function Show2D() {
     if (!canvas) return;
     e.preventDefault();
     const base = start.startState;
+    const placement = panelPlacement(idx);
     if (start.mode === "pinch" && e.touches.length >= 2) {
       const firstTouch = e.touches[0];
       const secondTouch = e.touches[1];
@@ -6157,13 +6308,15 @@ function Show2D() {
       const currentCanvas = touchToCanvas(mid.x, mid.y, canvas);
       const cx = canvas.width / 2;
       const cy = canvas.height / 2;
-      const imageX = (startCanvas.x - cx - base.panX) / base.zoom + cx;
-      const imageY = (startCanvas.y - cy - base.panY) / base.zoom + cy;
+      const startPre = rotateDeltaToPanelSpace(startCanvas.x - cx, startCanvas.y - cy, placement.rotationTurns);
+      const currPre = rotateDeltaToPanelSpace(currentCanvas.x - cx, currentCanvas.y - cy, placement.rotationTurns);
+      const imageX = (startPre.x - base.panX) / base.zoom;
+      const imageY = (startPre.y - base.panY) / base.zoom;
       const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, base.zoom * (touchDistance(firstTouch, secondTouch) / start.startDistance)));
       const nextState = {
         zoom: newZoom,
-        panX: currentCanvas.x - (imageX - cx) * newZoom - cx,
-        panY: currentCanvas.y - (imageY - cy) * newZoom - cy,
+        panX: currPre.x - imageX * newZoom,
+        panY: currPre.y - imageY * newZoom,
       };
       setZoomState(idx, nextState);
       return;
@@ -6173,10 +6326,15 @@ function Show2D() {
       const rect = canvas.getBoundingClientRect();
       const scaleX = canvas.width / Math.max(1, rect.width);
       const scaleY = canvas.height / Math.max(1, rect.height);
+      const { x: panDx, y: panDy } = rotateDeltaToPanelSpace(
+        (touch.clientX - start.startX) * scaleX,
+        (touch.clientY - start.startY) * scaleY,
+        placement.rotationTurns,
+      );
       setZoomState(idx, {
         ...base,
-        panX: base.panX + (touch.clientX - start.startX) * scaleX,
-        panY: base.panY + (touch.clientY - start.startY) * scaleY,
+        panX: base.panX + panDx,
+        panY: base.panY + panDy,
       });
     }
   };
@@ -6500,7 +6658,9 @@ function Show2D() {
       void Promise.all(frames.map((raw, panelIdx) => (
         hidden.has(panelIdx) || !raw
           ? Promise.resolve(null)
-          : sampleLineProfileBrowser(raw, imgW, imgH, pts[0].row, pts[0].col, pts[1].row, pts[1].col)
+          : raw instanceof Uint8Array
+            ? sampleLineProfileUint8Browser(raw, 0, 255, imgW, imgH, pts[0].row, pts[0].col, pts[1].row, pts[1].col)
+            : sampleLineProfileBrowser(raw, imgW, imgH, pts[0].row, pts[0].col, pts[1].row, pts[1].col)
       ))).then((profiles) => {
         if (sampleGen !== profileDragSampleGenRef.current) return;
         profileDataAllRef.current = profiles;
@@ -6539,13 +6699,7 @@ function Show2D() {
     if (!canvas) return { imgCol: 0, imgRow: 0 };
     const rect = canvas.getBoundingClientRect();
     const { x: mouseCanvasX, y: mouseCanvasY } = scaleCanvasPointerPoint(e.clientX, e.clientY, rect, canvas.width, canvas.height);
-    const view = getImmediateZoomState(idx);
-    const cx = canvasW / 2;
-    const cy = canvasH / 2;
-    return {
-      imgCol: ((mouseCanvasX - cx - view.panX) / view.zoom + cx) / displayScale,
-      imgRow: ((mouseCanvasY - cy - view.panY) / view.zoom + cy) / displayScale,
-    };
+    return screenPointToImage(mouseCanvasX, mouseCanvasY, width, height, panelPlacement(idx), canvasW, canvasH);
   };
 
   const buildUpdatedRoiList = (index: number, updates: Partial<ROIItem>): ROIItem[] | null => {
@@ -6954,15 +7108,16 @@ function Show2D() {
       const panOrigin = panStartRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      const { dx, dy } = scaleCanvasPointerDelta(
+      const { dx: rawDx, dy: rawDy } = scaleCanvasPointerDelta(
         e.clientX - panOrigin.x,
         e.clientY - panOrigin.y,
         rect,
         canvas.width,
         canvas.height,
       );
+      const { x: panDx, y: panDy } = rotateDeltaToPanelSpace(rawDx, rawDy, panelPlacement(idx).rotationTurns);
       const view = getImmediateZoomState(idx);
-      writeImmediateZoomMirror(idx, { ...view, panX: panOrigin.panX + dx, panY: panOrigin.panY + dy });
+      writeImmediateZoomMirror(idx, { ...view, panX: panOrigin.panX + panDx, panY: panOrigin.panY + panDy });
       panDragActiveRef.current.dirty = true;
       beginViewInteraction(idx);
       if (!panRenderRafRef.current) {
@@ -7073,13 +7228,17 @@ function Show2D() {
         insetHoverKeyRef.current = insetHoverKey;
         setInsetHoverInfo(insetHover);
       }
-      const view = getImmediateZoomState(idx);
-      const cx = canvasW / 2;
-      const cy = canvasH / 2;
-      const imageCanvasX = (mouseCanvasX - cx - view.panX) / view.zoom + cx;
-      const imageCanvasY = (mouseCanvasY - cy - view.panY) / view.zoom + cy;
-      const imgCol = Math.floor(imageCanvasX / displayScale);
-      const imgRow = Math.floor(imageCanvasY / displayScale);
+      const { imgCol: rawImgCol, imgRow: rawImgRow } = screenPointToImage(
+        mouseCanvasX,
+        mouseCanvasY,
+        width,
+        height,
+        panelPlacement(idx),
+        canvasW,
+        canvasH,
+      );
+      const imgCol = Math.floor(rawImgCol);
+      const imgRow = Math.floor(rawImgRow);
       if (imgCol >= 0 && imgCol < width && imgRow >= 0 && imgRow < height) {
         const rawData = rawDataRef.current[idx];
         if (rawData) {
@@ -7100,9 +7259,10 @@ function Show2D() {
           const rgbData = isRgbPanel(idx) ? rgbDataRef.current[idx] : null;
           const rgbOffset = (imgRow * width + imgCol) * 3;
           const rgb = rgbData ? [rgbData[rgbOffset], rgbData[rgbOffset + 1], rgbData[rgbOffset + 2]] as [number, number, number] : null;
+          const flipCursor = Boolean(valueFlip) && !rgbData;
           const sourceSuffix = valueSource === "native" ? " native" : valueSource === "detail" ? " detail" : displayBin > 1 ? " preview" : "";
           const coordPrefix = `(${nativeRow}, ${nativeCol})${nativePixelSize > 0 ? ` = (${(nativeRow * nativePixelSize).toFixed(1)}, ${(nativeCol * nativePixelSize).toFixed(1)} ${pixelUnit})` : ""}`;
-          const valText = rgb ? `(${rgb[0].toFixed(2)}, ${rgb[1].toFixed(2)}, ${rgb[2].toFixed(2)})` : `${formatNumber(value)}${sourceSuffix}`;
+          const valText = rgb ? `(${rgb[0].toFixed(2)}, ${rgb[1].toFixed(2)}, ${rgb[2].toFixed(2)})` : `${formatNumber(shownValue(value, flipCursor))}${sourceSuffix}`;
           const text = `${coordPrefix} ${valText}`;
           if (hoveredPanelIdxRef.current !== idx) {
             hoveredPanelIdxRef.current = idx;
@@ -7323,12 +7483,12 @@ function Show2D() {
       insetDragDraftRef.current.delete(idx);
       scheduleInsetDragPaint();
     }
-    if (profileDragCoalescerRef.current?.hasPending()) {
-      profileDragCoalescerRef.current.flushAndCommit((pts) => setProfilePoints(pts));
+    if (draggingProfileEndpointRef.current !== null || isDraggingProfileLineRef.current) {
+      profileDragCoalescerRef.current?.flushAndCommit((pts) => setProfilePoints(pts));
     }
     liveProfileDraftRef.current = null;
-    if (roiDragCoalescerRef.current?.hasPending()) {
-      roiDragCoalescerRef.current.flushAndCommit((nextList) => setRoiList(nextList));
+    if (roiDragModeRef.current !== null) {
+      roiDragCoalescerRef.current?.flushAndCommit((nextList) => setRoiList(nextList));
     }
     roiDragModeRef.current = null;
     roiDragTargetIdxRef.current = -1;
@@ -7550,16 +7710,35 @@ function Show2D() {
       const panelOverlaySpecs = panelOverlays?.[panel] || [];
       if (panelOverlaySpecs.length > 0) {
         const view = getZoomState(panel);
-        const cx = canvasW / 2;
-        const cy = canvasH / 2;
-        const toScreenX = (imgCol: number) => x + (imgCol * displayScale - cx) * view.zoom + cx + view.panX;
-        const toScreenY = (imgRow: number) => y + (imgRow * displayScale - cy) * view.zoom + cy + view.panY;
-        panelOverlaySpecs.forEach((overlay) => vectorLayer.push(svgPanelOverlayElement(overlay, toScreenX, toScreenY, width, height)));
+        const placement = panelPlacement(panel);
+        const panelRotated = normalizeQuarterTurns(placement.rotationTurns) % 2 !== 0;
+        const panelDrawW = panelRotated ? placement.canvasH : placement.canvasW;
+        const panelDrawH = panelRotated ? placement.canvasW : placement.canvasH;
+        const localX = (imgCol: number) => {
+          const x0 = width > 0 ? (imgCol / width) * panelDrawW : 0;
+          const x1 = placement.flipX ? panelDrawW - x0 : x0;
+          return panelDrawW / 2 + view.panX + view.zoom * (x1 - panelDrawW / 2);
+        };
+        const localY = (imgRow: number) => {
+          const y0 = height > 0 ? (imgRow / height) * panelDrawH : 0;
+          const y1 = placement.flipY ? panelDrawH - y0 : y0;
+          return panelDrawH / 2 + view.panY + view.zoom * (y1 - panelDrawH / 2);
+        };
+        const overlayElements = panelOverlaySpecs.map((overlay) => svgPanelOverlayElement(overlay, localX, localY, width, height)).join("");
+        const cx = x + canvasW / 2;
+        const cy = y + canvasH / 2;
+        const deg = -normalizeQuarterTurns(placement.rotationTurns) * 90;
+        const transform = deg !== 0
+          ? `translate(${cx} ${cy}) rotate(${deg}) translate(${-panelDrawW / 2} ${-panelDrawH / 2})`
+          : `translate(${cx - panelDrawW / 2} ${cy - panelDrawH / 2})`;
+        vectorLayer.push(`<g transform="${transform}">${overlayElements}</g>`);
       }
       if (showColorbar && !isGallery) {
-        const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
+        const flipColorbar = Boolean(valueFlip) && !(isRgbFlags?.[0]);
+        const { lut } = displayColormap(panelCmapFor(0), false);
+        const { vmin, vmax } = shownLimits(colorbarVminRef.current, colorbarVmaxRef.current, flipColorbar);
         const colorbarId = `show2d-svg-colorbar-${slot}`;
-        const colorbar = svgColorbarElements(lut, x, y, canvasW, canvasH, colorbarVminRef.current, colorbarVmaxRef.current, colorbarId);
+        const colorbar = svgColorbarElements(lut, x, y, canvasW, canvasH, vmin, vmax, colorbarId);
         defs.push(colorbar.def);
         vectorLayer.push(colorbar.body);
       }
@@ -7664,6 +7843,13 @@ function Show2D() {
     themeColors.border,
     themeColors.text,
     title,
+    valueFlip,
+    panelCmaps,
+    isRgbFlags,
+    offlineForTheme,
+    imageRotations,
+    imageFlipsHorizontal,
+    imageFlipsVertical,
     visibleImageIndices,
     width,
   ]);
@@ -7788,9 +7974,9 @@ function Show2D() {
       for (const el of fftContainerRefs.current) if (el) el.style.aspectRatio = "";
       return;
     }
-    const nextScale = previewSize / Math.max(1, width);
-    const nextW = Math.max(1, Math.round(width * nextScale));
-    const nextH = Math.max(1, Math.round(height * nextScale));
+    const nextScale = previewSize / Math.max(1, displayBoxDims.w);
+    const nextW = Math.max(1, Math.round(displayBoxDims.w * nextScale));
+    const nextH = Math.max(1, Math.round(displayBoxDims.h * nextScale));
     const layout = resolveGalleryGridLayout({
       isGallery,
       effectiveNcols,
@@ -7810,7 +7996,7 @@ function Show2D() {
     if (singleFftContainerRef.current) singleFftContainerRef.current.style.aspectRatio = ratio;
     for (const el of imageContainerRefs.current) if (el) el.style.aspectRatio = ratio;
     for (const el of fftContainerRefs.current) if (el) el.style.aspectRatio = ratio;
-  }, [width, height, isGallery, effectiveNcols, panelGapPx, galleryOuterBorderPx, galleryHostWidth]);
+  }, [displayBoxDims, isGallery, effectiveNcols, panelGapPx, galleryOuterBorderPx, galleryHostWidth]);
 
   React.useLayoutEffect(() => {
     applyResizeDomPreview(null);
@@ -9721,29 +9907,38 @@ function Show2D() {
           )}
 
           {/* Stats bar - right below canvas (Show3D style) */}
-          {showStats && !imageResizePending(statsIdx) && (
-            <Box sx={{ mt: `${SPACING.XS}px`, px: 1, py: 0.5, bgcolor: themeColors.bgAlt, display: "flex", gap: 2, alignItems: "center", flexWrap: "wrap", maxWidth: "100%", boxSizing: "border-box", opacity: 1 }}>
-              {isGallery && (
-                <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>{panelTitleContent(statsIdx)}</Typography>
-              )}
-              <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>Mean <Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(currentFrameStats?.mean ?? statsMean?.[statsIdx] ?? 0)}</Box></Typography>
-              <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>Min <Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(currentFrameStats?.min ?? statsMin?.[statsIdx] ?? 0)}</Box></Typography>
-              <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>Max <Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(currentFrameStats?.max ?? statsMax?.[statsIdx] ?? 0)}</Box></Typography>
-              <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>Std <Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(currentFrameStats?.std ?? statsStd?.[statsIdx] ?? 0)}</Box></Typography>
-              {measureActive && (
-                <>
-                  <Box sx={{ borderLeft: `1px solid ${themeColors.border}`, height: 14 }} />
-                  <Typography sx={{ fontSize: 11, color: "#fff", fontWeight: "bold" }}>Measuring</Typography>
-                </>
-              )}
-            </Box>
-          )}
+          {showStats && !imageResizePending(statsIdx) && (() => {
+            const displayStats = shownStats({
+              mean: currentFrameStats?.mean ?? statsMean?.[statsIdx] ?? 0,
+              min: currentFrameStats?.min ?? statsMin?.[statsIdx] ?? 0,
+              max: currentFrameStats?.max ?? statsMax?.[statsIdx] ?? 0,
+              std: currentFrameStats?.std ?? statsStd?.[statsIdx] ?? 0,
+            }, Boolean(valueFlip) && !isRgbPanel(statsIdx));
+            return (
+              <Box sx={{ mt: `${SPACING.XS}px`, px: 1, py: 0.5, bgcolor: themeColors.bgAlt, display: "flex", gap: 2, alignItems: "center", flexWrap: "wrap", maxWidth: "100%", boxSizing: "border-box", opacity: 1 }}>
+                {isGallery && (
+                  <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>{panelTitleContent(statsIdx)}</Typography>
+                )}
+                <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>Mean <Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(displayStats.mean)}</Box></Typography>
+                <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>Min <Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(displayStats.min)}</Box></Typography>
+                <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>Max <Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(displayStats.max)}</Box></Typography>
+                <Typography sx={{ fontSize: 11, color: themeColors.textMuted }}>Std <Box component="span" sx={{ color: themeColors.accent }}>{formatNumber(displayStats.std)}</Box></Typography>
+                {measureActive && (
+                  <>
+                    <Box sx={{ borderLeft: `1px solid ${themeColors.border}`, height: 14 }} />
+                    <Typography sx={{ fontSize: 11, color: "#fff", fontWeight: "bold" }}>Measuring</Typography>
+                  </>
+                )}
+              </Box>
+            );
+          })()}
 
           {/* Line profile sparkline: always reserve space when profile is active */}
           {profileActive && (
             <Box sx={{ mt: `${SPACING.XS}px`, width: "100%", maxWidth: profileCanvasWidth, boxSizing: "border-box" }}>
               <canvas
                 ref={profileCanvasRef}
+                aria-label="Line intensity profile"
                 onMouseMove={handleProfileMouseMove}
                 onMouseLeave={handleProfileMouseLeave}
                 style={{ width: "100%", height: profileHeight, display: "block", border: `1px solid ${themeColors.border}`, borderBottom: "none", cursor: "crosshair" }}
@@ -9948,27 +10143,78 @@ function Show2D() {
                           const raw = rawDataRef.current?.[i] || null;
                           let histogram = raw ? panelHistogramsRef.current.get(raw) : undefined;
                           if (raw && histogram?.logScale !== logScale) {
-                            const values = logScale ? applyLogScale(raw) : raw;
+                            const floatRaw = ensureFloat32Frame(raw);
+                            const values = logScale ? applyLogScale(floatRaw) : floatRaw;
                             histogram = { logScale, bins: computeHistogramFromBytes(values), range: findDataRange(values) };
                             panelHistogramsRef.current.set(raw, histogram);
                           }
                           const histRange = histogram ? histogram.range : (dataRangesRef.current[i] || imageDataRange);
+                          const histFlip = Boolean(valueFlip) && !isRgbPanel(i);
+                          const shownBins = shownHistogramBins(histogram?.bins ?? null, histFlip) ?? undefined;
+                          const histWin = shownHistogramWindow(
+                            histRange?.min ?? imageDataRange.min,
+                            histRange?.max ?? imageDataRange.max,
+                            contrast.vminPct,
+                            contrast.vmaxPct,
+                            histFlip,
+                          );
+                          const rawHandlers = histogramRangeHandlers(i);
+                          const histHandlers = histFlip
+                            ? {
+                                onRangeChange: (min: number, max: number) => {
+                                  const [sMin, sMax] = storedClipPercent(min, max, true);
+                                  rawHandlers.onRangeChange(sMin, sMax);
+                                },
+                                onRangePreview: (min: number, max: number) => {
+                                  const [sMin, sMax] = storedClipPercent(min, max, true);
+                                  rawHandlers.onRangePreview(sMin, sMax);
+                                },
+                                onRangeCommit: (min: number, max: number) => {
+                                  const [sMin, sMax] = storedClipPercent(min, max, true);
+                                  rawHandlers.onRangeCommit(sMin, sMax);
+                                },
+                              }
+                            : rawHandlers;
                           return (
                             /* RGB panels bypass the contrast pipeline: grey out their histogram */
                             <Box key={i} sx={isRgbPanel(i) ? { opacity: 0.35, pointerEvents: "none" } : undefined}
                               title={isRgbPanel(i) ? "RGB panel: contrast controls do not apply" : undefined}>
-                              <Histogram bins={histogram?.bins} vminPct={contrast.vminPct} vmaxPct={contrast.vmaxPct}
-                                {...histogramRangeHandlers(i)}
+                              <Histogram bins={shownBins} vminPct={histWin.vminPct} vmaxPct={histWin.vmaxPct}
+                                {...histHandlers}
                                 width={110} height={58} theme={themeInfo.theme === "dark" ? "dark" : "light"}
-                                dataMin={histRange?.min ?? imageDataRange.min}
-                                dataMax={histRange?.max ?? imageDataRange.max} />
+                                dataMin={histWin.dataMin}
+                                dataMax={histWin.dataMax} />
                             </Box>
                           );
                         })}
                       </Box>
-                    ) : (
-                      <Histogram bins={imageHistogramBins} vminPct={imageVminPct} vmaxPct={imageVmaxPct} {...histogramRangeHandlers(activeContrastIdx)} width={110} height={58} theme={themeInfo.theme === "dark" ? "dark" : "light"} dataMin={traitVmin != null && traitVmax != null ? displayValue(traitVmin, logScale) : imageDataRange.min} dataMax={traitVmin != null && traitVmax != null ? displayValue(traitVmax, logScale) : imageDataRange.max} />
-                    )}
+                    ) : (() => {
+                      const histFlip = Boolean(valueFlip) && !(isRgbFlags?.[activeContrastIdx]);
+                      const rawHistMin = traitVmin != null && traitVmax != null ? displayValue(traitVmin, logScale) : imageDataRange.min;
+                      const rawHistMax = traitVmin != null && traitVmax != null ? displayValue(traitVmax, logScale) : imageDataRange.max;
+                      const shownBins = shownHistogramBins(imageHistogramBins, histFlip);
+                      const histWin = shownHistogramWindow(rawHistMin, rawHistMax, imageVminPct, imageVmaxPct, histFlip);
+                      const rawHandlers = histogramRangeHandlers(activeContrastIdx);
+                      const histHandlers = histFlip
+                        ? {
+                            onRangeChange: (min: number, max: number) => {
+                              const [sMin, sMax] = storedClipPercent(min, max, true);
+                              rawHandlers.onRangeChange(sMin, sMax);
+                            },
+                            onRangePreview: (min: number, max: number) => {
+                              const [sMin, sMax] = storedClipPercent(min, max, true);
+                              rawHandlers.onRangePreview(sMin, sMax);
+                            },
+                            onRangeCommit: (min: number, max: number) => {
+                              const [sMin, sMax] = storedClipPercent(min, max, true);
+                              rawHandlers.onRangeCommit(sMin, sMax);
+                            },
+                          }
+                        : rawHandlers;
+                      return (
+                        <Histogram bins={shownBins} vminPct={histWin.vminPct} vmaxPct={histWin.vmaxPct} {...histHandlers} width={110} height={58} theme={themeInfo.theme === "dark" ? "dark" : "light"} dataMin={histWin.dataMin} dataMax={histWin.dataMax} />
+                      );
+                    })()}
                   </Box>
                 )}
               </Box>

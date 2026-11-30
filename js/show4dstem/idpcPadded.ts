@@ -198,37 +198,45 @@ export async function computePaddedIdpcGpuBuffer(
   scanCols: number,
 ): Promise<GPUBuffer> {
   const scanCount = Math.max(1, scanRows * scanCols);
-  const outBuf = device.createBuffer({
-    size: scanCount * 4,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-  });
-  if (scanRows <= 0 || scanCols <= 0) return outBuf;
-
-  const fft = await requireWebGPUFFT("Show4DSTEM iDPC");
-  const pw = nextPow2(scanCols);
-  const ph = nextPow2(scanRows);
-  const total = pw * ph;
-  const complexBytes = total * 8;
-  const pipes = getPipelines(device);
-
-  const rowFft = device.createBuffer({
-    size: complexBytes,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-  });
-  const colFft = device.createBuffer({
-    size: complexBytes,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-  });
-  const makeUniform = (values: [number, number, number, number]): GPUBuffer => {
-    const buf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(buf, 0, new Uint32Array(values));
-    return buf;
-  };
-  const padUniform = makeUniform([scanRows, scanCols, pw, ph]);
-  const poissonUniform = makeUniform([pw, ph, total, 0]);
-  const cropUniform = makeUniform([scanRows, scanCols, pw, 0]);
+  let outBuf: GPUBuffer | null = null;
+  const tempBuffers: GPUBuffer[] = [];
 
   try {
+    outBuf = device.createBuffer({
+      size: scanCount * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    if (scanRows <= 0 || scanCols <= 0) return outBuf;
+
+    const fft = await requireWebGPUFFT("Show4DSTEM iDPC");
+    const pw = nextPow2(scanCols);
+    const ph = nextPow2(scanRows);
+    const total = pw * ph;
+    const complexBytes = total * 8;
+    const pipes = getPipelines(device);
+
+    const createTemp = (descriptor: GPUBufferDescriptor): GPUBuffer => {
+      const buf = device.createBuffer(descriptor);
+      tempBuffers.push(buf);
+      return buf;
+    };
+    const rowFft = createTemp({
+      size: complexBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    const colFft = createTemp({
+      size: complexBytes,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    const makeUniform = (values: [number, number, number, number]): GPUBuffer => {
+      const buf = createTemp({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(buf, 0, new Uint32Array(values));
+      return buf;
+    };
+    const padUniform = makeUniform([scanRows, scanCols, pw, ph]);
+    const poissonUniform = makeUniform([pw, ph, total, 0]);
+    const cropUniform = makeUniform([scanRows, scanCols, pw, 0]);
+
     const enc = device.createCommandEncoder();
     const padBind = device.createBindGroup({
       layout: pipes.pad.getBindGroupLayout(0),
@@ -280,15 +288,13 @@ export async function computePaddedIdpcGpuBuffer(
     cropPass.end();
 
     device.queue.submit([enc.finish()]);
+    return outBuf;
   } catch (error) {
-    outBuf.destroy();
+    try { outBuf?.destroy(); } catch {}
     throw error;
   } finally {
-    rowFft.destroy();
-    colFft.destroy();
-    padUniform.destroy();
-    poissonUniform.destroy();
-    cropUniform.destroy();
+    for (const buf of tempBuffers) {
+      try { buf.destroy(); } catch {}
+    }
   }
-  return outBuf;
 }

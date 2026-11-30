@@ -16,7 +16,7 @@ export interface ColumnDetectResult {
 
 function makeGaussianKernel1D(sigma: number): Float32Array {
   const s = Math.max(0.4, sigma);
-  const radius = Math.max(1, Math.min(24, Math.ceil(s * 2.5)));
+  const radius = Math.max(1, Math.min(64, Math.ceil(s * 2.5)));
   const kernel = new Float32Array(radius * 2 + 1);
   const inv2Sigma2 = 1 / (2 * s * s);
   let sum = 0;
@@ -78,12 +78,64 @@ export function blurSeparable(
   return dst;
 }
 
-function sampleRobustStats(arr: Float32Array, length: number, maxSamples = 8192): { median: number; mad: number; p999: number } {
-  const stride = Math.max(1, Math.floor(length / maxSamples));
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.trunc(a));
+  let y = Math.abs(Math.trunc(b));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function isPrime(n: number): boolean {
+  if (n < 2) return false;
+  if (n === 2) return true;
+  if (n % 2 === 0) return false;
+  for (let d = 3; d * d <= n; d += 2) {
+    if (n % d === 0) return false;
+  }
+  return true;
+}
+
+function nextPrime(minVal: number, coprimeTo = 1, avoidValue = 0): number {
+  let p = Math.max(2, Math.trunc(minVal));
+  while (true) {
+    if (isPrime(p) && p !== avoidValue && (coprimeTo <= 1 || gcd(p, coprimeTo) === 1)) {
+      return p;
+    }
+    p++;
+  }
+}
+
+function sampleRobustStats(arr: Float32Array, width: number, length: number, maxSamples = 8192): { median: number; mad: number; p999: number } {
+  const w = Math.max(1, Math.trunc(width));
+  const total = Math.min(arr.length, length);
+  const height = Math.max(1, Math.floor(total / w));
   const samples: number[] = [];
-  for (let i = 0; i < length; i += stride) {
-    const v = arr[i];
-    if (Number.isFinite(v)) samples.push(v);
+  if (total <= maxSamples) {
+    for (let i = 0; i < total; i++) {
+      const v = arr[i];
+      if (Number.isFinite(v)) samples.push(v);
+    }
+  } else {
+    const ratio = total / Math.max(1, maxSamples);
+    const stepC = w <= 2
+      ? 1
+      : nextPrime(Math.min(Math.max(2, w - 1), Math.max(2, Math.floor(Math.sqrt(ratio)))), w);
+    let stepR = nextPrime(Math.max(2, Math.ceil(ratio / stepC)), 1, stepC);
+    while (stepC < w && Math.ceil(height / stepR) * Math.ceil(w / stepC) > maxSamples) {
+      stepR = nextPrime(stepR + 1, 1, stepC);
+    }
+    for (let r = 0, rowIdx = 0; r < height; r += stepR, rowIdx++) {
+      const rowOff = r * w;
+      const cStart = stepC > 1 ? (rowIdx * stepR) % stepC : 0;
+      for (let c = cStart; c < w; c += stepC) {
+        const v = arr[rowOff + c];
+        if (Number.isFinite(v)) samples.push(v);
+      }
+    }
   }
   if (samples.length === 0) return { median: 0, mad: 0, p999: 0 };
   samples.sort((a, b) => a - b);
@@ -117,8 +169,8 @@ function estimateSpacingPx(signal: Float32Array, width: number, height: number):
   const dog = new Float32Array(cropW * cropH);
   for (let i = 0; i < dog.length; i++) dog[i] = b1[i] - b2[i];
 
-  const { median, mad } = sampleRobustStats(dog, dog.length, 4096);
-  const thresh = median + 2.5 * mad;
+  const { median, mad, p999 } = sampleRobustStats(dog, cropW, dog.length, 4096);
+  const thresh = median + Math.max(2.5 * mad, 0.25 * Math.max(0, p999 - median));
 
   const candidates: ColumnPeak[] = [];
   for (let r = 2; r < cropH - 2; r++) {
@@ -138,7 +190,22 @@ function estimateSpacingPx(signal: Float32Array, width: number, height: number):
   }
   if (candidates.length < 4) return 8;
   candidates.sort((a, b) => b.strength - a.strength);
-  const top = candidates.slice(0, 150);
+  // Apply 3 px spatial NMS before nearest-neighbor distances so noise ripples don't collapse spacingPx to 4.
+  const top: ColumnPeak[] = [];
+  for (let i = 0; i < candidates.length && top.length < 150; i++) {
+    const cand = candidates[i];
+    let suppressed = false;
+    for (let k = 0; k < top.length; k++) {
+      const dr = cand.row - top[k].row;
+      const dc = cand.col - top[k].col;
+      if (dr * dr + dc * dc < 9) {
+        suppressed = true;
+        break;
+      }
+    }
+    if (!suppressed) top.push(cand);
+  }
+  if (top.length < 4) return 8;
   const nnDists: number[] = [];
   for (let i = 0; i < top.length; i++) {
     let bestD2 = Infinity;
@@ -148,7 +215,7 @@ function estimateSpacingPx(signal: Float32Array, width: number, height: number):
       const dr = pi.row - top[j].row;
       const dc = pi.col - top[j].col;
       const d2 = dr * dr + dc * dc;
-      if (d2 >= 4 && d2 < bestD2) bestD2 = d2;
+      if (d2 >= 9 && d2 < bestD2) bestD2 = d2;
     }
     if (Number.isFinite(bestD2)) nnDists.push(Math.sqrt(bestD2));
   }
@@ -204,7 +271,7 @@ export function detectColumns(
   const dog = new Float32Array(total);
   for (let i = 0; i < total; i++) dog[i] = b1[i] - b2[i];
 
-  const { median, mad, p999 } = sampleRobustStats(dog, total, 8192);
+  const { median, mad, p999 } = sampleRobustStats(dog, width, total, 8192);
   // Higher sensitivity -> lower sigma & relative threshold so faint thin-edge columns appear.
   const kSigma = 6.0 - sensitivity * 4.5;
   const relFrac = Math.max(0.03, 0.44 * Math.pow(1 - sensitivity, 1.35));

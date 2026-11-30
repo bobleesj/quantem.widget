@@ -8,7 +8,7 @@ import { getGPUDevice, guardGPUMemory } from "../display/device";
 // Types
 // ============================================================================
 
-interface VolumeRenderParams {
+export interface VolumeRenderParams {
   colIndex: number;  // 0..numCols-1 (current slice positions for plane indicators)
   rowIndex: number;  // 0..numRows-1
   sliceIndex: number;  // 0..numSlices-1
@@ -27,6 +27,7 @@ interface VolumeRenderParams {
   rowShiftPxPerSlice?: number; // display-only alignment through the slices
   colShiftPxPerSlice?: number;
   logScale?: boolean;
+  flip?: boolean;
   vmin: number;  // 0..1 normalized (maps to texture's [0,1] range)
   vmax: number;  // 0..1 normalized
 }
@@ -210,7 +211,7 @@ struct Uniforms {
   logScale: u32,
   dataMin: f32,
   dataMax: f32,
-  _pad2: f32,
+  flip: u32,
   _pad3: f32,
   _pad4: f32,
 }
@@ -315,8 +316,14 @@ fn applyWindow(texVal: f32) -> f32 {
       }
     }
   }
-  let denom = max(u.vmax - u.vmin, 1e-6);
-  return clamp((value - u.vmin) / denom, 0.0, 1.0);
+  if (u.vmax <= u.vmin) {
+    return 0.5;
+  }
+  var intensity = clamp((value - u.vmin) / (u.vmax - u.vmin), 0.0, 1.0);
+  if (u.flip == 1u) {
+    intensity = 1.0 - intensity;
+  }
+  return intensity;
 }
 
 fn alignedTexCoord(texCoord: vec3<f32>) -> vec3<f32> {
@@ -360,7 +367,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
   }
 
   let tStart = max(tNear, 0.0);
-  let stepSize = (tFar - tStart) / f32(u.numSteps);
+  let stepSize = (tFar - tStart) / f32(max(1u, u.numSteps));
 
   // Compute slice plane intersections (bit0=XY, bit1=oblique vertical)
   let showXY = (u.slicePlaneMask & 1u) != 0u;
@@ -419,7 +426,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let color = textureSampleLevel(colormap, colormapSampler, vec2<f32>(intensity, 0.5), 0.0).rgb;
 
     // Transfer function: opacity proportional to intensity
-    let alpha = intensity * u.opacity * stepSize * 10.0;
+    let alpha = min(1.0, intensity * u.opacity * stepSize * 10.0);
 
     // Front-to-back compositing (emission-absorption)
     accum = vec4<f32>(
@@ -466,7 +473,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 // 184     logScale           u32                 4
 // 188     dataMin            f32                 4
 // 192     dataMax            f32                 4
-// 196     _pad2              f32                 4
+// 196     flip               u32                 4
 // 200     _pad3              f32                 4
 // 204     _pad4              f32                 4
 // total: 208 bytes (must be multiple of 16)
@@ -500,6 +507,9 @@ export class VolumeRenderer {
   private aspectRatio: [number, number, number] = [1, 1, 1];
   private canvas: HTMLCanvasElement;
   private deviceLost: boolean = false;
+  private disposed: boolean = false;
+  private texScale: [number, number, number] = [1, 1, 1];
+  private saidDownsampled = false;
   private inFlight = false;
   private waiting: [VolumeRenderParams, CameraState, [number, number, number], RenderOptions] | null = null;
   private fullFrameMs = 0;
@@ -613,7 +623,26 @@ export class VolumeRenderer {
   }
 
   uploadVolume(data: VolumeArray, numCols: number, numRows: number, numSlices: number): void {
-    if (this.deviceLost) return;
+    if (this.deviceLost || this.disposed) return;
+    if (numCols <= 0 || numRows <= 0 || numSlices <= 0) return;
+
+    const rawLimit = this.device.limits?.maxTextureDimension3D;
+    const max3D = typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 2048;
+    const strideC = Math.max(1, Math.ceil(numCols / max3D));
+    const strideR = Math.max(1, Math.ceil(numRows / max3D));
+    const strideS = Math.max(1, Math.ceil(numSlices / max3D));
+    const texCols = Math.ceil(numCols / strideC);
+    const texRows = Math.ceil(numRows / strideR);
+    const texSlices = Math.ceil(numSlices / strideS);
+    this.texScale = [texCols / numCols, texRows / numRows, texSlices / numSlices];
+    if ((strideC > 1 || strideR > 1 || strideS > 1) && !this.saidDownsampled) {
+      this.saidDownsampled = true;
+      console.warn(
+        `Show3DSlices: 3D volume (${numCols}x${numRows}x${numSlices}) exceeds maxTextureDimension3D (${max3D}); ` +
+        `downsampling 3D preview to ${texCols}x${texRows}x${texSlices}.`,
+      );
+    }
+
     // The 3D view samples 8-bit levels over the volume's range: r8unorm always supports linear filtering.
     let min = Infinity, max = -Infinity;
     for (let i = 0; i < data.length; i++) {
@@ -632,36 +661,50 @@ export class VolumeRenderer {
     this.aspectRatio = [numCols / maxDim, numRows / maxDim, numSlices / maxDim];
 
     this.volumeTexture.destroy();
-    this.volumeTexture = guardGPUMemory(this.device, `the 3D view of a ${numSlices} x ${numRows} x ${numCols} volume`, () => this.device.createTexture({
+    this.volumeTexture = guardGPUMemory(this.device, `the 3D view of a ${texSlices} x ${texRows} x ${texCols} volume`, () => this.device.createTexture({
       dimension: "3d",
-      size: [numCols, numRows, numSlices],
+      size: [texCols, texRows, texSlices],
       format: "r8unorm",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     }));
 
     // Normalize and upload a few slices at a time: the working copy is one chunk, never a second
     // volume. queue.writeTexture takes rows of any length, so the rows need no padding.
-    const sliceCount = numCols * numRows;
+    const sliceCount = texCols * texRows;
     const slicesPerChunk = Math.max(1, Math.floor(UPLOAD_CHUNK_BYTES / Math.max(1, sliceCount)));
-    const chunk = new Uint8Array(Math.min(numSlices, slicesPerChunk) * sliceCount);
-    for (let slice = 0; slice < numSlices; slice += slicesPerChunk) {
-      const layers = Math.min(slicesPerChunk, numSlices - slice);
+    const chunk = new Uint8Array(Math.min(texSlices, slicesPerChunk) * sliceCount);
+    const strided = strideC > 1 || strideR > 1 || strideS > 1;
+    for (let slice = 0; slice < texSlices; slice += slicesPerChunk) {
+      const layers = Math.min(slicesPerChunk, texSlices - slice);
       const count = layers * sliceCount;
-      const offset = slice * sliceCount;
       if (flat) {
         chunk.fill(128, 0, count);
-      } else {
+      } else if (!strided) {
+        const offset = slice * sliceCount;
         for (let i = 0; i < count; i++) {
           const raw = data[offset + i];
           const value = Number.isFinite(raw) ? raw : min;
           chunk[i] = Math.max(0, Math.min(255, Math.round((value - min) * invRange)));
         }
+      } else {
+        let dst = 0;
+        for (let s = 0; s < layers; s++) {
+          const srcSliceBase = (slice + s) * strideS * numRows;
+          for (let r = 0; r < texRows; r++) {
+            const srcRowBase = (srcSliceBase + r * strideR) * numCols;
+            for (let c = 0; c < texCols; c++) {
+              const raw = data[srcRowBase + c * strideC];
+              const value = Number.isFinite(raw) ? raw : min;
+              chunk[dst++] = Math.max(0, Math.min(255, Math.round((value - min) * invRange)));
+            }
+          }
+        }
       }
       this.device.queue.writeTexture(
         { texture: this.volumeTexture, origin: { x: 0, y: 0, z: slice } },
         chunk,
-        { bytesPerRow: numCols, rowsPerImage: numRows },
-        { width: numCols, height: numRows, depthOrArrayLayers: layers },
+        { bytesPerRow: texCols, rowsPerImage: texRows },
+        { width: texCols, height: texRows, depthOrArrayLayers: layers },
       );
     }
 
@@ -669,7 +712,7 @@ export class VolumeRenderer {
   }
 
   uploadColormap(lut: Uint8Array): void {
-    if (this.deviceLost) return;
+    if (this.deviceLost || this.disposed) return;
     // WebGPU has no RGB8 texture format, so widen each 3-byte LUT entry to RGBA.
     const rgba = this.colormapRgba;
     for (let i = 0; i < 256; i++) {
@@ -700,7 +743,7 @@ export class VolumeRenderer {
    *   density and half the steps, and the console says so once.
    */
   render(params: VolumeRenderParams, camera: CameraState, bgColor: [number, number, number], options: RenderOptions): void {
-    if (this.deviceLost) return;
+    if (this.deviceLost || this.disposed) return;
     if (this.inFlight) {
       this.waiting = [params, camera, bgColor, options];
       return;
@@ -710,7 +753,7 @@ export class VolumeRenderer {
     this.submitFrame(params, camera, bgColor, slow ? { ...options, draft: { dpr: 1, numSteps: DRAFT_STEPS } } : options, () => {
       if (!slow) return;
       this.settleTimer = window.setTimeout(() => {
-        if (this.deviceLost || this.inFlight) return;
+        if (this.deviceLost || this.disposed || this.inFlight) return;
         const steps = Math.min(512, Math.max(128, Math.max(params.numCols, params.numRows, params.numSlices) * 2));
         const capped = this.fullFrameMs > TOO_SLOW_FRAME_MS;
         if (capped && !this.saidCapped) {
@@ -727,11 +770,13 @@ export class VolumeRenderer {
     params: VolumeRenderParams, camera: CameraState, bgColor: [number, number, number], options: RenderOptions,
     done: () => void, measureAsFull = !options.draft,
   ): void {
+    if (this.deviceLost || this.disposed) return;
     this.inFlight = true;
     const started = performance.now();
     this.draw(params, camera, bgColor, options);
     const finish = () => {
       this.inFlight = false;
+      if (this.deviceLost || this.disposed) return;
       // The first frame also waits for the pipeline to compile: it says nothing about frame time.
       if (measureAsFull && this.framesDrawn++ > 0) this.fullFrameMs = performance.now() - started;
       const next = this.waiting;
@@ -743,7 +788,7 @@ export class VolumeRenderer {
   }
 
   private draw(params: VolumeRenderParams, camera: CameraState, bgColor: [number, number, number], options: RenderOptions): void {
-    if (this.deviceLost) return;
+    if (this.deviceLost || this.disposed) return;
     const canvas = this.canvas;
     const { sliceStretch, orthographic: orthographicView, draft } = options;
 
@@ -876,12 +921,14 @@ export class VolumeRenderer {
     f32[41] = endY;
     f32[42] = dirX;
     f32[43] = dirY;
-    f32[44] = Number.isFinite(params.rowShiftPxPerSlice ?? 0) ? (params.rowShiftPxPerSlice ?? 0) : 0;
-    f32[45] = Number.isFinite(params.colShiftPxPerSlice ?? 0) ? (params.colShiftPxPerSlice ?? 0) : 0;
+    const rawRowShift = Number.isFinite(params.rowShiftPxPerSlice ?? 0) ? (params.rowShiftPxPerSlice ?? 0) : 0;
+    const rawColShift = Number.isFinite(params.colShiftPxPerSlice ?? 0) ? (params.colShiftPxPerSlice ?? 0) : 0;
+    f32[44] = rawRowShift * (this.texScale[1] / this.texScale[2]);
+    f32[45] = rawColShift * (this.texScale[0] / this.texScale[2]);
     u32[46] = params.logScale ? 1 : 0;
     f32[47] = this.volumeMin;
     f32[48] = this.volumeMax;
-    f32[49] = 0;
+    u32[49] = params.flip ? 1 : 0;
     f32[50] = 0;
     f32[51] = 0;
 
@@ -907,8 +954,15 @@ export class VolumeRenderer {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     window.clearTimeout(this.settleTimer);
     this.waiting = null;
+    try {
+      this.context.unconfigure?.();
+    } catch {
+      // Canvas context may already be unconfigured or lost.
+    }
     if (this.deviceLost) return;
     this.volumeTexture.destroy();
     this.colormapTexture.destroy();

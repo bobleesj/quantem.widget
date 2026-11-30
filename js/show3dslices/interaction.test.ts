@@ -423,3 +423,102 @@ it("skips Side FFT recomputation when only Z slice index changes and aligns Side
   expect(fftCalls.filter(c => c.width === 16 && c.height === 16)).toHaveLength(1);
   expect(fftCalls.filter(c => c.width === 16 && c.height === 4)).toHaveLength(0);
 });
+
+it("keeps MUI Switch and Select controlled from initial mount with minimal traits", async () => {
+  const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+  // Strip optional UI traits to simulate partial initial state.
+  delete model.values.cmap;
+  delete model.values.fft_colormap;
+  delete model.values.fft_auto;
+  delete model.values.show_fft;
+  delete model.values.orthographic;
+  delete model.values.smooth;
+  delete model.values.flip;
+  delete model.values.log_scale;
+  delete model.values.show_colorbar;
+  delete model.values.loop;
+  delete model.values.boomerang;
+  mount();
+  await settle();
+  act(() => {
+    model.set("show_fft", true);
+    model.set("fft_auto", false);
+    model.set("fft_colormap", "viridis");
+    model.set("cmap", "plasma");
+    model.set("smooth", true);
+    model.set("flip", true);
+    model.set("log_scale", true);
+    model.set("show_colorbar", true);
+    model.set("orthographic", true);
+    model.set("loop", true);
+    model.set("boomerang", false);
+  });
+  await settle();
+  const muiWarnings = [...errSpy.mock.calls, ...warnSpy.mock.calls]
+    .map((args) => args.map(String).join(" "))
+    .filter((msg) => /MUI:|controlled|out-of-range/i.test(msg));
+  expect(muiWarnings).toEqual([]);
+});
+
+it("ignores non-primary pointerdown on Oblique Position slider, cleans up on pointercancel, and clears obliqueAngleBounds on canvas endpoint drag", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this instanceof HTMLCanvasElement) {
+      return { left: 0, top: 0, width: this.width, height: this.height, right: this.width, bottom: this.height, x: 0, y: 0, toJSON: () => ({}) };
+    }
+    return { left: 0, top: 0, width: 300, height: 10, right: 300, bottom: 10, x: 0, y: 0, toJSON: () => ({}) };
+  });
+  mount();
+  await settle();
+
+  // Right-click (button 2) on Oblique Position slider must not lock draggingRef.
+  const posSlider = el.querySelector("input[aria-label^='Oblique plane position']")!.closest(".MuiSlider-root")!;
+  act(() => {
+    posSlider.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 2, clientX: 150, clientY: 5 }));
+  });
+  await settle();
+  act(() => model.set("oblique_angle", 42));
+  await settle();
+  expect(el.querySelector("input[aria-label^='Oblique plane angle']")!.getAttribute("aria-label")).toContain("42 degrees");
+
+  // pointercancel during trackSliderPress cleans up window listeners.
+  const angleSlider = el.querySelector("input[aria-label^='Oblique plane angle']")!.closest(".MuiSlider-root")!;
+  const removeSpy = vi.spyOn(window, "removeEventListener");
+  act(() => {
+    angleSlider.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientX: 100, clientY: 5 }));
+    window.dispatchEvent(new MouseEvent("pointercancel", { bubbles: true, cancelable: true, clientX: 120, clientY: 5 }));
+  });
+  await settle();
+  expect(removeSpy.mock.calls.some(([type]) => type === "pointercancel")).toBe(true);
+
+  // Set obliqueAngleBounds via Angle slider outer thumb, then drag canvas endpoint handle -> clears bounds to 0..179.
+  const angleThumbs = angleSlider.querySelectorAll<HTMLInputElement>("input[type='range']");
+  expect(angleThumbs).toHaveLength(3);
+  act(() => {
+    mouse(angleSlider, "mousedown", 20, 5);
+    mouse(document, "mouseup", 20, 5, 0);
+  });
+  await settle();
+  // Move the lower bound thumb via React onChangeCommitted / slider input to restrict angleBounds, or trigger MUI thumb mousedown:
+  const lowerThumb = angleSlider.querySelector<HTMLElement>(".MuiSlider-thumb[data-index='0']")!;
+  act(() => {
+    mouse(lowerThumb, "mousedown", 0, 5);
+    mouse(document, "mousemove", 30, 5);
+    mouse(document, "mouseup", 30, 5, 0);
+  });
+  await settle();
+  const restrictedLabel = el.querySelector("input[aria-label^='Oblique plane angle']")!.getAttribute("aria-label")!;
+  expect(restrictedLabel).not.toContain("within 0 to 179");
+
+  const canvas = slicePanel();
+  const seg = model.get("oblique_profile_line") as { row: number; col: number }[];
+  const startX = seg[0].col * (canvas.width / NUM_COLS);
+  const startY = seg[0].row * (canvas.height / NUM_ROWS);
+  act(() => {
+    mouse(canvas, "mousedown", startX, startY);
+    mouse(document, "mousemove", 60, 60);
+    mouse(document, "mouseup", 60, 60, 0);
+  });
+  await settle();
+  expect(el.querySelector("input[aria-label^='Oblique plane angle']")!.getAttribute("aria-label")).toContain("within 0 to 179");
+});

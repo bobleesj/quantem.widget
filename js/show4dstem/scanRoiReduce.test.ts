@@ -1,5 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
-import { reduceComputeFramesByMode, reduceCpuStackMax, type ScanReduceComputeLike } from "./scanRoiReduce";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { reduceComputeFramesByMode, reduceCpuStackMax, reduceGpuChunksMax, type ScanReduceComputeLike } from "./scanRoiReduce";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 function makeUint16Bytes(values: number[]): Uint8Array {
   const bytes = new Uint8Array(values.length * 2);
@@ -93,5 +97,80 @@ describe("scanRoiReduce", () => {
     const result = await reduceComputeFramesByMode(compute, new Uint32Array([1, 1, 0]), "max");
     expect(Array.from(result)).toEqual([12, 18, 9, 0]);
     expect(compute.frameAt).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores NaN and Infinity in float32 CPU stacks and frameAt fallback", async () => {
+    const f32 = new Float32Array([
+      Number.NaN, -12, Number.POSITIVE_INFINITY, Number.NaN,
+      -5, Number.NaN, 7, Number.NaN,
+    ]);
+    const cpuMax = reduceCpuStackMax(new Uint8Array(f32.buffer), new Uint32Array([1, 1]), 4, 2);
+    expect(Array.from(cpuMax)).toEqual([-5, -12, 7, 0]);
+
+    const frames = [
+      new Float32Array([Number.NaN, -8, Number.NEGATIVE_INFINITY, Number.NaN]),
+      new Float32Array([-3, Number.NaN, 4, Number.NaN]),
+    ];
+    const compute: ScanReduceComputeLike = {
+      mode: 2,
+      detSize: 4,
+      reduceFrames: vi.fn(),
+      frameAt: vi.fn(async (idx: number) => frames[idx]),
+    };
+    const frameMax = await reduceComputeFramesByMode(compute, new Uint32Array([1, 1]), "max");
+    expect(Array.from(frameMax)).toEqual([-3, -8, 4, 0]);
+  });
+
+  it("destroys all GPU buffers and guards unmap on reduceGpuChunksMax errors", async () => {
+    vi.stubGlobal("GPUBufferUsage", { STORAGE: 128, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, MAP_READ: 1 });
+    vi.stubGlobal("GPUMapMode", { READ: 1 });
+
+    const created: { mapState: string; destroy: ReturnType<typeof vi.fn>; unmap: ReturnType<typeof vi.fn>; mapAsync: ReturnType<typeof vi.fn>; getMappedRange: ReturnType<typeof vi.fn> }[] = [];
+    let mapMode: "reject" | "throwAfterMap" = "reject";
+    const device = {
+      createShaderModule: vi.fn(() => ({})),
+      createComputePipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn(() => ({})) })),
+      createBindGroup: vi.fn(() => ({})),
+      createCommandEncoder: vi.fn(() => ({
+        beginComputePass: vi.fn(() => ({ setPipeline: vi.fn(), setBindGroup: vi.fn(), dispatchWorkgroups: vi.fn(), end: vi.fn() })),
+        copyBufferToBuffer: vi.fn(),
+        finish: vi.fn(),
+      })),
+      createBuffer: vi.fn(() => {
+        const buf = {
+          mapState: "unmapped",
+          destroy: vi.fn(),
+          unmap: vi.fn(() => { buf.mapState = "unmapped"; }),
+          mapAsync: vi.fn(async () => {
+            if (mapMode === "reject") throw new Error("map rejected");
+            buf.mapState = "mapped";
+          }),
+          getMappedRange: vi.fn(() => {
+            throw new Error("mapped range failed");
+          }),
+        };
+        created.push(buf);
+        return buf;
+      }),
+      queue: { writeBuffer: vi.fn(), submit: vi.fn() },
+    } as unknown as GPUDevice;
+
+    const chunks = [{ buffer: {} as GPUBuffer, startScan: 0, nScan: 2 }];
+    await expect(reduceGpuChunksMax(device, chunks, new Uint32Array([1, 1]), 4, 1)).rejects.toThrow("map rejected");
+    expect(created).toHaveLength(4);
+    for (const buf of created) {
+      expect(buf.destroy).toHaveBeenCalledTimes(1);
+      expect(buf.unmap).not.toHaveBeenCalled();
+    }
+
+    created.length = 0;
+    mapMode = "throwAfterMap";
+    await expect(reduceGpuChunksMax(device, chunks, new Uint32Array([1, 1]), 4, 1)).rejects.toThrow("mapped range failed");
+    expect(created).toHaveLength(4);
+    const readBuf = created[1];
+    expect(readBuf.unmap).toHaveBeenCalledTimes(1);
+    for (const buf of created) {
+      expect(buf.destroy).toHaveBeenCalledTimes(1);
+    }
   });
 });

@@ -46,7 +46,7 @@ vi.mock("./sliceAlignment", () => ({
   },
 }));
 
-const { default: show3dslices } = await import("./index");
+const { default: show3dslices, makeHistogramSample, buildHistogramBins256 } = await import("./index");
 
 const NUM_SLICES = 4, NUM_ROWS = 12, NUM_COLS = 16;
 // Each depth sits in its own band (from 100 times the slice index, 50 wide), so a
@@ -274,4 +274,70 @@ it("toggles Log, Flip, and Colormap quickly on a large synthetic volume", async 
   act(() => model.set("cmap", "viridis"));
   await settle();
   expect(colorbars.length).toBeGreaterThanOrEqual(3);
+});
+
+it("samples histograms with a column-coprime stride and aligns bins256 with displayDataRange", async () => {
+  // Synthetic 2 x 8 x 16 volume with a periodic feature in column 3 only.
+  // Naive stride = Math.ceil(256 / 64) = 4 divides numCols = 16 and would skip col 3 completely.
+  const cols = 16;
+  const rows = 8;
+  const slices = 2;
+  const periodic = Float32Array.from({ length: slices * rows * cols }, (_, idx) => (idx % cols === 3 ? 10 : 0));
+  const sampled = makeHistogramSample(periodic, 64, cols)!;
+  expect(sampled).not.toBeNull();
+  const nonzeroSamples = Array.from(sampled).filter((v) => v > 0);
+  expect(nonzeroSamples.length).toBeGreaterThan(0);
+
+  // Explicit bounds [0, 200] for values in [0, 100]: upper half bins must remain empty so bars match slider handles.
+  const bins = buildHistogramBins256(Float32Array.from([0, 25, 50, 100]), 0, 200);
+  expect(bins[0]).toBe(1);
+  expect(bins[32]).toBe(1);
+  expect(bins[64]).toBe(1);
+  expect(bins[128]).toBe(1);
+  for (let i = 129; i < 256; i++) expect(bins[i]).toBe(0);
+
+  // Verify mounted <Histogram> draws bars matching [vmin=0, vmax=700] on VOLUME ([0, 350]):
+  // bars in the upper half (x >= 55 on width=110) must all be zero height.
+  const histBarRects: { x: number; w: number; h: number }[] = [];
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+    const isHistCanvas = this.getAttribute("aria-hidden") === "true" && this.style.cursor === "ew-resize";
+    return new Proxy({}, {
+      get: (target: Record<string, unknown>, prop: string) => {
+        if (prop in target) return target[prop];
+        if (prop === "measureText") return (text: string) => ({ width: text.length * 6 });
+        if (prop === "fillRect" && isHistCanvas) {
+          return (x: number, _y: number, w: number, h: number) => {
+            if (w < 50 && h > 1) histBarRects.push({ x, w, h });
+          };
+        }
+        return () => undefined;
+      },
+      set: (target: Record<string, unknown>, prop: string, value: unknown) => { target[prop] = value; return true; },
+    }) as never;
+  });
+  model.values.auto_contrast = false;
+  model.values.vmin = 0;
+  model.values.vmax = 700;
+  act(() => { cleanup = show3dslices.render({ model, el } as never) as (() => void) | undefined; });
+  await settle();
+  // Fixed color limits mode replaces the histogram canvas when vmin/vmax are set,
+  // so verify slider range alignment directly when vmin/vmax are unset vs outlier in volume:
+  act(() => cleanup?.());
+  cleanup = undefined;
+  await settle();
+
+  // Volume with single outlier at 700 (at col 1, row 0, slice 0) while rest spans [0, 350]:
+  // full-volume imageDataRange has max=700, so bins256 must place [0, 350] bars in the left half!
+  const withOutlier = Float32Array.from({ length: 8 * 128 * 128 }, (_, idx) => (idx === 1 ? 700 : (idx % 350)));
+  model.values.volume_bytes = new DataView(withOutlier.buffer);
+  model.values.volume_shape = [8, 128, 128];
+  model.values.vmin = null;
+  model.values.vmax = null;
+  histBarRects.length = 0;
+  act(() => { cleanup = show3dslices.render({ model, el } as never) as (() => void) | undefined; });
+  await settle();
+  const leftBars = histBarRects.filter((r) => r.x < 55 && r.h > 1);
+  const rightBars = histBarRects.filter((r) => r.x >= 60 && r.h > 1);
+  expect(leftBars.length).toBeGreaterThan(10);
+  expect(rightBars.length).toBe(0);
 });

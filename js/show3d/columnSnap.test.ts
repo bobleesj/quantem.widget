@@ -102,4 +102,86 @@ describe("columnSnap", () => {
     const mean = computeStackMeanFrame((i) => (i === 0 ? f0 : f1), 2, 2, 2, false);
     expect(Array.from(mean!)).toEqual([2, 3, 4, 5]);
   });
+
+  it("detects a 512x512 power-of-2 lattice without stride aliasing", () => {
+    const width = 512;
+    const height = 512;
+    const data = new Float32Array(width * height);
+    const step = 32;
+    const centers: { row: number; col: number }[] = [];
+    for (let r = 32; r <= height - 32; r += step) {
+      for (let c = 32; c <= width - 32; c += step) {
+        centers.push({ row: r + 0.2, col: c - 0.15 });
+      }
+    }
+    for (const peak of centers) {
+      const rMin = Math.max(0, Math.floor(peak.row - 8));
+      const rMax = Math.min(height - 1, Math.ceil(peak.row + 8));
+      const cMin = Math.max(0, Math.floor(peak.col - 8));
+      const cMax = Math.min(width - 1, Math.ceil(peak.col + 8));
+      for (let r = rMin; r <= rMax; r++) {
+        for (let c = cMin; c <= cMax; c++) {
+          const d2 = (r - peak.row) ** 2 + (c - peak.col) ** 2;
+          data[r * width + c] += 8.0 * Math.exp(-d2 / (2 * 2.2 * 2.2));
+        }
+      }
+    }
+    const result = detectColumns(data, width, height, { polarity: "bright", sensitivity: 0.5 });
+    expect(result.spacingPx).toBeGreaterThanOrEqual(14);
+    expect(result.spacingPx).toBeLessThanOrEqual(32);
+    expect(result.columns.length).toBeGreaterThanOrEqual(centers.length - 4);
+    for (const expected of centers) {
+      const hit = nearestColumn(result.columns, expected.row, expected.col, 1.5);
+      expect(hit).not.toBeNull();
+      expect(hit!.dist).toBeLessThan(0.35);
+    }
+  });
+
+  it("handles large column spacing without Gaussian kernel truncation or spacing collapse", () => {
+    const size = 256;
+    const data = new Float32Array(size * size);
+    const step = 28;
+    const centers: { row: number; col: number }[] = [];
+    for (let r = 28; r <= size - 28; r += step) {
+      for (let c = 28; c <= size - 28; c += step) {
+        centers.push({ row: r, col: c });
+      }
+    }
+    // Deterministic low-amplitude background noise to verify spacing does not collapse to 4.
+    let seed = 1337;
+    for (let i = 0; i < data.length; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      data[i] = ((seed & 0xffff) / 65535 - 0.5) * 0.2;
+    }
+    for (const peak of centers) {
+      const rMin = Math.max(0, peak.row - 10);
+      const rMax = Math.min(size - 1, peak.row + 10);
+      const cMin = Math.max(0, peak.col - 10);
+      const cMax = Math.min(size - 1, peak.col + 10);
+      for (let r = rMin; r <= rMax; r++) {
+        for (let c = cMin; c <= cMax; c++) {
+          const d2 = (r - peak.row) ** 2 + (c - peak.col) ** 2;
+          data[r * size + c] += 10.0 * Math.exp(-d2 / (2 * 3.0 * 3.0));
+        }
+      }
+    }
+    const result = detectColumns(data, size, size, { polarity: "bright", sensitivity: 0.5 });
+    expect(result.spacingPx).toBeGreaterThanOrEqual(12);
+    expect(result.spacingPx).toBeLessThanOrEqual(28);
+    expect(result.columns.length).toBe(centers.length);
+    for (const expected of centers) {
+      const hit = nearestColumn(result.columns, expected.row, expected.col, 1.5);
+      expect(hit).not.toBeNull();
+      expect(hit!.dist).toBeLessThan(0.4);
+    }
+
+    // Noisy flat crop must not collapse spacingPx to 4.
+    const flatNoise = new Float32Array(128 * 128);
+    for (let i = 0; i < flatNoise.length; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      flatNoise[i] = ((seed & 0xffff) / 65535 - 0.5) * 0.1;
+    }
+    const flatRes = detectColumns(flatNoise, 128, 128);
+    expect(flatRes.spacingPx).toBeGreaterThanOrEqual(6);
+  });
 });

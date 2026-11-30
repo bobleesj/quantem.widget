@@ -1,7 +1,7 @@
 /// <reference types="@webgpu/types" />
 
 import type { GPUColormapEngine } from "./colormapEngine";
-import { getHardwareGPUDevice, requireHardwareGPUDevice } from "./device";
+import { getHardwareGPUDevice, onGPULost, requireHardwareGPUDevice } from "./device";
 import { fft2d, nextPow2, requireWebGPUFFT } from "./fft";
 import { computePipeline } from "./pipelines";
 
@@ -174,20 +174,54 @@ type FilterWorkspace = {
   outCapacityFloats: number;
   readBuffer: GPUBuffer | null;
   readCapacityBytes: number;
-  cachedKey: { buffer: ArrayBufferLike; byteOffset: number; byteLength: number; width: number; height: number; sig: number } | null;
+  cachedKey: { bufferRef: WeakRef<ArrayBufferLike>; byteOffset: number; byteLength: number; width: number; height: number; sig: number } | null;
   busy: boolean;
+  tailPromise: Promise<unknown>;
 };
 
 function quickSourceSignature(data: Float32Array, count: number): number {
-  const step = Math.max(1, Math.floor(count / 17));
-  let h = count | 0;
-  for (let i = 0; i < count; i += step) {
-    h = (Math.imul(h ^ (Math.fround(data[i]) * 1e3 | 0), 0x01000193)) | 0;
+  let h = (2166136261 ^ count) >>> 0;
+  // Exact 32-bit word FNV-1a over up to 262,144 words (~<0.3ms) or prime-strided words on huge frames.
+  const canUint32 = (data.byteOffset & 3) === 0;
+  const words = canUint32 ? new Uint32Array(data.buffer, data.byteOffset, count) : null;
+  const step = count > 262144 ? 7 : 1;
+  if (words) {
+    for (let i = 0; i < count; i += step) {
+      h = Math.imul(h ^ words[i], 0x01000193) >>> 0;
+    }
+  } else {
+    const view = new DataView(data.buffer, data.byteOffset, count * 4);
+    for (let i = 0; i < count; i += step) {
+      h = Math.imul(h ^ view.getUint32(i * 4, true), 0x01000193) >>> 0;
+    }
   }
   return h;
 }
 
 const filterWorkspaces = new WeakMap<GPUDevice, FilterWorkspace>();
+let activeWorkspaces = new Set<FilterWorkspace>();
+
+function destroyWorkspace(ws: FilterWorkspace): void {
+  ws.padParamsBuffer.destroy();
+  ws.maskParamsBuffer.destroy();
+  ws.unpadParamsBuffer.destroy();
+  ws.srcRealBuffer?.destroy();
+  ws.srcRealBuffer = null;
+  ws.cachedSpectrumBuffer?.destroy();
+  ws.cachedSpectrumBuffer = null;
+  ws.workComplexBuffer?.destroy();
+  ws.workComplexBuffer = null;
+  ws.outRealBuffer?.destroy();
+  ws.outRealBuffer = null;
+  ws.readBuffer?.destroy();
+  ws.readBuffer = null;
+  ws.cachedKey = null;
+}
+
+onGPULost(() => {
+  for (const ws of activeWorkspaces) destroyWorkspace(ws);
+  activeWorkspaces.clear();
+});
 
 function getFilterWorkspace(device: GPUDevice): FilterWorkspace {
   let ws = filterWorkspaces.get(device);
@@ -210,10 +244,18 @@ function getFilterWorkspace(device: GPUDevice): FilterWorkspace {
       readCapacityBytes: 0,
       cachedKey: null,
       busy: false,
+      tailPromise: Promise.resolve(),
     };
     filterWorkspaces.set(device, ws);
+    activeWorkspaces.add(ws);
   }
   return ws;
+}
+
+function serializeWorkspaceOp<T>(ws: FilterWorkspace, fn: () => Promise<T>): Promise<T> {
+  const run = ws.tailPromise.catch(() => undefined).then(fn);
+  ws.tailPromise = run.then(() => undefined, () => undefined);
+  return run;
 }
 
 function encodeFilteredToOutput(
@@ -255,7 +297,7 @@ function encodeFilteredToOutput(
   const sig = quickSourceSignature(data, srcFloats);
   const sameSource = Boolean(
     ws.cachedKey &&
-    ws.cachedKey.buffer === data.buffer &&
+    ws.cachedKey.bufferRef.deref() === data.buffer &&
     ws.cachedKey.byteOffset === data.byteOffset &&
     ws.cachedKey.byteLength === data.byteLength &&
     ws.cachedKey.width === width &&
@@ -280,7 +322,7 @@ function encodeFilteredToOutput(
     padPass.dispatchWorkgroups(Math.ceil(paddedWidth / 16), Math.ceil(paddedHeight / 16));
     padPass.end();
     fft.encodeFFT2D(encoder, ws.cachedSpectrumBuffer, paddedWidth, paddedHeight, false);
-    ws.cachedKey = { buffer: data.buffer, byteOffset: data.byteOffset, byteLength: data.byteLength, width, height, sig };
+    ws.cachedKey = { bufferRef: new WeakRef(data.buffer), byteOffset: data.byteOffset, byteLength: data.byteLength, width, height, sig };
   }
 
   encoder.copyBufferToBuffer(ws.cachedSpectrumBuffer, 0, ws.workComplexBuffer, 0, complexBytes);
@@ -346,9 +388,7 @@ export async function applyFrequencyFilterToSlot(
   const device = engine.getDevice();
   const fft = await requireWebGPUFFT("Frequency filtering");
   const ws = getFilterWorkspace(device);
-  if (ws.busy) return false;
-  ws.busy = true;
-  try {
+  return serializeWorkspaceOp(ws, async () => {
     const { outBuffer } = encodeFilteredToOutput(device, fft, ws, data, width, height, options);
     const outBytes = width * height * 4;
     const dest = device.createBuffer({
@@ -361,9 +401,7 @@ export async function applyFrequencyFilterToSlot(
     engine.adoptBuffer(slotIdx, dest, width, height);
     lastFrequencyFilterBackend = "WebGPU";
     return true;
-  } finally {
-    ws.busy = false;
-  }
+  });
 }
 
 /**
@@ -380,80 +418,28 @@ async function applyFrequencyFilterWebGPUResident(
   const fft = await requireWebGPUFFT("Frequency filtering");
   const ws = getFilterWorkspace(device);
   const outBytes = width * height * 4;
-  if (ws.busy) {
-    // Fallback isolated allocation when called concurrently (e.g. multiple panels simultaneously)
-    const paddedWidth = nextPow2(width);
-    const paddedHeight = nextPow2(height);
-    const complex = new Float32Array(paddedWidth * paddedHeight * 2);
-    for (let row = 0; row < height; row++) {
-      for (let column = 0; column < width; column++) {
-        complex[2 * (row * paddedWidth + column)] = data[row * width + column];
-      }
+  return serializeWorkspaceOp(ws, async () => {
+    if (!ws.readBuffer || ws.readCapacityBytes < outBytes) {
+      ws.readBuffer?.destroy();
+      ws.readCapacityBytes = Math.max(outBytes, 4096);
+      ws.readBuffer = device.createBuffer({ size: ws.readCapacityBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     }
-    const dataBuffer = device.createBuffer({ size: complex.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
-    const paramsBuffer = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const readBuffer = device.createBuffer({ size: complex.byteLength, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const readBuffer = ws.readBuffer;
+    let mapped = false;
     try {
-      device.queue.writeBuffer(dataBuffer, 0, complex);
-      const mode = normalizeFrequencyFilterMode(options.mode);
-      const params = new ArrayBuffer(32);
-      const paramsU32 = new Uint32Array(params);
-      const paramsF32 = new Float32Array(params);
-      paramsU32[0] = paddedWidth; paramsU32[1] = paddedHeight;
-      paramsU32[2] = mode === "lowpass" ? 1 : mode === "highpass" ? 2 : mode === "bandpass" ? 3 : 0;
-      paramsF32[4] = clamp01(Number(options.cutoff), mode === "lowpass" ? 0.25 : 0.08);
-      paramsF32[5] = clamp01(Number(options.center), 0.3);
-      paramsF32[6] = clamp01(Number(options.width), 0.12);
-      paramsF32[7] = Math.max(0.002, clamp01(Number(options.edge), 0.035));
-      device.queue.writeBuffer(paramsBuffer, 0, params);
+      const { outBuffer } = encodeFilteredToOutput(device, fft, ws, data, width, height, options);
       const enc = device.createCommandEncoder();
-      fft.encodeFFT2D(enc, dataBuffer, paddedWidth, paddedHeight, false);
-      const pass = enc.beginComputePass();
-      pass.setPipeline(ws.maskPipeline);
-      pass.setBindGroup(0, device.createBindGroup({
-        layout: ws.maskPipeline.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: { buffer: dataBuffer } }, { binding: 1, resource: { buffer: paramsBuffer } }],
-      }));
-      pass.dispatchWorkgroups(Math.ceil(paddedWidth / 16), Math.ceil(paddedHeight / 16));
-      pass.end();
-      fft.encodeFFT2D(enc, dataBuffer, paddedWidth, paddedHeight, true);
-      enc.copyBufferToBuffer(dataBuffer, 0, readBuffer, 0, complex.byteLength);
+      enc.copyBufferToBuffer(outBuffer, 0, readBuffer, 0, outBytes);
       device.queue.submit([enc.finish()]);
-      await readBuffer.mapAsync(GPUMapMode.READ);
-      const result = new Float32Array(readBuffer.getMappedRange());
-      const output = new Float32Array(width * height);
-      for (let row = 0; row < height; row++) {
-        for (let column = 0; column < width; column++) {
-          output[row * width + column] = result[2 * (row * paddedWidth + column)];
-        }
-      }
-      return output;
+      await readBuffer.mapAsync(GPUMapMode.READ, 0, outBytes);
+      mapped = true;
+      return new Float32Array(readBuffer.getMappedRange(0, outBytes).slice(0));
     } finally {
-      try { readBuffer.unmap(); } catch { /* ignore */ }
-      readBuffer.destroy(); dataBuffer.destroy(); paramsBuffer.destroy();
+      if (mapped) {
+        try { readBuffer.unmap(); } catch { /* ignore */ }
+      }
     }
-  }
-
-  ws.busy = true;
-  if (!ws.readBuffer || ws.readCapacityBytes < outBytes) {
-    ws.readBuffer?.destroy();
-    ws.readCapacityBytes = Math.max(outBytes, 4096);
-    ws.readBuffer = device.createBuffer({ size: ws.readCapacityBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-  }
-  const readBuffer = ws.readBuffer;
-  let mapped = false;
-  try {
-    const { outBuffer } = encodeFilteredToOutput(device, fft, ws, data, width, height, options);
-    const enc = device.createCommandEncoder();
-    enc.copyBufferToBuffer(outBuffer, 0, readBuffer, 0, outBytes);
-    device.queue.submit([enc.finish()]);
-    await readBuffer.mapAsync(GPUMapMode.READ, 0, outBytes);
-    mapped = true;
-    return new Float32Array(readBuffer.getMappedRange(0, outBytes).slice(0));
-  } finally {
-    if (mapped) readBuffer.unmap();
-    ws.busy = false;
-  }
+  });
 }
 
 /**

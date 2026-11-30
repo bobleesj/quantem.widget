@@ -8,8 +8,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { FftDisplayOptions } from "../display/fftDisplay";
 
 const uniformWrites = vi.hoisted(() => [] as Uint8Array[]);
+const textureCreations = vi.hoisted(() => [] as GPUTextureDescriptor[]);
+const textureWrites = vi.hoisted(() => [] as { width: number; height: number; data: Uint8Array }[]);
+const webgpuContextMocks = vi.hoisted(() => [] as { configure: ReturnType<typeof vi.fn>; unconfigure: ReturnType<typeof vi.fn> }[]);
 const gpuDeviceState = vi.hoisted(() => ({
   mockDevice: {
+    limits: undefined as Record<string, number> | undefined,
     lost: new Promise<GPUDeviceLostInfo>(() => {}),
     queue: {
       writeBuffer: (_buf: unknown, _offset: number, data: ArrayBuffer | ArrayBufferView) => {
@@ -18,13 +22,25 @@ const gpuDeviceState = vi.hoisted(() => ({
           : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
         uniformWrites.push(Uint8Array.from(bytes));
       },
-      writeTexture: vi.fn(),
+      writeTexture: vi.fn((_dst: unknown, data: ArrayBuffer | ArrayBufferView, _layout: unknown, size: { width?: number; height?: number }) => {
+        const bytes = data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        textureWrites.push({
+          width: size?.width ?? 0,
+          height: size?.height ?? 0,
+          data: Uint8Array.from(bytes),
+        });
+      }),
       submit: vi.fn(),
-      onSubmittedWorkDone: () => Promise.resolve(),
+      onSubmittedWorkDone: vi.fn(() => Promise.resolve()),
     },
     createSampler: () => ({}),
     createBuffer: () => ({ destroy: vi.fn() }),
-    createTexture: () => ({ createView: () => ({}), destroy: vi.fn() }),
+    createTexture: (desc: GPUTextureDescriptor) => {
+      textureCreations.push(desc);
+      return { createView: () => ({}), destroy: vi.fn() };
+    },
     createBindGroupLayout: () => ({}),
     createShaderModule: () => ({}),
     createPipelineLayout: () => ({}),
@@ -175,6 +191,7 @@ vi.mock("../display/geometry", async (importOriginal) => ({
   findFFTPeakBrowser: peakRefinement.findFFTPeakBrowser,
 }));
 
+const { COLORMAPS } = await import("../display/colormaps");
 const { VOLUME_SHADER, VolumeRenderer, DEFAULT_CAMERA } = await import("./webgpu-volume");
 const { default: show3dslices } = await import("./index");
 
@@ -252,6 +269,12 @@ async function settle() {
 
 beforeEach(() => {
   uniformWrites.length = 0;
+  textureCreations.length = 0;
+  textureWrites.length = 0;
+  webgpuContextMocks.length = 0;
+  gpuDeviceState.mockDevice.limits = undefined;
+  gpuDeviceState.mockDevice.queue.submit.mockClear();
+  gpuDeviceState.mockDevice.queue.onSubmittedWorkDone.mockImplementation(() => Promise.resolve());
   fftEngineInstances.length = 0;
   peakRefinement.findFFTPeakBrowser.mockClear();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -271,10 +294,13 @@ beforeEach(() => {
   });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement, kind: string) {
     if (kind === "webgpu") {
-      return {
+      const ctx = {
         configure: vi.fn(),
+        unconfigure: vi.fn(),
         getCurrentTexture: () => ({ createView: () => ({}) }),
-      } as never;
+      };
+      webgpuContextMocks.push(ctx);
+      return ctx as never;
     }
     return new Proxy({}, {
       get: (target: Record<string, unknown>, prop: string) => prop in target ? target[prop]
@@ -413,4 +439,167 @@ it("keeps GPU FFT resident across zoom/pan/Log/colormap toggles, skips Side on Z
   await settle();
   expect(topFft.readMagnitudeCalls).toBe(1);
   expect(peakRefinement.findFFTPeakBrowser).toHaveBeenCalledTimes(1);
+});
+
+it("encodes flip uniform in VolumeRenderer, clamps alpha & degenerate windows, and uploads un-reversed LUT", async () => {
+  expect(VOLUME_SHADER).toContain("flip: u32");
+  expect(VOLUME_SHADER).toContain("if (u.flip == 1u)");
+  expect(VOLUME_SHADER).toContain("if (u.vmax <= u.vmin)");
+  expect(VOLUME_SHADER).toContain("return 0.5;");
+  expect(VOLUME_SHADER).toContain("min(1.0, intensity * u.opacity * stepSize * 10.0)");
+
+  const canvas = Object.assign(document.createElement("canvas"), { width: 128, height: 128 });
+  Object.defineProperty(canvas, "clientWidth", { configurable: true, value: 128 });
+  Object.defineProperty(canvas, "clientHeight", { configurable: true, value: 128 });
+  const renderer = await VolumeRenderer.create(canvas);
+  renderer.uploadVolume(Float32Array.from({ length: 64 }, (_, i) => i), 4, 4, 4);
+  renderer.uploadColormap(COLORMAPS.plasma);
+
+  const baseParams = {
+    colIndex: 1, rowIndex: 1, sliceIndex: 1,
+    numCols: 4, numRows: 4, numSlices: 4,
+    opacity: 0.8, brightness: 1.0, slicePlaneMask: 0, slicePlaneOpacity: 0.35,
+    vmin: 0.1, vmax: 0.9,
+  };
+  renderer.render({ ...baseParams, flip: false }, DEFAULT_CAMERA, [0, 0, 0], { sliceStretch: 1, orthographic: false });
+  await Promise.resolve();
+  const unflippedU32 = new Uint32Array(
+    uniformWrites[uniformWrites.length - 1].buffer,
+    uniformWrites[uniformWrites.length - 1].byteOffset,
+    uniformWrites[uniformWrites.length - 1].byteLength / 4,
+  );
+  expect(unflippedU32[49]).toBe(0);
+
+  renderer.render({ ...baseParams, flip: true }, DEFAULT_CAMERA, [0, 0, 0], { sliceStretch: 1, orthographic: false });
+  await Promise.resolve();
+  const flippedU32 = new Uint32Array(
+    uniformWrites[uniformWrites.length - 1].buffer,
+    uniformWrites[uniformWrites.length - 1].byteOffset,
+    uniformWrites[uniformWrites.length - 1].byteLength / 4,
+  );
+  expect(flippedU32[49]).toBe(1);
+  renderer.dispose();
+
+  // Mounted widget with flip=true uploads un-reversed LUT and sets uniform flip=1.
+  vi.spyOn(HTMLCanvasElement.prototype, "clientWidth", "get").mockReturnValue(256);
+  vi.spyOn(HTMLCanvasElement.prototype, "clientHeight", "get").mockReturnValue(256);
+  uniformWrites.length = 0;
+  textureWrites.length = 0;
+  const model = new Model();
+  model.values.cmap = "plasma";
+  model.values.flip = true;
+  model.values.show_fft = false;
+  act(() => { cleanup = show3dslices.render({ model, el } as never) as (() => void) | undefined; });
+  await settle();
+  const lutWrite = [...textureWrites].reverse().find(w => w.width === 256 && w.height === 1);
+  expect(lutWrite).toBeDefined();
+  expect(lutWrite!.data[0]).toBe(COLORMAPS.plasma[0]);
+  expect(lutWrite!.data[255 * 4]).toBe(COLORMAPS.plasma[255 * 3]);
+  const lastUniform = uniformWrites[uniformWrites.length - 1];
+  const lastU32 = new Uint32Array(lastUniform.buffer, lastUniform.byteOffset, lastUniform.byteLength / 4);
+  expect(lastU32[49]).toBe(1);
+});
+
+it("guards VolumeRenderer dispose() and maxTextureDimension3D in uploadVolume()", async () => {
+  gpuDeviceState.mockDevice.limits = { maxTextureDimension3D: 8 };
+  const canvas = Object.assign(document.createElement("canvas"), { width: 64, height: 64 });
+  Object.defineProperty(canvas, "clientWidth", { configurable: true, value: 64 });
+  Object.defineProperty(canvas, "clientHeight", { configurable: true, value: 64 });
+  const renderer = await VolumeRenderer.create(canvas);
+  const ctxMock = webgpuContextMocks[0];
+
+  const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const bigVol = new Float32Array(16 * 4 * 4).fill(1);
+  renderer.uploadVolume(bigVol, 16, 4, 4);
+  const lastTex = textureCreations[textureCreations.length - 1];
+  expect(lastTex.size).toEqual([8, 4, 4]);
+  expect(warnSpy).toHaveBeenCalled();
+
+  let resolveWork!: () => void;
+  gpuDeviceState.mockDevice.queue.onSubmittedWorkDone.mockImplementationOnce(
+    () => new Promise<void>(resolve => { resolveWork = resolve; }),
+  );
+  const params = {
+    colIndex: 0, rowIndex: 0, sliceIndex: 0,
+    numCols: 16, numRows: 4, numSlices: 4,
+    opacity: 0.5, brightness: 1, slicePlaneMask: 0, slicePlaneOpacity: 0.25,
+    vmin: 0, vmax: 1,
+  };
+  renderer.render(params, DEFAULT_CAMERA, [0, 0, 0], { sliceStretch: 1, orthographic: false });
+  // Queue a waiting render while inFlight, then dispose before work resolves.
+  renderer.render(params, DEFAULT_CAMERA, [0, 0, 0], { sliceStretch: 1, orthographic: false });
+  const submitsBeforeDispose = gpuDeviceState.mockDevice.queue.submit.mock.calls.length;
+  renderer.dispose();
+  expect(ctxMock.unconfigure).toHaveBeenCalledTimes(1);
+
+  resolveWork();
+  await settle();
+  renderer.render(params, DEFAULT_CAMERA, [0, 0, 0], { sliceStretch: 1, orthographic: false });
+  renderer.uploadVolume(bigVol, 16, 4, 4);
+  renderer.uploadColormap(COLORMAPS.inferno);
+  expect(gpuDeviceState.mockDevice.queue.submit.mock.calls.length).toBe(submitsBeforeDispose);
+});
+
+it("clears fftClickInfo on slice/oblique/panel change, resets fftGpuActive on panel switch, and commits fftPanDrag on mouseleave", async () => {
+  const twoPanels = new Float32Array(2 * NUM_SLICES * NUM_ROWS * NUM_COLS);
+  twoPanels.set(leaningVolume(1));
+  twoPanels.set(leaningVolume(-1), NUM_SLICES * NUM_ROWS * NUM_COLS);
+  const model = new Model();
+  model.values.volume_bytes = new DataView(twoPanels.buffer);
+  model.values.panel_count = 2;
+  model.values.panel_shifts_px_per_slice = [{ row: 0, col: -1 }, { row: 0, col: 1 }];
+  act(() => { cleanup = show3dslices.render({ model, el } as never) as (() => void) | undefined; });
+  await settle();
+
+  const fftCanvas0 = el.querySelector<HTMLCanvasElement>('canvas[data-quantem-scientific-output="show3dslices-fft-0"]')!;
+  const fftCanvas1 = el.querySelector<HTMLCanvasElement>('canvas[data-quantem-scientific-output="show3dslices-fft-1"]')!;
+
+  // Click Top FFT to display fftClickInfo, then change slice_index -> clears.
+  act(() => {
+    fftCanvas0.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, buttons: 1, clientX: 120, clientY: 120 }));
+    fftCanvas0.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, buttons: 0, clientX: 120, clientY: 120 }));
+  });
+  await settle();
+  expect(el.textContent).toContain("dist=");
+
+  act(() => model.set("slice_index", 1));
+  await settle();
+  expect(el.textContent).not.toContain("dist=");
+
+  // Click Side FFT (480x4 canvas) to display fftClickInfo, then change oblique_angle -> clears.
+  act(() => {
+    fftCanvas1.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, buttons: 1, clientX: 120, clientY: 1 }));
+    fftCanvas1.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, buttons: 0, clientX: 120, clientY: 1 }));
+  });
+  await settle();
+  expect(el.textContent).toContain("dist=");
+
+  act(() => model.set("oblique_angle", 45));
+  await settle();
+  expect(el.textContent).not.toContain("dist=");
+
+  // Click Top FFT, then switch active_panel -> clears and recomputes GPU FFT for panel 1.
+  act(() => {
+    fftCanvas0.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, buttons: 1, clientX: 120, clientY: 120 }));
+    fftCanvas0.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, buttons: 0, clientX: 120, clientY: 120 }));
+  });
+  await settle();
+  expect(el.textContent).toContain("dist=");
+  const prevTopComputes = fftEngineInstances[0].computeCalls.length;
+  act(() => model.set("active_panel", 1));
+  await settle();
+  expect(el.textContent).not.toContain("dist=");
+  expect(fftEngineInstances[0].computeCalls.length).toBeGreaterThan(prevTopComputes);
+
+  // Pan FFT and leave canvas -> commits pan to view_state.fft_zooms.
+  const fftBox0 = fftCanvas0.parentElement!;
+  act(() => {
+    fftCanvas0.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, buttons: 1, clientX: 50, clientY: 50 }));
+    fftCanvas0.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, button: 0, buttons: 1, clientX: 80, clientY: 70 }));
+    fftBox0.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
+  });
+  await settle();
+  const viewState = model.get("view_state") as { fft_zooms?: { panX: number; panY: number }[] };
+  expect(viewState.fft_zooms?.[0].panX).toBeGreaterThan(0);
+  expect(viewState.fft_zooms?.[0].panY).toBeGreaterThan(0);
 });

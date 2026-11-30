@@ -481,6 +481,67 @@ const container = {
 
 const RESIZE_HIT_AREA_PX = 10;
 
+function normalizeQuarterTurns(rotation: number): number {
+  return (((Math.round(rotation || 0) % 4) + 4) % 4) | 0;
+}
+
+/**
+ * Unrotated draw box `(dw, dh)` and pixel scales inside a panel slot `(slotW, slotH)`
+ * so 90°/270° rotations on non-square panels keep their true aspect without clipping.
+ */
+function panelTransformMetrics(
+  slotW: number,
+  slotH: number,
+  srcW: number,
+  srcH: number,
+  quarterTurns: number,
+): { dw: number; dh: number; scaleX: number; scaleY: number; scale: number } {
+  const safeW = Math.max(1, srcW);
+  const safeH = Math.max(1, srcH);
+  if (quarterTurns === 0) {
+    const scaleX = slotW / safeW;
+    const scaleY = slotH / safeH;
+    return { dw: slotW, dh: slotH, scaleX, scaleY, scale: Math.min(scaleX, scaleY) };
+  }
+  const rotSwap = (quarterTurns % 2) !== 0;
+  const visSrcW = rotSwap ? safeH : safeW;
+  const visSrcH = rotSwap ? safeW : safeH;
+  const scale = Math.min(slotW / visSrcW, slotH / visSrcH);
+  return { dw: safeW * scale, dh: safeH * scale, scaleX: scale, scaleY: scale, scale };
+}
+
+/**
+ * Apply slot pan/zoom, flips (around slot bounds), and rotation (around slot center)
+ * to a 2D canvas context so images and overlays share one exact coordinate frame.
+ */
+function applyPanelCanvasTransform(
+  ctx: CanvasRenderingContext2D,
+  slotX: number,
+  slotY: number,
+  slotW: number,
+  slotH: number,
+  zoom: number,
+  panX: number,
+  panY: number,
+  dw: number,
+  dh: number,
+  flipCols: boolean,
+  flipRows: boolean,
+  quarterTurns: number,
+): void {
+  ctx.translate(slotX + panX, slotY + panY);
+  ctx.scale(zoom, zoom);
+  if (flipCols || flipRows) {
+    ctx.translate(flipCols ? slotW : 0, flipRows ? slotH : 0);
+    ctx.scale(flipCols ? -1 : 1, flipRows ? -1 : 1);
+  }
+  if (quarterTurns !== 0) {
+    ctx.translate(slotW / 2, slotH / 2);
+    ctx.rotate((quarterTurns * Math.PI) / 2);
+    ctx.translate(-dw / 2, -dh / 2);
+  }
+}
+
 /** 0xRRGGBB integer from "#rgb" or "#rrggbb"; the WebGPU grid shader takes the gap color packed. */
 function packedRgbFromHex(color: string): number {
   const raw = (color.startsWith("#") ? color.slice(1) : color).trim();
@@ -3211,8 +3272,10 @@ function Show3D() {
     return shifted;
   }, [frameSeq, height, nSlices, subpixelAlignEnabled, subpixelAlignVersion, width]);
 
+  const lastGpuDurableCaptureRef = React.useRef<(() => Promise<ImageBitmap | null>) | null>(null);
   const setGpuDisplayVisible = React.useCallback((visible: boolean) => {
     gpuDisplayVisibleRef.current = visible;
+    if (!visible) lastGpuDurableCaptureRef.current = null;
     const gpuCanvas = gpuCanvasRef.current;
     const canvas = canvasRef.current;
     setGpuDisplayVisibleState(visible);
@@ -4275,7 +4338,8 @@ function Show3D() {
   const getImageHitRadius = (panelIdx: number) => {
     const geom = getPanelGeometry(panelIdx);
     if (!geom) return RESIZE_HIT_AREA_PX / Math.max(1e-6, displayScale * firstPanelZoom);
-    const scale = Math.max(1e-6, Math.min(geom.scaleX, geom.scaleY) * geom.state.zoom);
+    const metrics = panelTransformMetrics(geom.slotW, geom.slotH, sourcePanelWidth, sourcePanelHeight, normalizeQuarterTurns(imageRotation));
+    const scale = Math.max(1e-6, metrics.scale * geom.state.zoom);
     return RESIZE_HIT_AREA_PX / scale;
   };
   const canvasPointFromEvent = (e: React.MouseEvent): { x: number; y: number } | null => {
@@ -4361,7 +4425,7 @@ function Show3D() {
     visiblePanelIndices,
     zoom: firstPanelZoom, panX: firstPanelPanX, panY: firstPanelPanY, playbackPath,
     profileActive, profilePoints, profileWidth, profileColOffset: profileSampleColOffset,
-    traitVmin, traitVmax, smooth, imageRotation, showStats,
+    traitVmin, traitVmax, smooth, imageRotation, flipRows: Boolean(flipRows), flipCols: Boolean(flipCols), showStats,
     diffMode, avgWindow,
   });
   React.useEffect(() => {
@@ -4387,7 +4451,7 @@ function Show3D() {
       visiblePanelIndices,
       zoom: firstPanelZoom, panX: firstPanelPanX, panY: firstPanelPanY, playbackPath,
       profileActive, profilePoints, profileWidth, profileColOffset: profileSampleColOffset,
-      traitVmin, traitVmax, smooth, imageRotation, showStats,
+      traitVmin, traitVmax, smooth, imageRotation, flipRows: Boolean(flipRows), flipCols: Boolean(flipCols), showStats,
       diffMode, avgWindow,
     };
   }, [playbackFps, reverse, boomerang, loop, loopStart, effectiveLoopEnd,
@@ -4397,7 +4461,7 @@ function Show3D() {
     autoVmins, autoVmaxs, linkContrast, linkedState, linkPanels, panelStates, vminPerPanel, vmaxPerPanel, visiblePanelIndices,
     firstPanelZoom, firstPanelPanX, firstPanelPanY, playbackPath,
     profileActive, profilePoints, profileWidth, profileSampleColOffset,
-    traitVmin, traitVmax, smooth, imageRotation, showStats, diffMode, avgWindow]);
+    traitVmin, traitVmax, smooth, imageRotation, flipRows, flipCols, showStats, diffMode, avgWindow]);
 
   const changeLogScale = React.useCallback((nextLogScale: boolean) => {
     if (nextLogScale === logScale) return;
@@ -4961,30 +5025,30 @@ function Show3D() {
       },
     );
     if (!rendered) return false;
+    const durableCapture = () => engine.renderCombinedPanelRegionsToImageBitmapAsync(
+      slotIdx,
+      ranges,
+      renderLogScale,
+      {
+        width: settings.canvasW,
+        height: settings.canvasH,
+        panelCount,
+        cols,
+        rows,
+        gap,
+        bgRgb: packedRgbFromHex(interPanelGapColor),
+        sourcePanelWidth,
+        transforms,
+        sourcePanelIndices: panels,
+        panelLuts,
+        smooth: settings.smooth,
+      },
+    );
+    lastGpuDurableCaptureRef.current = durableCapture;
     setGpuDisplayVisible(true);
     // Like the single-panel path, a live gesture draws once per input and the release keeps the copy.
     if (!playing && !sliderScrubbingRef.current && !previewGestureRef.current) {
-      retainGpuDisplayFrame(
-        engine.renderCombinedPanelRegionsToImageBitmapAsync(
-          slotIdx,
-          ranges,
-          renderLogScale,
-          {
-            width: settings.canvasW,
-            height: settings.canvasH,
-            panelCount,
-            cols,
-            rows,
-            gap,
-            bgRgb: packedRgbFromHex(interPanelGapColor),
-            sourcePanelWidth,
-            transforms,
-            sourcePanelIndices: panels,
-            panelLuts,
-            smooth: settings.smooth,
-          },
-        ),
-      );
+      retainGpuDisplayFrame(durableCapture());
     }
     playbackIdxRef.current = normalized;
     if (updateDisplayState) setDisplaySliceIdx(normalized);
@@ -5044,9 +5108,11 @@ function Show3D() {
       smooth: settings.smooth,
     };
     if (!engine.renderRgbPanelRegionsDirectToCanvas(slotIdx, gpuCtx, opts)) return false;
+    const durableCapture = () => engine.renderRgbPanelRegionsToImageBitmapAsync(slotIdx, opts);
+    lastGpuDurableCaptureRef.current = durableCapture;
     setGpuDisplayVisible(true);
     noteRgbDrawPath("WebGPU");
-    if (!playing) retainGpuDisplayFrame(engine.renderRgbPanelRegionsToImageBitmapAsync(slotIdx, opts));
+    if (!playing) retainGpuDisplayFrame(durableCapture());
     playbackIdxRef.current = normalized;
     if (updateDisplayState) setDisplaySliceIdx(normalized);
     return true;
@@ -5175,11 +5241,13 @@ function Show3D() {
       gridOpts,
     );
     if (!rendered) return false;
+    const durableCapture = () => engine.renderSharedGridToImageBitmapAsync(renderSlotIdx, { vmin, vmax }, settings.logScale, gridOpts);
+    lastGpuDurableCaptureRef.current = durableCapture;
     setGpuDisplayVisible(true);
     // The retained 2D copy is a second GPU render plus a readback. A live slider gesture skips it
     // (one draw per input); the gesture's release repaints once with the copy.
     if (!playing && !sliderScrubbingRef.current && !previewGestureRef.current) {
-      retainGpuDisplayFrame(engine.renderSharedGridToImageBitmapAsync(renderSlotIdx, { vmin, vmax }, settings.logScale, gridOpts));
+      retainGpuDisplayFrame(durableCapture());
     }
     playbackIdxRef.current = normalized;
     if (updateDisplayState) setDisplaySliceIdx(normalized);
@@ -5194,7 +5262,7 @@ function Show3D() {
     const win = normalizedAverageWindow(settings.avgWindow);
     if (
       win <= 1 || settings.diffMode !== "off" ||
-      browserFilterOnRef.current || frequencyFilterIsActive || subpixelAlignEnabled ||
+      browserFilterOnRef.current || frequencyFilterIsActiveRef.current || subpixelAlignEnabledRef.current ||
       settings.imageRotation % 4 !== 0
     ) return false;
     const engine = gpuCmapRef.current;
@@ -5457,7 +5525,7 @@ function Show3D() {
       const transformActive = requiresClientFrameTransform({
         diffMode: settings.diffMode,
         avgWindow: settings.avgWindow,
-      }) || browserFilterOnRef.current || frequencyFilterIsActive;
+      }) || browserFilterOnRef.current || frequencyFilterIsActiveRef.current || subpixelAlignEnabledRef.current;
       let frame: Float32Array | null = null;
       // The GPU-cache fast paths (renderGpuCachedSliceDirect and the resident average) draw only
       // unrotated views. A rotated view skips them, so the frame is fetched and drawMain rotates it;
@@ -5531,9 +5599,7 @@ function Show3D() {
         setGpuDisplayVisible(false);
         maybeTickPlaybackFft();
         if (showLensRef.current && lensPosRef.current) drawLensDirectRef.current?.(next);
-        maybeTickPlaybackFft();
-      if (showLensRef.current && lensPosRef.current) drawLensDirectRef.current?.(next);
-      if (tickNow - lastUIUpdate > uiUpdateIntervalMs) {
+        if (tickNow - lastUIUpdate > uiUpdateIntervalMs) {
           lastUIUpdate = tickNow;
           setDisplaySliceIdx(next);
           setPlaybackUiSliceIdx(next);
@@ -5548,9 +5614,7 @@ function Show3D() {
       if (gpuCachedFrameReady || gpuResidentTransformReady) {
         maybeTickPlaybackFft();
         if (showLensRef.current && lensPosRef.current) drawLensDirectRef.current?.(next);
-        maybeTickPlaybackFft();
-      if (showLensRef.current && lensPosRef.current) drawLensDirectRef.current?.(next);
-      if (tickNow - lastUIUpdate > uiUpdateIntervalMs) {
+        if (tickNow - lastUIUpdate > uiUpdateIntervalMs) {
           lastUIUpdate = tickNow;
           setDisplaySliceIdx(next);
           setPlaybackUiSliceIdx(next);
@@ -5767,24 +5831,31 @@ function Show3D() {
         if (canvas && !drewDisplayDirect) {
           const ctx = canvas.getContext("2d");
           if (ctx) {
+            setGpuDisplayVisible(false);
             if ((nPanels || 1) > 1) {
               drawMain(ctx, mainOffscreenRef.current);
             } else {
               ctx.imageSmoothingEnabled = settings.smooth;
               ctx.clearRect(0, 0, settings.canvasW, settings.canvasH);
+              const quarterTurns = normalizeQuarterTurns(settings.imageRotation);
+              const metrics = panelTransformMetrics(settings.canvasW, settings.canvasH, settings.width, settings.height, quarterTurns);
               ctx.save();
-              ctx.translate(settings.panX, settings.panY);
-              ctx.scale(settings.zoom, settings.zoom);
-              const dw = settings.width * settings.displayScale, dh = settings.height * settings.displayScale;
-              if (settings.imageRotation % 4 !== 0) {
-                const cx = settings.canvasW / 2 / settings.zoom, cy = settings.canvasH / 2 / settings.zoom;
-                ctx.translate(cx, cy);
-                ctx.rotate((settings.imageRotation * Math.PI) / 2);
-                ctx.translate(-dw / 2, -dh / 2);
-                ctx.drawImage(mainOffscreenRef.current, 0, 0, dw, dh);
-              } else {
-                ctx.drawImage(mainOffscreenRef.current, 0, 0, dw, dh);
-              }
+              applyPanelCanvasTransform(
+                ctx,
+                0,
+                0,
+                settings.canvasW,
+                settings.canvasH,
+                settings.zoom,
+                settings.panX,
+                settings.panY,
+                metrics.dw,
+                metrics.dh,
+                settings.flipCols,
+                settings.flipRows,
+                quarterTurns,
+              );
+              ctx.drawImage(mainOffscreenRef.current, 0, 0, metrics.dw, metrics.dh);
               ctx.restore();
             }
           }
@@ -6109,7 +6180,9 @@ function Show3D() {
       imageRotation % 4 === 0 &&
       !playing &&
       !isRgb &&
-      compareMode === "off"
+      compareMode === "off" &&
+      !frameTransformActive() &&
+      !(browserFilterKnobsOn || frequencyFilterIsActive)
     ) {
       try {
         if (renderCurrentPanelTransformDirect()) {
@@ -6279,6 +6352,10 @@ function Show3D() {
       gpuCmapReadyRef.current &&
       gpuFrameCacheUploadedRef.current.has(displaySliceIdx) &&
       imageRotation % 4 === 0 &&
+      !flipRows &&
+      !flipCols &&
+      compareMode === "off" &&
+      !frameTransformActive() &&
       hiddenPanelSet.size === 0 &&
       (
         linkedState.zoom === 1 &&
@@ -6288,6 +6365,8 @@ function Show3D() {
     const preserveActiveGpuTransform =
       gpuDisplayVisibleRef.current === true &&
       imageRotation % 4 === 0 &&
+      !flipRows &&
+      !flipCols &&
       !frameTransformActive() &&
       viewportTransformActive();
     if (!keepDirectGpuVisible && !options.preserveGpuDisplay && !preserveActiveGpuTransform) {
@@ -6321,26 +6400,31 @@ function Show3D() {
       // scrubbing past real data.
       const realN = panelRealFrames && panelRealFrames[i];
       const pastEnd = !!(realN && drawSliceIdx >= realN);
+      const quarterTurns = normalizeQuarterTurns(imageRotation);
+      const w = outPanelW, h = outPanelH;
+      const metrics = panelTransformMetrics(w, h, srcPanelW, srcH, quarterTurns);
       ctx.save();
       ctx.beginPath();
       ctx.rect(slotX, slotY, outPanelW, outPanelH);
       ctx.clip();
-      ctx.translate(slotX + panelState.panX, slotY + panelState.panY);
-      ctx.scale(panelState.zoom, panelState.zoom);
-      const w = outPanelW, h = outPanelH;
-      if (flipCols || flipRows) {
-        ctx.translate(flipCols ? w : 0, flipRows ? h : 0);
-        ctx.scale(flipCols ? -1 : 1, flipRows ? -1 : 1);
-      }
-      if (imageRotation % 4 !== 0) {
-        const cx = w / 2 / panelState.zoom, cy = h / 2 / panelState.zoom;
-        ctx.translate(cx, cy);
-        ctx.rotate((imageRotation * Math.PI) / 2);
-        ctx.translate(-w / 2, -h / 2);
-      }
+      applyPanelCanvasTransform(
+        ctx,
+        slotX,
+        slotY,
+        w,
+        h,
+        panelState.zoom,
+        panelState.panX,
+        panelState.panY,
+        metrics.dw,
+        metrics.dh,
+        Boolean(flipCols),
+        Boolean(flipRows),
+        quarterTurns,
+      );
       if (pastEnd) ctx.filter = "blur(4px)";
       const srcX = sharedPanelSource ? 0 : i * srcPanelW;
-      ctx.drawImage(offscreen as CanvasImageSource, srcX, 0, srcPanelW, srcH, 0, 0, w, h);
+      ctx.drawImage(offscreen as CanvasImageSource, srcX, 0, srcPanelW, srcH, 0, 0, metrics.dw, metrics.dh);
       ctx.restore();
     }
   };
@@ -6820,102 +6904,152 @@ function Show3D() {
     if (!ctx) return;
     const activeProfilePoints = liveProfilePointsRef.current ?? profilePoints;
     const activeProfileWidth = liveProfileWidthRef.current ?? profileWidth;
+    const quarterTurns = normalizeQuarterTurns(imageRotation);
+    const hasFlipCols = Boolean(flipCols);
+    const hasFlipRows = Boolean(flipRows);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, canvasW, canvasH);
-    // Match the main image's rotation so ROIs / profile sit on the right pixels.
-    // Image draw applies `translate(panX,panY) → scale(zoom) → rotate(around cx)`,
-    // so the rotation pivot in screen pixels is (canvasW/2+panX, canvasH/2+panY).
-    // The overlay uses the same screen-space pivot, pan included, so ROIs stay on their pixels
-    // when the view is panned and rotated.
-    if (imageRotation % 4 !== 0) {
-      const cx = canvasW / 2 + firstPanelPanX;
-      const cy = canvasH / 2 + firstPanelPanY;
-      ctx.translate(cx, cy);
-      ctx.rotate((imageRotation * Math.PI) / 2);
-      ctx.translate(-cx, -cy);
-    }
+
     for (const panel of visiblePanelIndices) {
       const overlaySpecs = panelOverlays?.[panel] || [];
       if (!overlaySpecs.length) continue;
       const geom = getPanelGeometry(panel);
       if (!geom) continue;
+      const metrics = panelTransformMetrics(geom.slotW, geom.slotH, sourcePanelWidth, sourcePanelHeight, quarterTurns);
       ctx.save();
       ctx.beginPath();
       ctx.rect(geom.slotX, geom.slotY, geom.slotW, geom.slotH);
       ctx.clip();
-      const toScreenX = (col: number) => geom.slotX + geom.state.panX + col * geom.scaleX * geom.state.zoom;
-      const toScreenY = (row: number) => geom.slotY + geom.state.panY + row * geom.scaleY * geom.state.zoom;
-      drawPanelOverlays(ctx, overlaySpecs, toScreenX, toScreenY, sourcePanelWidth, sourcePanelHeight);
+      applyPanelCanvasTransform(
+        ctx,
+        geom.slotX,
+        geom.slotY,
+        geom.slotW,
+        geom.slotH,
+        geom.state.zoom,
+        geom.state.panX,
+        geom.state.panY,
+        metrics.dw,
+        metrics.dh,
+        hasFlipCols,
+        hasFlipRows,
+        quarterTurns,
+      );
+      const toPanelX = (col: number) => col * metrics.scaleX;
+      const toPanelY = (row: number) => row * metrics.scaleY;
+      drawPanelOverlays(ctx, overlaySpecs, toPanelX, toPanelY, sourcePanelWidth, sourcePanelHeight);
       if (overlaySelection?.panel === panel) {
-        drawPanelOverlaySelection(ctx, overlaySpecs[overlaySelection.overlay], toScreenX, toScreenY, sourcePanelWidth, sourcePanelHeight);
+        drawPanelOverlaySelection(ctx, overlaySpecs[overlaySelection.overlay], toPanelX, toPanelY, sourcePanelWidth, sourcePanelHeight);
       }
       ctx.restore();
     }
 
-    if (effectiveRoiActive && roiItems.length > 0) {
+    const roiGeom = getPanelGeometry(visiblePanelIndices[0] ?? 0);
+    if (effectiveRoiActive && roiItems.length > 0 && roiGeom) {
+      const metrics = panelTransformMetrics(roiGeom.slotW, roiGeom.slotH, sourcePanelWidth, sourcePanelHeight, quarterTurns);
+      const roiZoom = Math.max(1e-6, roiGeom.state.zoom);
       const highlightedRois = roiItems.filter(roiItem => roiItem.highlight);
       if (highlightedRois.length > 0) {
         ctx.save();
+        ctx.beginPath();
+        ctx.rect(roiGeom.slotX, roiGeom.slotY, roiGeom.slotW, roiGeom.slotH);
+        ctx.clip();
         ctx.fillStyle = "rgba(0,0,0,0.6)";
-        ctx.fillRect(0, 0, canvasW, canvasH);
+        ctx.fillRect(roiGeom.slotX, roiGeom.slotY, roiGeom.slotW, roiGeom.slotH);
+        applyPanelCanvasTransform(
+          ctx,
+          roiGeom.slotX,
+          roiGeom.slotY,
+          roiGeom.slotW,
+          roiGeom.slotH,
+          roiGeom.state.zoom,
+          roiGeom.state.panX,
+          roiGeom.state.panY,
+          metrics.dw,
+          metrics.dh,
+          hasFlipCols,
+          hasFlipRows,
+          quarterTurns,
+        );
         ctx.globalCompositeOperation = "destination-out";
         for (const roi of highlightedRois) {
-          const screenX = roi.col * displayScale * firstPanelZoom + firstPanelPanX;
-          const screenY = roi.row * displayScale * firstPanelZoom + firstPanelPanY;
-          const screenRadius = roi.radius * displayScale * firstPanelZoom;
+          const px = roi.col * metrics.scaleX;
+          const py = roi.row * metrics.scaleY;
+          const pRadius = roi.radius * metrics.scale;
           const shape = roi.shape || "circle";
           ctx.fillStyle = "rgba(0,0,0,1)";
           if (shape === "circle") {
-            ctx.beginPath(); ctx.arc(screenX, screenY, screenRadius, 0, Math.PI * 2); ctx.fill();
+            ctx.beginPath(); ctx.arc(px, py, pRadius, 0, Math.PI * 2); ctx.fill();
           } else if (shape === "square") {
-            ctx.fillRect(screenX - screenRadius, screenY - screenRadius, screenRadius * 2, screenRadius * 2);
+            ctx.fillRect(px - pRadius, py - pRadius, pRadius * 2, pRadius * 2);
           } else if (shape === "rectangle") {
-            const screenWidth = roi.width * displayScale * firstPanelZoom;
-            const screenHeight = roi.height * displayScale * firstPanelZoom;
-            ctx.fillRect(screenX - screenWidth / 2, screenY - screenHeight / 2, screenWidth, screenHeight);
+            const pWidth = roi.width * metrics.scaleX;
+            const pHeight = roi.height * metrics.scaleY;
+            ctx.fillRect(px - pWidth / 2, py - pHeight / 2, pWidth, pHeight);
           } else if (shape === "annular") {
-            ctx.beginPath(); ctx.arc(screenX, screenY, screenRadius, 0, Math.PI * 2); ctx.fill();
+            ctx.beginPath(); ctx.arc(px, py, pRadius, 0, Math.PI * 2); ctx.fill();
             ctx.globalCompositeOperation = "source-over";
             ctx.fillStyle = "rgba(0,0,0,0.6)";
-            const screenRadiusInner = roi.radius_inner * displayScale * firstPanelZoom;
-            ctx.beginPath(); ctx.arc(screenX, screenY, screenRadiusInner, 0, Math.PI * 2); ctx.fill();
+            const pRadiusInner = roi.radius_inner * metrics.scale;
+            ctx.beginPath(); ctx.arc(px, py, pRadiusInner, 0, Math.PI * 2); ctx.fill();
             ctx.globalCompositeOperation = "destination-out";
           }
         }
         ctx.restore();
       }
 
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(roiGeom.slotX, roiGeom.slotY, roiGeom.slotW, roiGeom.slotH);
+      ctx.clip();
+      applyPanelCanvasTransform(
+        ctx,
+        roiGeom.slotX,
+        roiGeom.slotY,
+        roiGeom.slotW,
+        roiGeom.slotH,
+        roiGeom.state.zoom,
+        roiGeom.state.panX,
+        roiGeom.state.panY,
+        metrics.dw,
+        metrics.dh,
+        hasFlipCols,
+        hasFlipRows,
+        quarterTurns,
+      );
       for (let roiIdx = 0; roiIdx < roiItems.length; roiIdx++) {
         const roi = roiItems[roiIdx];
         const isSelected = roiIdx === roiSelectedIdx;
-        const screenX = roi.col * displayScale * firstPanelZoom + firstPanelPanX;
-        const screenY = roi.row * displayScale * firstPanelZoom + firstPanelPanY;
-        const screenRadius = roi.radius * displayScale * firstPanelZoom;
-        const screenWidth = roi.width * displayScale * firstPanelZoom;
-        const screenHeight = roi.height * displayScale * firstPanelZoom;
-        const screenRadiusInner = roi.radius_inner * displayScale * firstPanelZoom;
+        const px = roi.col * metrics.scaleX;
+        const py = roi.row * metrics.scaleY;
+        const pRadius = roi.radius * metrics.scale;
+        const pWidth = roi.width * metrics.scaleX;
+        const pHeight = roi.height * metrics.scaleY;
+        const pRadiusInner = roi.radius_inner * metrics.scale;
         const shape = (roi.shape || "circle") as "circle" | "square" | "rectangle" | "annular";
-        ctx.lineWidth = roi.line_width || 2;
+        ctx.lineWidth = (roi.line_width || 2) / roiZoom;
         const color = roi.color || ROI_COLORS[roiIdx % ROI_COLORS.length];
-        drawROI(ctx, screenX, screenY, shape, screenRadius, screenWidth, screenHeight, color, color, isSelected && isDraggingROI, screenRadiusInner);
+        drawROI(ctx, px, py, shape, pRadius, pWidth, pHeight, color, color, isSelected && isDraggingROI, pRadiusInner);
         if (isSelected) {
-          ctx.setLineDash([4, 3]);
+          const pad = 3 / roiZoom;
+          ctx.setLineDash([4 / roiZoom, 3 / roiZoom]);
           ctx.strokeStyle = "#fff";
-          ctx.lineWidth = 1;
+          ctx.lineWidth = 1 / roiZoom;
           if (shape === "circle" || shape === "annular") {
-            ctx.beginPath(); ctx.arc(screenX, screenY, screenRadius + 3, 0, Math.PI * 2); ctx.stroke();
+            ctx.beginPath(); ctx.arc(px, py, pRadius + pad, 0, Math.PI * 2); ctx.stroke();
           } else if (shape === "square") {
-            ctx.strokeRect(screenX - screenRadius - 3, screenY - screenRadius - 3, (screenRadius + 3) * 2, (screenRadius + 3) * 2);
+            ctx.strokeRect(px - pRadius - pad, py - pRadius - pad, (pRadius + pad) * 2, (pRadius + pad) * 2);
           } else if (shape === "rectangle") {
-            ctx.strokeRect(screenX - screenWidth / 2 - 3, screenY - screenHeight / 2 - 3, screenWidth + 6, screenHeight + 6);
+            ctx.strokeRect(px - pWidth / 2 - pad, py - pHeight / 2 - pad, pWidth + pad * 2, pHeight + pad * 2);
           }
           ctx.setLineDash([]);
         }
       }
+      ctx.restore();
     }
 
-    // Line profile & column-snap overlay. Use the same slot, clip, zoom, pan, and rotation
-    // transform as drawMain so profiles and detected column dots stay attached to their panel.
+    // Line profile & column-snap overlay. Use the exact same slot, clip, zoom, pan, flip,
+    // and rotation transform as drawMain so profiles and detected column dots stay attached to their panel.
     const showColumnOverlay = columnSnapEnabled && (columnSnapShowDots || hoveredSnapColIdxRef.current !== null) && detectedColumnsRef.current.length > 0;
     if (profileActive && (activeProfilePoints.length > 0 || showColumnOverlay)) {
       const ownerPanel = singlePanelPageProfile
@@ -6923,11 +7057,12 @@ function Show3D() {
         : Math.max(0, Math.min(totalPanelCount - 1, profilePanelIdx));
       const geom = getPanelGeometry(ownerPanel);
       if (geom) {
+        const metrics = panelTransformMetrics(geom.slotW, geom.slotH, sourcePanelWidth, sourcePanelHeight, quarterTurns);
         const profileLocalCol = (col: number) => singlePanelPageProfile
           ? col
           : panelLocalCol(col, ownerPanel);
-        const toPanelX = (col: number) => profileLocalCol(col) * geom.scaleX;
-        const toPanelY = (row: number) => row * geom.scaleY;
+        const toPanelX = (col: number) => profileLocalCol(col) * metrics.scaleX;
+        const toPanelY = (row: number) => row * metrics.scaleY;
         const inverseZoom = 1 / Math.max(1, geom.state.zoom);
         const markerR = 8 * inverseZoom;
         const profileColor = "#00e5ff";
@@ -6941,25 +7076,36 @@ function Show3D() {
           ctx.beginPath();
           ctx.arc(x, y, markerR, 0, Math.PI * 2);
           ctx.fill();
+          ctx.save();
+          ctx.translate(x, y);
+          if (quarterTurns !== 0) ctx.rotate((-quarterTurns * Math.PI) / 2);
+          if (hasFlipCols || hasFlipRows) ctx.scale(hasFlipCols ? -1 : 1, hasFlipRows ? -1 : 1);
           ctx.fillStyle = "#001018";
           ctx.font = `700 ${10 * inverseZoom}px ${UI_FONT}`;
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
-          ctx.fillText(label, x, y + 0.5 * inverseZoom);
+          ctx.fillText(label, 0, 0.5 * inverseZoom);
+          ctx.restore();
         };
         ctx.save();
         ctx.beginPath();
         ctx.rect(geom.slotX, geom.slotY, geom.slotW, geom.slotH);
         ctx.clip();
-        ctx.translate(geom.slotX + geom.state.panX, geom.slotY + geom.state.panY);
-        ctx.scale(geom.state.zoom, geom.state.zoom);
-        if (imageRotation % 4 !== 0) {
-          const cx = geom.slotW / 2 / geom.state.zoom;
-          const cy = geom.slotH / 2 / geom.state.zoom;
-          ctx.translate(cx, cy);
-          ctx.rotate((imageRotation * Math.PI) / 2);
-          ctx.translate(-geom.slotW / 2, -geom.slotH / 2);
-        }
+        applyPanelCanvasTransform(
+          ctx,
+          geom.slotX,
+          geom.slotY,
+          geom.slotW,
+          geom.slotH,
+          geom.state.zoom,
+          geom.state.panX,
+          geom.state.panY,
+          metrics.dw,
+          metrics.dh,
+          hasFlipCols,
+          hasFlipRows,
+          quarterTurns,
+        );
 
         if (showColumnOverlay) {
           const colsList = detectedColumnsRef.current;
@@ -7052,7 +7198,7 @@ function Show3D() {
         ctx.restore();
       }
     }
-  }, [activePageStart, effectiveRoiActive, roiItems, roiSelectedIdx, isDraggingROI, canvasW, canvasH, displayScale, firstPanelZoom, firstPanelPanX, firstPanelPanY, themeColors, profileActive, profilePoints, profileWidth, profilePanelIdx, nPanels, panelTitles, imageRotation, width, height, panelStates, linkedState, linkPanels, panelGapPx, sourcePanelWidth, sourcePanelHeight, sharedPanelSource, singlePanelPageProfile, totalPanelCount, canvasRepaintSignal, panelOverlays, overlaySelection, visiblePanelIndices, dpr, columnSnapEnabled, columnSnapShowDots, detectedColumns]);
+  }, [activePageStart, effectiveRoiActive, roiItems, roiSelectedIdx, isDraggingROI, canvasW, canvasH, displayScale, firstPanelZoom, firstPanelPanX, firstPanelPanY, themeColors, profileActive, profilePoints, profileWidth, profilePanelIdx, nPanels, panelTitles, imageRotation, flipRows, flipCols, width, height, panelStates, linkedState, linkPanels, panelGapPx, sourcePanelWidth, sourcePanelHeight, sharedPanelSource, singlePanelPageProfile, totalPanelCount, canvasRepaintSignal, panelOverlays, overlaySelection, visiblePanelIndices, dpr, columnSnapEnabled, columnSnapShowDots, detectedColumns]);
 
   drawMainOverlayRef.current = drawMainOverlayDirect;
   React.useEffect(() => {
@@ -7074,8 +7220,8 @@ function Show3D() {
     const frameCount = Math.max(1, nSlices || 1);
     const rawTarget = Number.isFinite(sliceOverride) ? sliceOverride! : (playbackIdxRef.current ?? displaySliceIdx ?? 0);
     const targetSlice = Math.max(0, Math.min(frameCount - 1, Math.round(rawTarget)));
-    let raw = displayFrameRef.current;
-    if (sliceOverride != null && (!raw || playing || sliceOverride !== playbackIdxRef.current)) {
+    let raw: Float32Array | null = null;
+    if (sliceOverride != null) {
       const candidate = getOfflineFrame(targetSlice);
       if (candidate) {
         if (isRgb && candidate.length >= width * height * 3) {
@@ -7085,6 +7231,7 @@ function Show3D() {
         }
       }
     }
+    if (!raw) raw = displayFrameRef.current;
     if (!raw) return;
 
     const liveFlip = liveFlipSignFor(targetSlice);
@@ -7183,7 +7330,7 @@ function Show3D() {
 
   React.useEffect(() => {
     drawLensDirect();
-  }, [drawLensDirect, showLens, lensPos, cmap, flipSign, logScale, autoContrast, imageDataRange, imageVminPct, imageVmaxPct, dataMin, dataMax, traitVmin, traitVmax, width, height, canvasW, canvasH, themeColors, lensMag, lensDisplaySize, lensAnchor, percentileLow, percentileHigh, frameBytes, sliceIdx, displaySliceIdx, nPanels, diffMode, avgWindow, canvasRepaintSignal, dpr]);
+  }, [drawLensDirect, showLens, lensPos, cmap, flipSign, frameFlipSignsKey, logScale, autoContrast, imageDataRange, imageVminPct, imageVmaxPct, dataMin, dataMax, traitVmin, traitVmax, width, height, canvasW, canvasH, themeColors, lensMag, lensDisplaySize, lensAnchor, percentileLow, percentileHigh, frameBytes, sliceIdx, displaySliceIdx, nPanels, diffMode, avgWindow, browserFilterTick, denoiseSigmaLive, displayFilter, spatialBin, browserFilterKnobsOn, frequencyFilterIsActive, frequencyRenderVersion, subpixelAlignEnabled, subpixelAlignVersion, canvasRepaintSignal, dpr]);
 
   // Browser-resident ROI intensity series when full stack is resident (standalone HTML / Python-less sessions)
   const selectedRoiItem = React.useMemo(
@@ -7710,12 +7857,25 @@ function Show3D() {
   const fftMagnitudeCacheRef = React.useRef<Map<string, FftMagnitudeCacheEntry>>(new Map());
   const fftActiveCacheKeyRef = React.useRef<string | null>(null);
   const fftDataGenerationRef = React.useRef(0);
+  const fftComputeSerialRef = React.useRef(0);
+  const fftPlaybackConfigKeyRef = React.useRef("");
   const fftPlaybackComputeInFlightRef = React.useRef(false);
   const fftPlaybackLastComputeAtRef = React.useRef(0);
+  const fftLogScaleRef = React.useRef(fftLogScale);
+  fftLogScaleRef.current = fftLogScale;
+  const playingRef = React.useRef(Boolean(playing));
+  playingRef.current = Boolean(playing);
   const [fftMagVersion, setFftMagVersion] = React.useState(0);
+
+  React.useEffect(() => () => {
+    fftComputeSerialRef.current += 1;
+    fftPlaybackComputeInFlightRef.current = false;
+  }, []);
 
   React.useEffect(() => {
     fftDataGenerationRef.current += 1;
+    fftComputeSerialRef.current += 1;
+    fftPlaybackComputeInFlightRef.current = false;
     fftMagReadTokenRef.current += 1;
     fftRangeReadTokenRef.current += 1;
     fftMagReadPromiseRef.current = null;
@@ -7768,24 +7928,9 @@ function Show3D() {
     const dMin = Number.isFinite(res.displayMin) ? res.displayMin : 0;
     const dMax = Number.isFinite(res.displayMax) ? res.displayMax : dMin + 1;
     setFftDataRange({ min: dMin, max: dMax });
-    const srcBins = res.bins;
     const outBins = new Array<number>(256).fill(0);
-    const rawSpan = res.rawMax - res.rawMin;
-    const dispSpan = dMax - dMin;
-    if (srcBins.length > 0 && rawSpan > 0 && dispSpan > 0) {
-      for (let i = 0; i < srcBins.length; i++) {
-        const count = srcBins[i];
-        if (!count) continue;
-        const val = res.rawMin + ((i + 0.5) / srcBins.length) * rawSpan;
-        if (val < dMin || val > dMax) continue;
-        const idx = Math.min(255, Math.max(0, Math.floor(((val - dMin) / dispSpan) * 256)));
-        outBins[idx] += count;
-      }
-    } else if (srcBins.length > 0) {
-      let total = 0;
-      for (let i = 0; i < srcBins.length; i++) total += srcBins[i];
-      outBins[0] = total;
-    }
+    const count = Math.min(256, res.bins.length);
+    for (let i = 0; i < count; i++) outBins[i] = res.bins[i];
     setFftHistogramBins(outBins);
   }, []);
 
@@ -7798,7 +7943,7 @@ function Show3D() {
     const gen = fftDataGenerationRef.current;
     const p = fftGpu.readMagnitudeAsync()
       .then((res) => {
-        if (!res || token !== fftMagReadTokenRef.current || gen !== fftDataGenerationRef.current) return null;
+        if (!res || !showFftRef.current || token !== fftMagReadTokenRef.current || gen !== fftDataGenerationRef.current) return null;
         fftMagRef.current = res.data;
         fftMagCacheRef.current = res.data;
         const qKey = `gpu:${token}:${res.width}x${res.height}:${pixelSize || 0}:${pixelUnit || ""}`;
@@ -7806,7 +7951,7 @@ function Show3D() {
           fftQualityKeyRef.current = qKey;
           setFftQuality(computeFftQualityMetrics(res.data, res.width, res.height, { sampling: pixelSize, unit: pixelUnit }));
         }
-        const statSrc = fftLogScale ? applyLogScale(res.data) : res.data;
+        const statSrc = fftLogScaleRef.current ? applyLogScale(res.data) : res.data;
         setFftStats(computeStats(statSrc));
         return res.data;
       })
@@ -7816,7 +7961,7 @@ function Show3D() {
       });
     fftMagReadPromiseRef.current = p;
     return p;
-  }, [fftLogScale, pixelSize, pixelUnit]);
+  }, [pixelSize, pixelUnit]);
 
   const scheduleGpuFftRangeRead = React.useCallback((
     fftGpu: GPUFftDisplayEngine,
@@ -7825,7 +7970,7 @@ function Show3D() {
   ) => {
     const token = ++fftRangeReadTokenRef.current;
     void fftGpu.readRangeAndHistAsync().then((res) => {
-      if (!res || token !== fftRangeReadTokenRef.current || expectedGen !== fftDataGenerationRef.current) return;
+      if (!res || !showFftRef.current || token !== fftRangeReadTokenRef.current || expectedGen !== fftDataGenerationRef.current) return;
       publishGpuFftRangeAndHist(res);
       if (allowLazyMag && !playing) {
         void fetchGpuFftMagnitude();
@@ -7858,6 +8003,8 @@ function Show3D() {
 
   React.useEffect(() => {
     if (!showFft) {
+      fftComputeSerialRef.current += 1;
+      fftPlaybackConfigKeyRef.current = "";
       fftPlaybackLastComputeAtRef.current = 0;
       fftPlaybackComputeInFlightRef.current = false;
       return;
@@ -7867,10 +8014,17 @@ function Show3D() {
     // cadence; outside playback, update immediately for the settled view.
     const playbackFft = Boolean(playing);
     if (!playbackFft) {
+      fftComputeSerialRef.current += 1;
+      fftPlaybackConfigKeyRef.current = "";
       fftPlaybackLastComputeAtRef.current = 0;
       fftPlaybackComputeInFlightRef.current = false;
-    }
-    if (playbackFft) {
+    } else {
+      const cfgKey = `${frameSeq}:${width}x${height}:${nPanels}:${visiblePanelIndices.join(",")}:${roiFftActive ? roiSelectedIdx : -1}:${fftWindow ? 1 : 0}:${fftLayoutOverlay ? 1 : 0}:${diffMode}:${avgWindow}`;
+      if (fftPlaybackConfigKeyRef.current !== cfgKey) {
+        fftPlaybackConfigKeyRef.current = cfgKey;
+        fftComputeSerialRef.current += 1;
+        fftPlaybackComputeInFlightRef.current = false;
+      }
       const now = performance.now();
       if (fftPlaybackComputeInFlightRef.current) {
         return;
@@ -7882,7 +8036,9 @@ function Show3D() {
       fftPlaybackLastComputeAtRef.current = now;
     }
     const fftGeneration = fftDataGenerationRef.current;
+    const computeSerial = ++fftComputeSerialRef.current;
     let cancelled = false;
+    const isStale = () => cancelled || computeSerial !== fftComputeSerialRef.current || fftGeneration !== fftDataGenerationRef.current;
     const doCompute = async () => {
       const fftStartMs = performance.now();
       const fftFrameIdx = clampSlice(playbackFft ? playbackIdxRef.current : liveSliceIdx);
@@ -7931,10 +8087,14 @@ function Show3D() {
       const cache = fftMagnitudeCacheRef.current;
       const cached = cache.get(fftCacheKey);
       if (cached) {
-        if (cancelled || fftGeneration !== fftDataGenerationRef.current) return;
+        if (isStale()) return;
         cache.delete(fftCacheKey);
         cache.set(fftCacheKey, cached);
-        if (fftActiveCacheKeyRef.current === fftCacheKey) {
+        const wasGpuActive = fftGpuActiveRef.current;
+        setFftGpuActive(false);
+        setFftHistogramBins(undefined);
+        fftLastComputeWasGpuRef.current = false;
+        if (!wasGpuActive && fftActiveCacheKeyRef.current === fftCacheKey) {
           return;
         }
         fftActiveCacheKeyRef.current = fftCacheKey;
@@ -8013,7 +8173,7 @@ function Show3D() {
 
         let results: { real: Float32Array; imag: Float32Array }[];
         const fftGpu = await ensureFftGpu();
-        if (cancelled || fftGeneration !== fftDataGenerationRef.current) return;
+        if (isStale()) return;
         const fftSource = fftGpu.path === "WebGPU" ? "webgpu-batch" : "cpu-batch";
         if (panels.length > 1) {
           results = await fftGpu.fft2DBatch(
@@ -8024,7 +8184,7 @@ function Show3D() {
         } else {
           results = [await fftGpu.fft2D(panels[0].real, panels[0].imag, fftW, fftH, false)];
         }
-        if (cancelled || fftGeneration !== fftDataGenerationRef.current) return;
+        if (isStale()) return;
 
         const cols = panelColsForCount(panels.length);
         const rows = Math.ceil(panels.length / cols);
@@ -8091,7 +8251,7 @@ function Show3D() {
           fftGpuEngineRef.current = fftGpu;
         }
         const ready = await fftGpu.ensureReady();
-        if (cancelled || fftGeneration !== fftDataGenerationRef.current) return;
+        if (isStale()) return;
         if (ready) {
           let srcData = data;
           let srcW = fftDataWidth;
@@ -8100,7 +8260,7 @@ function Show3D() {
           let origCropH = 0;
           if (roiFftActive && roiList && roiSelectedIdx >= 0 && roiSelectedIdx < roiList.length) {
             const crop = await cropMaskedRegionBrowser(data, fftDataWidth, fftDataHeight, roiList[roiSelectedIdx]);
-            if (cancelled || fftGeneration !== fftDataGenerationRef.current) return;
+            if (isStale()) return;
             if (crop) {
               srcData = crop.cropped;
               srcW = crop.cropW;
@@ -8162,6 +8322,7 @@ function Show3D() {
       if (roiFftActive && roiList && roiSelectedIdx >= 0 && roiSelectedIdx < roiList.length) {
         const roi = roiList[roiSelectedIdx];
         const crop = await cropMaskedRegionBrowser(data, fftDataWidth, fftDataHeight, roi);
+        if (isStale()) return;
         if (crop) {
           origCropW = crop.cropW;
           origCropH = crop.cropH;
@@ -8204,7 +8365,7 @@ function Show3D() {
       }
 
       const fftGpu = await ensureFftGpu();
-      if (cancelled || fftGeneration !== fftDataGenerationRef.current) return;
+      if (isStale()) return;
       const fftSource = fftGpu.path === "WebGPU" ? "webgpu" : "cpu";
       const { real, imag } = await fftGpu.fft2D(
         inputData.slice(),
@@ -8214,7 +8375,7 @@ function Show3D() {
         false,
       );
 
-      if (cancelled || fftGeneration !== fftDataGenerationRef.current) return;
+      if (isStale()) return;
       fftshift(real, fftW, fftH);
       fftshift(imag, fftW, fftH);
 
@@ -8251,11 +8412,17 @@ function Show3D() {
     };
 
     void doCompute().finally(() => {
-      if (playbackFft) fftPlaybackComputeInFlightRef.current = false;
+      if (playbackFft && computeSerial === fftComputeSerialRef.current) {
+        fftPlaybackComputeInFlightRef.current = false;
+      }
     });
 
     return () => {
-      if (!playbackFft) cancelled = true;
+      if (!playbackFft || !showFftRef.current || !playingRef.current) {
+        cancelled = true;
+        if (computeSerial === fftComputeSerialRef.current) fftComputeSerialRef.current += 1;
+        if (playbackFft) fftPlaybackComputeInFlightRef.current = false;
+      }
     };
   }, [showFft, playing, fftPlaybackTick, frameBytes, frameSeq, liveSliceIdx, width, height, canvasW, canvasH, gpuCmapReady, roiFftActive, roiList, roiSelectedIdx, fftWindow, nPanels, nSlices, visiblePanelIndices, sourcePanelWidth, sharedPanelSource, maxCols, panelColsForCount, fftLayoutOverlay, extractPanelSlice, ensureFftGpu, ensureFftGpuContext, buildFftGpuDisplayOpts, scheduleGpuFftRangeRead, setFftGpuActive, diffMode, avgWindow]);
 
@@ -8268,6 +8435,10 @@ function Show3D() {
     if (!gpuCtx || dims.fftW < 2 || dims.fftH < 2) return;
     if (fftGpu.renderOnly(gpuCtx, buildFftGpuDisplayOpts(dims.fftW, dims.fftH), true)) {
       scheduleGpuFftRangeRead(fftGpu, fftDataGenerationRef.current, false);
+      if (fftMagCacheRef.current) {
+        const statSrc = fftLogScale ? applyLogScale(fftMagCacheRef.current) : fftMagCacheRef.current;
+        setFftStats(computeStats(statSrc));
+      }
     }
   }, [showFft, fftGpuActive, fftLogScale, fftAuto, canvasW, canvasH, buildFftGpuDisplayOpts, ensureFftGpuContext, scheduleGpuFftRangeRead]);
 
@@ -8725,15 +8896,16 @@ function Show3D() {
     });
   }, [flipSign, kymoReady, profileWidth, runKymoSampleAndRenderGpu, sampleProfileForActivePage]);
 
-  const stackIdentityKey = `${width}x${height}x${nSlices}:${isRgb ? 1 : 0}:${stackDtype}:${offlineFloatStack ? offlineFloatStack.byteLength : 0}:${offlineStack ? offlineStack.byteLength : 0}`;
+  const stackIdentityKey = `${width}x${height}x${nSlices}:${isRgb ? 1 : 0}:${stackDtype}:${offlineFloatStack ? offlineFloatStack.byteLength : 0}:${offlineStack ? offlineStack.byteLength : 0}:${frameSeq}`;
   React.useEffect(() => {
     stackMeanCacheRef.current = null;
   }, [stackIdentityKey]);
 
-  const runColumnDetection = React.useCallback((snapExistingLine = false) => {
+  const runColumnDetection = React.useCallback((snapExistingLine = false, panelOverride?: number) => {
     const ownerPanel = singlePanelPageProfile
       ? activePageStart
-      : Math.max(0, Math.min(totalPanelCount - 1, profilePanelIdx));
+      : Math.max(0, Math.min(totalPanelCount - 1, panelOverride ?? profilePanelIdx));
+    const activeIdx = Math.max(0, Math.min(Math.max(0, (nSlices || 1) - 1), Math.round(playbackIdxRef.current ?? liveSliceIdx ?? 0)));
     let fullFrame: Float32Array | null = null;
     if (columnSnapSource === "mean") {
       if (stackMeanCacheRef.current && stackMeanCacheRef.current.key === stackIdentityKey) {
@@ -8747,8 +8919,10 @@ function Show3D() {
       }
     }
     if (!fullFrame) {
-      const idx = Math.max(0, Math.min(Math.max(0, (nSlices || 1) - 1), Math.round(playbackIdxRef.current ?? liveSliceIdx ?? 0)));
-      const candidate = measuredFrameRef.current ?? getOfflineFrame(idx);
+      const offline = getOfflineFrame(activeIdx);
+      const candidate = activeIdx !== liveSliceIdx
+        ? (offline ?? measuredFrameRef.current)
+        : (measuredFrameRef.current ?? offline);
       if (candidate) {
         fullFrame = isRgb && candidate.length >= width * height * 3
           ? rgbFrameToLuminance(candidate, width * height)
@@ -8762,7 +8936,7 @@ function Show3D() {
     const panelW = totalPanelCount > 1
       ? Math.max(1, numPanelCols || Math.round(width / totalPanelCount))
       : Math.max(1, width);
-    const activeFlip = columnSnapSource === "mean" ? stackFlipSign : liveFlipSignFor(liveSliceIdx);
+    const activeFlip = columnSnapSource === "mean" ? stackFlipSign : liveFlipSignFor(activeIdx);
     const detectInput = activeFlip ? panelSlice.map((v) => 0 - v) : panelSlice;
     const effectiveSensitivity = columnSnapSensitivityDraft ?? columnSnapSensitivity;
     const res = detectColumns(detectInput, panelW, height, {
@@ -8794,7 +8968,7 @@ function Show3D() {
       }
     }
     return { columns: toProfileCol, spacingPx: res.spacingPx };
-  }, [activePageStart, columnSnapPolarity, columnSnapSensitivity, columnSnapSensitivityDraft, columnSnapSource, columnSnapSpacingMode, extractPanelSlice, getOfflineFrame, height, isRgb, liveFlipSignFor, liveSliceIdx, nSlices, numPanelCols, panelGlobalCol, profilePanelIdx, profilePoints, setProfileLine, singlePanelPageProfile, stackFlipSign, stackIdentityKey, totalPanelCount, updateProfileForActivePage, width]);
+  }, [activePageStart, avgWindow, columnSnapPolarity, columnSnapSensitivity, columnSnapSensitivityDraft, columnSnapSource, columnSnapSpacingMode, diffMode, extractPanelSlice, frameFlipSignsKey, frameSeq, getOfflineFrame, height, isRgb, liveFlipSignFor, liveSliceIdx, nSlices, numPanelCols, panelGlobalCol, profilePanelIdx, profilePoints, setProfileLine, singlePanelPageProfile, stackFlipSign, stackIdentityKey, subpixelAlignVersion, totalPanelCount, updateProfileForActivePage, width]);
 
   React.useEffect(() => {
     if (!profileActive || !columnSnapEnabled) {
@@ -8809,7 +8983,7 @@ function Show3D() {
     }
     if (playing && columnSnapSource === "frame") return;
     runColumnDetection(false);
-  }, [columnSnapEnabled, columnSnapPolarity, columnSnapSensitivity, columnSnapSource, columnSnapSpacingMode, columnSnapSource === "frame" ? liveSliceIdx : 0, playing, profileActive, profilePanelIdx, stackFlipSign, stackIdentityKey]);
+  }, [activePageStart, avgWindow, columnSnapEnabled, columnSnapPolarity, columnSnapSensitivity, columnSnapSource, columnSnapSpacingMode, columnSnapSource === "frame" ? liveSliceIdx : 0, diffMode, frameFlipSignsKey, frameSeq, playing, profileActive, profilePanelIdx, singlePanelPageProfile, stackFlipSign, stackIdentityKey, subpixelAlignEnabled, subpixelAlignVersion]);
 
   const resolveSnappedProfilePoint = React.useCallback((
     row: number,
@@ -9505,30 +9679,39 @@ function Show3D() {
     try {
       let blob: Blob | null = null;
       if (useGpu && gpuCanvas) {
-        const engine = gpuCmapRef.current;
-        const dev = engine && typeof engine.getDevice === "function" ? engine.getDevice() : null;
-        if (dev?.queue?.onSubmittedWorkDone) {
-          await dev.queue.onSubmittedWorkDone();
-        }
         const copyCanvas = document.createElement("canvas");
         copyCanvas.width = gpuCanvas.width || fallbackCanvas?.width || canvasW;
         copyCanvas.height = gpuCanvas.height || fallbackCanvas?.height || canvasH;
         const copyCtx = copyCanvas.getContext("2d");
+        const durableCapture = lastGpuDurableCaptureRef.current;
+        // Capture synchronously before any await (compositing may clear swapchain textures),
+        // then upgrade with a durable offscreen WebGPU bitmap when available.
+        let hasCapturedPixels = false;
         if (copyCtx) {
-          if (typeof createImageBitmap === "function") {
-            try {
-              const bitmap = await createImageBitmap(gpuCanvas);
+          try {
+            copyCtx.drawImage(gpuCanvas, 0, 0, copyCanvas.width, copyCanvas.height);
+            hasCapturedPixels = true;
+          } catch {
+            hasCapturedPixels = false;
+          }
+        }
+        if (durableCapture && copyCtx) {
+          try {
+            const bitmap = await durableCapture();
+            if (bitmap) {
               try {
+                copyCtx.clearRect(0, 0, copyCanvas.width, copyCanvas.height);
                 copyCtx.drawImage(bitmap, 0, 0, copyCanvas.width, copyCanvas.height);
+                hasCapturedPixels = true;
               } finally {
                 bitmap.close();
               }
-            } catch {
-              copyCtx.drawImage(gpuCanvas, 0, 0, copyCanvas.width, copyCanvas.height);
             }
-          } else {
-            copyCtx.drawImage(gpuCanvas, 0, 0, copyCanvas.width, copyCanvas.height);
+          } catch {
+            // Keep synchronous capture if durable offscreen render fails.
           }
+        }
+        if (hasCapturedPixels) {
           blob = await new Promise<Blob | null>(resolve => copyCanvas.toBlob(resolve, "image/png"));
         }
         if (!blob) {
@@ -9567,24 +9750,29 @@ function Show3D() {
     const panelIdx = panelIdxFromXY(pt.x, pt.y);
     const geom = getPanelGeometry(panelIdx);
     if (!geom) return { imgCol: 0, imgRow: 0, panelIdx: -1, panelCol: 0 };
-    // Undo slot offset, pan, zoom, then panel source scaling.
-    let localCol = (pt.x - geom.slotX - geom.state.panX) / (geom.scaleX * geom.state.zoom);
-    let row = (pt.y - geom.slotY - geom.state.panY) / (geom.scaleY * geom.state.zoom);
-    // Undo image_rotation in panel-local source coordinates.
-    const quarterTurns = (((imageRotation % 4) + 4) % 4) | 0;
+    const quarterTurns = normalizeQuarterTurns(imageRotation);
+    const metrics = panelTransformMetrics(geom.slotW, geom.slotH, sourcePanelWidth, sourcePanelHeight, quarterTurns);
+    // Undo slot offset, pan, zoom.
+    let rx = (pt.x - geom.slotX - geom.state.panX) / Math.max(1e-6, geom.state.zoom);
+    let ry = (pt.y - geom.slotY - geom.state.panY) / Math.max(1e-6, geom.state.zoom);
+    // Undo flips (applied around slot bounds after rotation in forward screen coords).
+    if (flipCols) rx = geom.slotW - rx;
+    if (flipRows) ry = geom.slotH - ry;
+    // Undo image_rotation around slot center, then map draw box [0, dw] x [0, dh] back to source pixels.
+    let px = rx;
+    let py = ry;
     if (quarterTurns !== 0) {
-      const rotSwap = (quarterTurns % 2) !== 0;
-      const visW = rotSwap ? sourcePanelHeight : sourcePanelWidth;
-      const visH = rotSwap ? sourcePanelWidth : sourcePanelHeight;
-      const centeredCol = localCol - visW / 2;
-      const centeredRow = row - visH / 2;
-      let unrotatedCol: number, unrotatedRow: number;
-      if (quarterTurns === 1) { unrotatedCol = centeredRow; unrotatedRow = -centeredCol; }
-      else if (quarterTurns === 2) { unrotatedCol = -centeredCol; unrotatedRow = -centeredRow; }
-      else { unrotatedCol = -centeredRow; unrotatedRow = centeredCol; }
-      localCol = unrotatedCol + sourcePanelWidth / 2;
-      row = unrotatedRow + sourcePanelHeight / 2;
+      const centeredX = rx - geom.slotW / 2;
+      const centeredY = ry - geom.slotH / 2;
+      let unrotatedX: number, unrotatedY: number;
+      if (quarterTurns === 1) { unrotatedX = centeredY; unrotatedY = -centeredX; }
+      else if (quarterTurns === 2) { unrotatedX = -centeredX; unrotatedY = -centeredY; }
+      else { unrotatedX = -centeredY; unrotatedY = centeredX; }
+      px = unrotatedX + metrics.dw / 2;
+      py = unrotatedY + metrics.dh / 2;
     }
+    const localCol = px / Math.max(1e-6, metrics.scaleX);
+    const row = py / Math.max(1e-6, metrics.scaleY);
     return { imgCol: panelGlobalCol(localCol, panelIdx), imgRow: row, panelIdx, panelCol: localCol };
   };
   const profileCoordinateWidth = singlePanelPageProfile ? sourcePanelWidth : width;
@@ -10181,9 +10369,13 @@ function Show3D() {
         if (measuredFrameRef.current) {
           const { imgCol, imgRow, panelIdx } = screenToProfileImg(e);
           if (panelIdx >= 0 && imgCol >= 0 && imgCol < profileCoordinateWidth && imgRow >= 0 && imgRow < height) {
+            const startingNewLine = profilePoints.length === 0 || profilePoints.length === 2 || panelIdx !== profilePanelIdx;
+            if (columnSnapEnabled && panelIdx !== profilePanelIdx && !singlePanelPageProfile) {
+              runColumnDetection(false, panelIdx);
+            }
             const hitRadius = getImageHitRadius(panelIdx);
             const pt = resolveSnappedProfilePoint(imgRow, imgCol, e.altKey, hitRadius).point;
-            if (profilePoints.length === 0 || profilePoints.length === 2 || panelIdx !== profilePanelIdx) {
+            if (startingNewLine) {
               setProfilePanelIdx(panelIdx);
               setProfileLine([pt]);
               setProfileData(null);
@@ -12526,7 +12718,7 @@ function Show3D() {
                 line. Turning it on takes the side slot from FFT. */}
             {canKymograph && <>
               <Typography sx={{ ...typography.label, fontSize: 10, ml: "2px" }}>Kymo</Typography>
-              <Switch checked={showKymograph} onChange={(e) => { const on = e.target.checked; setShowKymograph(on); if (on) setShowFft(false); }} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle kymograph space-time panel" } }} />
+              <Switch checked={Boolean(showKymograph)} onChange={(e) => { const on = e.target.checked; setShowKymograph(on); if (on) setShowFft(false); }} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle kymograph space-time panel" } }} />
             </>}
             {/* Profile and ROI are mutually exclusive line/region tools. Turning
                 one on turns the other off. Kymograph rides on Profile. */}
@@ -12885,11 +13077,11 @@ function Show3D() {
               </Box>
               <MenuItem dense onClick={() => setFlipRows(!flipRows)} sx={{ fontSize: 12, gap: 1, color: flipRows ? themeColors.accent : themeColors.text }}>
                 <Typography sx={{ flex: 1, fontSize: 12, color: "inherit" }} title="Display-only vertical flip for orientation checks; raw data and coordinates are unchanged.">Flip Rows</Typography>
-                <Switch checked={flipRows} onClick={(e) => e.stopPropagation()} onChange={(e) => setFlipRows(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle vertical row flip" } }} />
+                <Switch checked={Boolean(flipRows)} onClick={(e) => e.stopPropagation()} onChange={(e) => setFlipRows(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle vertical row flip" } }} />
               </MenuItem>
               <MenuItem dense onClick={() => setFlipCols(!flipCols)} sx={{ fontSize: 12, gap: 1, color: flipCols ? themeColors.accent : themeColors.text }}>
                 <Typography sx={{ flex: 1, fontSize: 12, color: "inherit" }} title="Display-only horizontal flip for handedness checks; raw data and coordinates are unchanged.">Flip Cols</Typography>
-                <Switch checked={flipCols} onClick={(e) => e.stopPropagation()} onChange={(e) => setFlipCols(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle horizontal column flip" } }} />
+                <Switch checked={Boolean(flipCols)} onClick={(e) => e.stopPropagation()} onChange={(e) => setFlipCols(e.target.checked)} size="small" sx={switchStyles.small} slotProps={{ input: { "aria-label": "Toggle horizontal column flip" } }} />
               </MenuItem>
               {!isRgb && (
                 <MenuItem dense onClick={() => setFlipSign(!stackFlipSign)} sx={{ fontSize: 12, gap: 1, color: stackFlipSign ? themeColors.accent : themeColors.text }}>
@@ -12965,32 +13157,31 @@ function Show3D() {
                   </Typography>
                 </Box>
               )}
-              {!isRgb && hasPanelChoices && (
-                <>
-                  <Box sx={{ mx: 1.5, my: 0.5, borderTop: `1px solid ${themeColors.border}`, opacity: 0.9 }} />
-                  <Box sx={{ px: 1.5, pt: 0.35, pb: 0.35 }}>
-                    <Typography sx={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.04em", color: themeColors.textMuted, textTransform: "uppercase" }}>Color</Typography>
-                  </Box>
-                  <MenuItem
-                    dense
-                    onClick={() => setColorShared(!colorShared, colorTargetPanel)}
-                    sx={{ fontSize: 12, gap: 1, color: !colorShared ? themeColors.accent : themeColors.text }}
-                  >
-                    <Typography sx={{ flex: 1, fontSize: 12, color: "inherit" }} title="Shared keeps one colormap for every panel. Turn off to let the Color dropdown edit only the selected panel.">Color shared</Typography>
-                    <Switch
-                      checked={colorShared}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => setColorShared(
-                        e.target.checked,
-                        colorTargetPanel,
-                      )}
-                      size="small"
-                      sx={switchStyles.small}
-                      slotProps={{ input: { "aria-label": "Toggle shared panel colormap" } }}
-                    />
-                  </MenuItem>
-                </>
-              )}
+              {!isRgb && hasPanelChoices && [
+                <Box key="color-divider" sx={{ mx: 1.5, my: 0.5, borderTop: `1px solid ${themeColors.border}`, opacity: 0.9 }} />,
+                <Box key="color-header" sx={{ px: 1.5, pt: 0.35, pb: 0.35 }}>
+                  <Typography sx={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.04em", color: themeColors.textMuted, textTransform: "uppercase" }}>Color</Typography>
+                </Box>,
+                <MenuItem
+                  key="color-shared"
+                  dense
+                  onClick={() => setColorShared(!colorShared, colorTargetPanel)}
+                  sx={{ fontSize: 12, gap: 1, color: !colorShared ? themeColors.accent : themeColors.text }}
+                >
+                  <Typography sx={{ flex: 1, fontSize: 12, color: "inherit" }} title="Shared keeps one colormap for every panel. Turn off to let the Color dropdown edit only the selected panel.">Color shared</Typography>
+                  <Switch
+                    checked={Boolean(colorShared)}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setColorShared(
+                      e.target.checked,
+                      colorTargetPanel,
+                    )}
+                    size="small"
+                    sx={switchStyles.small}
+                    slotProps={{ input: { "aria-label": "Toggle shared panel colormap" } }}
+                  />
+                </MenuItem>,
+              ]}
               <Box sx={{ mx: 1.5, my: 0.5, borderTop: `1px solid ${themeColors.border}`, opacity: 0.9 }} />
               <Box sx={{ px: 1.5, pt: 0.35, pb: 0.35 }}>
                 <Typography sx={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.04em", color: themeColors.textMuted, textTransform: "uppercase" }}>Compare</Typography>
@@ -13095,10 +13286,10 @@ function Show3D() {
                   </Select>
                 </Box>
               )}
-              {!isRgb && (
-                <>
-                <Box sx={{ mx: 1.5, my: 0.5, borderTop: `1px solid ${themeColors.border}`, opacity: 0.9 }} />
+              {!isRgb && [
+                <Box key="contrast-divider" sx={{ mx: 1.5, my: 0.5, borderTop: `1px solid ${themeColors.border}`, opacity: 0.9 }} />,
                 <Box
+                  key="contrast-panel"
                   onClick={(event) => event.stopPropagation()}
                   sx={{
                     px: 1.5,
@@ -13125,9 +13316,8 @@ function Show3D() {
                       <MenuItem key={preset.value} value={preset.value}>{preset.label}</MenuItem>
                     ))}
                   </Select>
-                </Box>
-                </>
-              )}
+                </Box>,
+              ]}
             </Menu>
             {hasPanelChoices && (
               <>

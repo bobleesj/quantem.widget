@@ -72,7 +72,7 @@ class Show2DState:
     )
     _STATE_KEYS = (
         "title", "show_title", "cmap", "panel_cmaps", "panel_cmaps_memory",
-        "log_scale", "auto_contrast", "contrast_preset", "vmin", "vmax", "vmins", "vmaxs",
+        "log_scale", "value_flip", "auto_contrast", "contrast_preset", "vmin", "vmax", "vmins", "vmaxs",
         "marker_colors", "marker_style", "row_markers", "col_markers",
         "labels", "panel_title_spans", "panel_annotations", "panel_overlays",
         "inset_plots", "show_inset_plots",

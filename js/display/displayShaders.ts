@@ -555,8 +555,8 @@ fn pack_rgb(rgb: u32) -> u32 {
 
 fn sample_value(src_x0: u32, region_w: u32, image_x: f32, image_y: f32, out_w: f32, out_h: f32) -> f32 {
   if (params.flags.z == 1u) {
-    let src_fx = clamp((image_x + 0.5) * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
-    let src_fy = clamp((image_y + 0.5) * f32(params.dims0.y) / out_h - 0.5, 0.0, f32(params.dims0.y - 1u));
+    let src_fx = clamp(image_x * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
+    let src_fy = clamp(image_y * f32(params.dims0.y) / out_h - 0.5, 0.0, f32(params.dims0.y - 1u));
     let x0_local = u32(floor(src_fx));
     let y0 = u32(floor(src_fy));
     let x1_local = min(x0_local + 1u, region_w - 1u);
@@ -600,8 +600,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   }
   let pitch_x = panel_w + gap;
   let pitch_y = panel_h + gap;
-  let col = u32(floor(f32(gid.x) / pitch_x));
-  let row = u32(floor(f32(gid.y) / pitch_y));
+  let px = f32(gid.x) + 0.5;
+  let py = f32(gid.y) + 0.5;
+  let col = u32(floor(px / pitch_x));
+  let row = u32(floor(py / pitch_y));
   if (col >= cols || row >= rows) {
     rgba[out_idx] = bg;
     return;
@@ -611,8 +613,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     rgba[out_idx] = bg;
     return;
   }
-  let local_x = f32(gid.x) - f32(col) * pitch_x;
-  let local_y = f32(gid.y) - f32(row) * pitch_y;
+  let local_x = px - f32(col) * pitch_x;
+  let local_y = py - f32(row) * pitch_y;
   if (local_x < 0.0 || local_y < 0.0 || local_x >= panel_w || local_y >= panel_h) {
     rgba[out_idx] = bg;
     return;

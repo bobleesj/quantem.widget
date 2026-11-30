@@ -54,7 +54,7 @@ import { pointToSegmentDistance } from "../shared/geometry";
 import { shouldIgnoreWidgetShortcut } from "../shared/widgetShortcuts";
 import { resolveDisplayBounds } from "../shared/displayRange";
 import { Histogram } from "../shared/Histogram";
-import { COLORMAPS, COLORMAP_NAMES, reverseLut, renderToOffscreen, renderToOffscreenReuse, createGPUColormapEngine, GPUColormapEngine, VOLUME_SLICE_MIN_ZOOM } from "../display/colormaps";
+import { COLORMAPS, COLORMAP_NAMES, renderToOffscreen, renderToOffscreenReuse, createGPUColormapEngine, GPUColormapEngine, VOLUME_SLICE_MIN_ZOOM } from "../display/colormaps";
 import { getHardwareGPUDevice, onGPULost, webGPULostReason, type RenderPath } from "../display/device";
 import { DisplayFFT, getDisplayFFT, fft2d, fftshift, nextPow2, computeMagnitude, autoEnhanceFFT, applyHannWindow2D, reciprocalCoordinatesFromShiftedOffset, zeroPadTopLeft } from "../display/fft";
 import { GPUFftDisplayEngine, type FftDisplayOptions } from "../display/fftDisplay";
@@ -435,48 +435,71 @@ function volumeDisplayWindow(
   return flip ? { vmin: -window.vmax, vmax: -window.vmin } : window;
 }
 
-function makeHistogramSample(data: VolumeArray | null, target = 65_536): Float32Array | null {
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.trunc(a));
+  let y = Math.abs(Math.trunc(b));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+export function makeHistogramSample(data: VolumeArray | null, target = 65_536, numCols = 0): Float32Array | null {
   if (!data || data.length === 0) return null;
   if (data.length <= target) return asFloat32(data);
-  const stride = Math.ceil(data.length / target);
+  let stride = Math.max(1, Math.ceil(data.length / target));
+  const cols = Math.floor(numCols);
+  if (cols > 1) {
+    while (stride < data.length && gcd(stride, cols) > 1) stride += 1;
+  }
   const out = new Float32Array(Math.ceil(data.length / stride));
   for (let src = 0, dst = 0; src < data.length; src += stride, dst++) out[dst] = data[src];
   return out;
 }
 
+export function buildHistogramBins256(sample: Float32Array, min: number, max: number): number[] {
+  const bins256 = new Array<number>(256).fill(0);
+  if (!Number.isFinite(min) || !Number.isFinite(max) || sample.length === 0) return bins256;
+  if (!(max > min)) {
+    for (let i = 0; i < sample.length; i++) {
+      if (Number.isFinite(sample[i])) {
+        bins256[128] = 1;
+        break;
+      }
+    }
+    return bins256;
+  }
+  const invSpan = 256 / (max - min);
+  let maxCount = 0;
+  for (let i = 0; i < sample.length; i++) {
+    const value = sample[i];
+    if (!Number.isFinite(value) || value < min || value > max) continue;
+    const bin = Math.min(255, Math.max(0, Math.floor((value - min) * invSpan)));
+    const count = (bins256[bin] += 1);
+    if (count > maxCount) maxCount = count;
+  }
+  if (maxCount > 0) {
+    for (let i = 0; i < 256; i++) bins256[i] /= maxCount;
+  }
+  return bins256;
+}
+
 type CachedHistStats = {
   sample: Float32Array;
   hist: PercentileHistogram;
-  bins256: number[];
   p1_99: { vmin: number; vmax: number };
   p2_98: { vmin: number; vmax: number };
 };
 
 function buildHistogramStats(sample: Float32Array): CachedHistStats {
   const hist = percentileHistogram(sample);
-  const bins256 = new Array<number>(256).fill(0);
-  if (hist.finiteCount > 0) {
-    if (!hist.bins) {
-      bins256[128] = 1;
-    } else {
-      let maxCount = 0;
-      for (let i = 0; i < 256; i++) {
-        const base = i * 4;
-        const count = hist.bins[base] + hist.bins[base + 1] + hist.bins[base + 2] + hist.bins[base + 3];
-        bins256[i] = count;
-        if (count > maxCount) maxCount = count;
-      }
-      if (maxCount > 0) {
-        for (let i = 0; i < 256; i++) bins256[i] /= maxCount;
-      }
-    }
-  }
   const p1 = percentileWindow(hist, 1, 99);
   const p2 = percentileWindow(hist, 2, 98);
   return {
     sample,
     hist,
-    bins256,
     p1_99: { vmin: p1.vmin, vmax: p1.vmax },
     p2_98: { vmin: p2.vmin, vmax: p2.vmax },
   };
@@ -541,8 +564,8 @@ function trackSliderPress(
   event: React.PointerEvent<HTMLSpanElement>,
   valueAt: (fraction: number) => number,
   apply: (value: number, released: boolean) => void,
-): void {
-  if ((event.target as HTMLElement).closest(".MuiSlider-thumb")) return;
+): (() => void) | null {
+  if ((event.target as HTMLElement).closest(".MuiSlider-thumb")) return null;
   const rect = event.currentTarget.getBoundingClientRect();
   const valueFromClientX = (clientX: number) => valueAt(rect.width > 0 ? (clientX - rect.left) / rect.width : 0);
   event.preventDefault();
@@ -553,18 +576,29 @@ function trackSliderPress(
   const inputs = event.currentTarget.querySelectorAll<HTMLInputElement>(".MuiSlider-thumb input");
   inputs[inputs.length === 3 ? 1 : 0]?.focus({ preventScroll: true });
   apply(valueFromClientX(event.clientX), false);
+  let finished = false;
+  const cleanup = () => {
+    if (finished) return;
+    finished = true;
+    window.removeEventListener("pointermove", onMove, true);
+    window.removeEventListener("pointerup", onUp, true);
+    window.removeEventListener("pointercancel", onUp, true);
+  };
   const onMove = (moveEvent: PointerEvent) => {
+    if (event.pointerId !== undefined && moveEvent.pointerId !== undefined && moveEvent.pointerId !== event.pointerId) return;
     moveEvent.preventDefault();
     apply(valueFromClientX(moveEvent.clientX), false);
   };
   const onUp = (upEvent: PointerEvent) => {
+    if (event.pointerId !== undefined && upEvent.pointerId !== undefined && upEvent.pointerId !== event.pointerId) return;
     upEvent.preventDefault();
-    window.removeEventListener("pointermove", onMove, true);
-    window.removeEventListener("pointerup", onUp, true);
+    cleanup();
     apply(valueFromClientX(upEvent.clientX), true);
   };
   window.addEventListener("pointermove", onMove, true);
   window.addEventListener("pointerup", onUp, true);
+  window.addEventListener("pointercancel", onUp, true);
+  return cleanup;
 }
 
 interface NumberCommitInputProps {
@@ -678,6 +712,17 @@ const TopSliceControl = React.memo(React.forwardRef<TopSliceControlHandle, TopSl
   const [localLoopStart, setLocalLoopStart] = React.useState(loopStart);
   const [localLoopEnd, setLocalLoopEnd] = React.useState(loopEnd);
   const localLoopRef = React.useRef({ start: loopStart, end: loopEnd });
+  const trackCleanupRef = React.useRef<(() => void) | null>(null);
+  React.useEffect(() => () => {
+    trackCleanupRef.current?.();
+    trackCleanupRef.current = null;
+  }, []);
+  React.useEffect(() => {
+    if (!loop) {
+      trackCleanupRef.current?.();
+      trackCleanupRef.current = null;
+    }
+  }, [loop]);
   React.useEffect(() => { setLocalSlice(sliceIndex); }, [sliceIndex]);
   React.useEffect(() => {
     localLoopRef.current = { start: loopStart, end: loopEnd };
@@ -691,10 +736,14 @@ const TopSliceControl = React.memo(React.forwardRef<TopSliceControlHandle, TopSl
   }), []);
   const handleLoopPointerDownCapture = (event: React.PointerEvent<HTMLSpanElement>) => {
     if (event.button !== 0) return;
-    trackSliderPress(event, (fraction) => Math.max(0, Math.min(max, Math.round(fraction * max))), (value, released) => {
+    trackCleanupRef.current?.();
+    trackCleanupRef.current = trackSliderPress(event, (fraction) => Math.max(0, Math.min(max, Math.round(fraction * max))), (value, released) => {
       setLocalSlice(value);
       onLiveSlice(value);
-      if (released) onCommitSlice(value);
+      if (released) {
+        trackCleanupRef.current = null;
+        onCommitSlice(value);
+      }
     });
   };
   return (
@@ -807,6 +856,7 @@ const ObliqueControlsPanel = React.memo(React.forwardRef<ObliqueControlsHandle, 
   }));
   const stateRef = React.useRef(local);
   const draggingRef = React.useRef<"angle" | "position" | null>(null);
+  const trackCleanupRef = React.useRef<(() => void) | null>(null);
   const posBasisRef = React.useRef<{
     angleDeg: number;
     currentOffset: number;
@@ -815,6 +865,13 @@ const ObliqueControlsPanel = React.memo(React.forwardRef<ObliqueControlsHandle, 
     start: ImagePoint;
     stop: ImagePoint;
   } | null>(null);
+
+  React.useEffect(() => () => {
+    trackCleanupRef.current?.();
+    trackCleanupRef.current = null;
+    draggingRef.current = null;
+    posBasisRef.current = null;
+  }, []);
 
   React.useEffect(() => {
     if (draggingRef.current) return;
@@ -967,10 +1024,12 @@ const ObliqueControlsPanel = React.memo(React.forwardRef<ObliqueControlsHandle, 
             if (event.button !== 0) return;
             onHoldPlayback();
             draggingRef.current = "angle";
-            trackSliderPress(event, (fraction) => Math.round(clampNumber(
+            trackCleanupRef.current?.();
+            trackCleanupRef.current = trackSliderPress(event, (fraction) => Math.round(clampNumber(
               angleSliderMin + fraction * (angleSliderMax - angleSliderMin), angleMinBound, angleMaxBound,
             )), (value, released) => {
               applyAngleStep(value, stateRef.current.angleBounds, released);
+              if (released) trackCleanupRef.current = null;
             });
           }}
           onChange={(_, value) => {
@@ -1002,14 +1061,16 @@ const ObliqueControlsPanel = React.memo(React.forwardRef<ObliqueControlsHandle, 
           max={posSliderMax}
           step={1}
           onPointerDownCapture={(event) => {
+            if (event.button !== 0) return;
             onHoldPlayback();
             draggingRef.current = "position";
             computeShifted(boundedOffset);
-            if (event.button !== 0) return;
-            trackSliderPress(event, (fraction) => Math.round(clampNumber(
+            trackCleanupRef.current?.();
+            trackCleanupRef.current = trackSliderPress(event, (fraction) => Math.round(clampNumber(
               posSliderMin + fraction * (posSliderMax - posSliderMin), posMinBound, posMaxBound,
             )), (value, released) => {
               applyPositionStep(value, stateRef.current.positionBounds, released);
+              if (released) trackCleanupRef.current = null;
             });
           }}
           onChange={(_, value) => {
@@ -1328,15 +1389,16 @@ function Show3DSlices() {
   const [voxelSizeA] = useModelState<number[]>("voxel_size_A");
   const [showScaleBar] = useModelState<boolean>("show_scale_bar");
   const [modelSliceStretch, setModelSliceStretch] = useModelState<number>("slice_stretch");
-  const [sliceStretch, setSliceStretch] = React.useState(modelSliceStretch);
-  const pendingSliceStretchRef = React.useRef(modelSliceStretch);
+  const safeModelSliceStretch = typeof modelSliceStretch === "number" && Number.isFinite(modelSliceStretch) ? modelSliceStretch : 10;
+  const [sliceStretch, setSliceStretch] = React.useState(safeModelSliceStretch);
+  const pendingSliceStretchRef = React.useRef(safeModelSliceStretch);
   const sliceStretchLiveDirtyRef = React.useRef(false);
   const sliceStretchRafRef = React.useRef<number | null>(null);
   React.useEffect(() => {
     sliceStretchLiveDirtyRef.current = false;
-    pendingSliceStretchRef.current = modelSliceStretch;
-    setSliceStretch(modelSliceStretch);
-  }, [modelSliceStretch]);
+    pendingSliceStretchRef.current = safeModelSliceStretch;
+    setSliceStretch(safeModelSliceStretch);
+  }, [safeModelSliceStretch]);
   React.useEffect(() => {
     return () => {
       if (sliceStretchRafRef.current != null) cancelAnimationFrame(sliceStretchRafRef.current);
@@ -1403,6 +1465,12 @@ function Show3DSlices() {
     spatialFreq: number | null; dSpacing: number | null;
   };
   const [fftClickInfo, setFftClickInfo] = React.useState<FftClickInfo | null>(null);
+  const fftClickInfoRef = React.useRef<FftClickInfo | null>(null);
+  fftClickInfoRef.current = fftClickInfo;
+  const fftClickSeqRef = React.useRef(0);
+  const fftMagReadPromiseRef = React.useRef<[Promise<{ data: Float32Array; width: number; height: number } | null> | null, Promise<{ data: Float32Array; width: number; height: number } | null> | null]>([null, null]);
+  const showFftRef = React.useRef(Boolean(showFft));
+  showFftRef.current = Boolean(showFft);
   const fftClickStartRef = React.useRef<{ x: number; y: number; axis: number } | null>(null);
   const fftCanvasRefs = React.useRef<(HTMLCanvasElement | null)[]>([null, null]);
   const fftGpuCanvasRefs = React.useRef<(HTMLCanvasElement | null)[]>([null, null]);
@@ -1547,13 +1615,14 @@ function Show3DSlices() {
   }, [playAxis, playbackAxis, setPlayAxis]);
   const [reverse, setReverse] = useModelState<boolean>("reverse");
   const [modelFps, setModelFps] = useModelState<number>("fps");
-  const [fps, setFps] = React.useState(() => Math.max(1, Math.min(MAX_PLAYBACK_FPS, modelFps)));
-  const fpsRef = React.useRef(Math.max(1, Math.min(MAX_PLAYBACK_FPS, modelFps)));
+  const safeModelFps = typeof modelFps === "number" && Number.isFinite(modelFps) ? modelFps : 30;
+  const [fps, setFps] = React.useState(() => Math.max(1, Math.min(MAX_PLAYBACK_FPS, safeModelFps)));
+  const fpsRef = React.useRef(Math.max(1, Math.min(MAX_PLAYBACK_FPS, safeModelFps)));
   React.useEffect(() => {
-    const capped = Math.max(1, Math.min(MAX_PLAYBACK_FPS, modelFps));
+    const capped = Math.max(1, Math.min(MAX_PLAYBACK_FPS, safeModelFps));
     fpsRef.current = capped;
     setFps(capped);
-  }, [modelFps]);
+  }, [safeModelFps]);
   const [loop, setLoop] = useModelState<boolean>("loop");
   const playRafRef = React.useRef<number | null>(null);
   const lastPlayTsRef = React.useRef<number | null>(null);
@@ -1622,8 +1691,22 @@ function Show3DSlices() {
 
   const [opacityA, setOpacityA] = useModelState<number>("volume_opacity");
   const [slicePlaneOpacity, setSlicePlaneOpacity] = useModelState<number>("slice_plane_opacity");
-  const pendingVolumeControlsRef = React.useRef({ opacity: opacityA, slicePlaneOpacity });
+  const safeOpacityA = typeof opacityA === "number" && Number.isFinite(opacityA) ? opacityA : 0.6;
+  const safeSlicePlaneOpacity = typeof slicePlaneOpacity === "number" && Number.isFinite(slicePlaneOpacity) ? slicePlaneOpacity : 0.25;
+  const pendingVolumeControlsRef = React.useRef({ opacity: safeOpacityA, slicePlaneOpacity: safeSlicePlaneOpacity });
   const volumeControlsRafRef = React.useRef<number | null>(null);
+  React.useEffect(() => {
+    pendingVolumeControlsRef.current = {
+      ...pendingVolumeControlsRef.current,
+      opacity: safeOpacityA,
+    };
+  }, [safeOpacityA]);
+  React.useEffect(() => {
+    pendingVolumeControlsRef.current = {
+      ...pendingVolumeControlsRef.current,
+      slicePlaneOpacity: safeSlicePlaneOpacity,
+    };
+  }, [safeSlicePlaneOpacity]);
   React.useEffect(() => {
     return () => {
       if (volumeControlsRafRef.current != null) cancelAnimationFrame(volumeControlsRafRef.current);
@@ -2063,7 +2146,7 @@ function Show3DSlices() {
       panY: canvasH * 0.5 * (1 - view.zoom) + view.panY,
       vminPct: 0,
       vmaxPct: 100,
-      lutName: p.fftColormap,
+      lutName: p.fftColormap || "inferno",
       lut: COLORMAPS[p.fftColormap] || COLORMAPS.inferno,
     };
   }, []);
@@ -2243,6 +2326,7 @@ function Show3DSlices() {
     sliceIndexValue: number,
     segment: LiveFftSegment,
     shift: DepthShift,
+    expectedGeneration: number = fftComputeGenerationRef.current,
   ): Promise<boolean> => {
     if (!showFft || !panelFloats || panelFloats.length === 0) return false;
     if (fftPath !== "CPU") {
@@ -2271,6 +2355,7 @@ function Show3DSlices() {
         fftImgDataRefs,
       );
     }
+    const dataToken = fftDataTokenRef.current;
     const extracted = axis === 0
       ? extractTopSlice(panelFloats, numCols, numRows, numSlices, sliceIndexValue, shift)
       : extractOblique(panelFloats, numCols, numRows, numSlices, segment.start, segment.stop, shift);
@@ -2282,6 +2367,9 @@ function Show3DSlices() {
     let imag: Float32Array;
     if (displayFFTRef.current) {
       const result = await displayFFTRef.current.fft2D(zeroPadTopLeft(data, sliceW, sliceH, paddedW, paddedH), new Float32Array(paddedW * paddedH), paddedW, paddedH, false);
+      if (!showFftRef.current || expectedGeneration !== fftComputeGenerationRef.current || dataToken !== fftDataTokenRef.current) {
+        return false;
+      }
       real = result.real;
       imag = result.imag;
     } else {
@@ -2308,7 +2396,8 @@ function Show3DSlices() {
     state.pending = null;
     state.inFlight = true;
     state.lastStartMs = now;
-    Promise.all(pending.axes.map(axis => computeLiveFftAxis(axis, pending.sliceIndex, pending.segment, pending.shift)))
+    const generation = ++fftComputeGenerationRef.current;
+    Promise.all(pending.axes.map(axis => computeLiveFftAxis(axis, pending.sliceIndex, pending.segment, pending.shift, generation)))
       .then(results => {
         if (results.some(Boolean)) setFftVersion((version) => version + 1);
       })
@@ -2348,6 +2437,9 @@ function Show3DSlices() {
   // above the paint), and marks them unpainted so the paint draws both planes again. Run after the paint, it dropped
   // the copies just painted: the next redraw that reuses them (Smooth, the GPU becoming ready) drew a blank Top panel.
   React.useLayoutEffect(() => {
+    fftComputeGenerationRef.current += 1;
+    fftClickSeqRef.current += 1;
+    fftMagReadPromiseRef.current = [null, null];
     sliceOffscreenRefs.current = [null, null];
     prevCacheRef.current = { ...prevCacheRef.current, panelFloats: null };
     sliceImgDataRefs.current = [null, null];
@@ -2357,6 +2449,11 @@ function Show3DSlices() {
     gpuFftComputedKeyRef.current = [null, null];
     gpuFftRangeKeyRef.current = [null, null];
     gpuFftRenderKeyRef.current = [null, null];
+    if (fftGpuActiveRef.current[0] || fftGpuActiveRef.current[1]) {
+      fftGpuActiveRef.current = [false, false];
+      setFftGpuActiveState([false, false]);
+    }
+    setFftClickInfo(null);
     liveFftSchedulerRef.current.pending = null;
     volUploadedKeyRef.current = null;
     gpuVolReadyRef.current = false;
@@ -2421,16 +2518,19 @@ function Show3DSlices() {
     return () => surfaces.forEach(surface => surface?.removeEventListener("wheel", preventScroll));
   }, [panelFloats, showFft, webgpuSupported]);
 
-  const histogramSample = React.useMemo(() => makeHistogramSample(panelFloats), [panelFloats]);
-  const histCacheRef = React.useRef<{ data: VolumeArray | null; linear: CachedHistStats | null; log: CachedHistStats | null }>({
-    data: null,
+  const histogramSample = React.useMemo(
+    () => makeHistogramSample(panelFloats, 65_536, numCols),
+    [panelFloats, numCols],
+  );
+  const histCacheRef = React.useRef<{ sample: Float32Array | null; linear: CachedHistStats | null; log: CachedHistStats | null }>({
+    sample: null,
     linear: null,
     log: null,
   });
   const currentHistStats = React.useMemo(() => {
     if (!histogramSample || histogramSample.length === 0) return null;
-    if (histCacheRef.current.data !== panelFloats) {
-      histCacheRef.current = { data: panelFloats, linear: null, log: null };
+    if (histCacheRef.current.sample !== histogramSample) {
+      histCacheRef.current = { sample: histogramSample, linear: null, log: null };
     }
     if (!logScale) {
       histCacheRef.current.linear ??= buildHistogramStats(histogramSample);
@@ -2438,7 +2538,7 @@ function Show3DSlices() {
     }
     histCacheRef.current.log ??= buildHistogramStats(applyLogScale(histogramSample));
     return histCacheRef.current.log;
-  }, [histogramSample, logScale, panelFloats]);
+  }, [histogramSample, logScale]);
 
   const displayDataRange = React.useMemo(() => {
     return resolveDisplayBounds(
@@ -2449,6 +2549,10 @@ function Show3DSlices() {
       logScale,
     );
   }, [imageDataRange, traitVmin, traitVmax, logScale]);
+  const histogramBins256 = React.useMemo(
+    () => (currentHistStats ? buildHistogramBins256(currentHistStats.sample, displayDataRange.min, displayDataRange.max) : null),
+    [currentHistStats, displayDataRange.min, displayDataRange.max],
+  );
   // Explicit vmin/vmax are the window as given: Auto never narrows them to
   // percentiles, so it is only active while both limits are unset.
   const hasExplicitLimits = traitVmin != null || traitVmax != null;
@@ -2564,16 +2668,14 @@ function Show3DSlices() {
     renderer.uploadVolume(panelFloats, numCols, numRows, numSlices);
   }, [panelFloats, numCols, numRows, numSlices, rendererReady]);
 
-  // Upload colormap. When flip, reverse the LUT entry order so the 3D volume
-  // inverts contrast the same way slice panels do (slices negate the data and
-  // swap vmin/vmax, equivalent to reversing the colormap lookup). LUT is
-  // 256 RGB triplets (768 bytes); reverse per-entry, not per-byte.
+  // Upload colormap (flip is handled in the volume raycaster shader so both
+  // color lookup and alpha accumulation invert together).
   React.useEffect(() => {
     const renderer = volumeRendererRef.current;
     if (!renderer) return;
     const lut = COLORMAPS[cmap] || COLORMAPS.inferno;
-    renderer.uploadColormap(flip ? reverseLut(lut) : lut);
-  }, [cmap, rendererReady, flip]);
+    renderer.uploadColormap(lut);
+  }, [cmap, rendererReady]);
 
   // Map slider %s + optional traitVmin/Vmax to the volume texture's [0,1] display space
   // (using signedLog1p bounds when logScale is active, matching the 2D slice shaders).
@@ -2584,8 +2686,8 @@ function Show3DSlices() {
     const rawMin = isLog ? signedLog1p(rawRange.min) : rawRange.min;
     const rawMax = isLog ? signedLog1p(rawRange.max) : rawRange.max;
     const rawSpan = rawMax - rawMin;
-    if (rawSpan <= 0) return { vmin: 0, vmax: 1 };
     const { vmin: winMin, vmax: winMax } = volumeDisplayWindow(dispRange, minPct, maxPct, false);
+    if (rawSpan <= 0) return winMax <= winMin ? { vmin: 0, vmax: 0 } : { vmin: 0, vmax: 1 };
     return {
       vmin: (winMin - rawMin) / rawSpan,
       vmax: (winMax - rawMin) / rawSpan,
@@ -2660,17 +2762,20 @@ function Show3DSlices() {
   }
 
   // Keep render params in ref for direct rAF rendering (bypasses React during drag)
+  const liveObliqueForVolume = liveObliqueRef.current;
+  const liveVolumeControls = pendingVolumeControlsRef.current;
   const volumeRenderParams = {
     ...liveSliceParamsRef.current, numCols, numRows, numSlices,
-    opacity: opacityA, brightness: 1.0, slicePlaneMask, slicePlaneOpacity,
-    obliqueAngleDeg: obliqueAngle,
-    obliqueStartCol: obliqueSegment.start.col,
-    obliqueStartRow: obliqueSegment.start.row,
-    obliqueEndCol: obliqueSegment.stop.col,
-    obliqueEndRow: obliqueSegment.stop.row,
-    rowShiftPxPerSlice: gpuSliceParams.rowShift,
-    colShiftPxPerSlice: gpuSliceParams.colShift,
-    logScale,
+    opacity: liveVolumeControls.opacity, brightness: 1.0, slicePlaneMask, slicePlaneOpacity: liveVolumeControls.slicePlaneOpacity,
+    obliqueAngleDeg: liveObliqueForVolume.angleDeg,
+    obliqueStartCol: liveObliqueForVolume.start.col,
+    obliqueStartRow: liveObliqueForVolume.start.row,
+    obliqueEndCol: liveObliqueForVolume.stop.col,
+    obliqueEndRow: liveObliqueForVolume.stop.row,
+    rowShiftPxPerSlice: alignmentActive ? liveRowShiftRef.current : 0,
+    colShiftPxPerSlice: alignmentActive ? liveColShiftRef.current : 0,
+    logScale: Boolean(logScale),
+    flip: Boolean(flip),
     vmin: volTexRange.vmin, vmax: volTexRange.vmax,
   };
   const volumeRenderParamsRef = React.useRef(volumeRenderParams);
@@ -2796,6 +2901,10 @@ function Show3DSlices() {
     });
   };
   const handleVolumeControlCommit = (key: "opacity" | "slicePlaneOpacity", value: number) => {
+    if (volumeControlsRafRef.current != null) {
+      cancelAnimationFrame(volumeControlsRafRef.current);
+      volumeControlsRafRef.current = null;
+    }
     pendingVolumeControlsRef.current = { ...pendingVolumeControlsRef.current, [key]: value };
     const next = pendingVolumeControlsRef.current;
     volumeRenderParamsRef.current = {
@@ -3435,9 +3544,28 @@ function Show3DSlices() {
   });
 
   React.useEffect(() => {
+    fftClickSeqRef.current += 1;
+    setFftClickInfo(null);
+    if (!showFft) fftComputeGenerationRef.current += 1;
+  }, [showFft, fftWindow, gpuSliceParams.rowShift, gpuSliceParams.colShift]);
+  React.useEffect(() => {
+    if (fftClickInfoRef.current?.axis === 0) {
+      fftClickSeqRef.current += 1;
+      setFftClickInfo((prev) => (prev?.axis === 0 ? null : prev));
+    }
+  }, [sliceIndex]);
+  React.useEffect(() => {
+    if (fftClickInfoRef.current?.axis === 1) {
+      fftClickSeqRef.current += 1;
+      setFftClickInfo((prev) => (prev?.axis === 1 ? null : prev));
+    }
+  }, [obliqueSegment, obliqueAngle]);
+
+  React.useEffect(() => {
     if (!showFft || !panelFloats || panelFloats.length === 0) {
       // Release FFT caches when toggling off (each is up to 64 MB per axis).
       if (prevFFTCacheRef.current.showFft && !showFft) {
+        fftComputeGenerationRef.current += 1;
         for (let axis = 0; axis < sliceDims.length; axis++) {
           fftMagCacheRefs.current[axis] = null;
           fftOffscreenRefs.current[axis] = null;
@@ -3518,10 +3646,12 @@ function Show3DSlices() {
         if (fftWindow) applyHannWindow2D(data, sliceW, sliceH);
         const paddedW = nextPow2(sliceW);
         const paddedH = nextPow2(sliceH);
+        const dataToken = fftDataTokenRef.current;
         let real: Float32Array;
         let imag: Float32Array;
         if (displayFFTRef.current) {
           const result = await displayFFTRef.current.fft2D(zeroPadTopLeft(data, sliceW, sliceH, paddedW, paddedH), new Float32Array(paddedW * paddedH), paddedW, paddedH, false);
+          if (cancelled || generation !== fftComputeGenerationRef.current || dataToken !== fftDataTokenRef.current) return;
           real = result.real;
           imag = result.imag;
         } else {
@@ -3996,6 +4126,7 @@ function Show3DSlices() {
       setPanelCursor(0, "crosshair");
     }
   };
+  const obliqueEndpointDraggedRef = React.useRef(false);
   const paintObliqueLiveNow = (
     start: ImagePoint,
     stop: ImagePoint,
@@ -4004,6 +4135,10 @@ function Show3DSlices() {
     row: number,
     offset: number | null,
   ) => {
+    if (fftClickInfoRef.current?.axis === 1) {
+      fftClickSeqRef.current += 1;
+      setFftClickInfo(null);
+    }
     const curSlice = liveSliceParamsRef.current.sliceIndex;
     liveSliceParamsRef.current = { sliceIndex: curSlice, colIndex: col, rowIndex: row };
     const paint = paintParamsRef.current;
@@ -4046,6 +4181,10 @@ function Show3DSlices() {
     row: number,
     offset: number | null,
   ) => {
+    if (fftClickInfoRef.current?.axis === 1) {
+      fftClickSeqRef.current += 1;
+      setFftClickInfo(null);
+    }
     const nextCol = clampNumber(Math.round(col), 0, Math.max(0, numCols - 1));
     const nextRow = clampNumber(Math.round(row), 0, Math.max(0, numRows - 1));
     liveObliqueRef.current = { angleDeg, start, stop, explicit: true, offset };
@@ -4087,6 +4226,7 @@ function Show3DSlices() {
       cancelAnimationFrame(obliqueDragRafRef.current);
       obliqueDragRafRef.current = null;
     }
+    obliqueEndpointDraggedRef.current = false;
     const nextCol = clampNumber(Math.round((start.col + stop.col) / 2), 0, Math.max(0, numCols - 1));
     const nextRow = clampNumber(Math.round((start.row + stop.row) / 2), 0, Math.max(0, numRows - 1));
     liveObliqueDirtyRef.current = false;
@@ -4107,9 +4247,14 @@ function Show3DSlices() {
   };
   const commitPendingObliqueDragRef = React.useRef<() => void>(() => {});
   commitPendingObliqueDragRef.current = () => {
-    if (!liveObliqueDirtyRef.current) return;
+    const wasEndpointDrag = obliqueEndpointDraggedRef.current;
+    obliqueEndpointDraggedRef.current = false;
+    if (!liveObliqueDirtyRef.current) {
+      if (wasEndpointDrag) setObliqueAngleBounds(null);
+      return;
+    }
     const live = liveObliqueRef.current;
-    commitObliqueGeometry(live.start, live.stop, live.angleDeg);
+    commitObliqueGeometry(live.start, live.stop, live.angleDeg, wasEndpointDrag ? { angleBounds: null } : {});
   };
   const applyObliqueAngle = (nextAngle: number) => {
     const live = liveObliqueRef.current;
@@ -4117,6 +4262,7 @@ function Show3DSlices() {
     commitObliqueGeometry(geom.start, geom.stop, nextAngle);
   };
   const updateObliqueFromEndpoints = (moving: ImagePoint, opposite: ImagePoint) => {
+    obliqueEndpointDraggedRef.current = true;
     const start = clampPointToImage(moving, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
     const stop = clampPointToImage(opposite, numCols, numRows, OBLIQUE_PROFILE_EDGE_INSET);
     const centerCol = (start.col + stop.col) / 2;
@@ -4578,6 +4724,14 @@ function Show3DSlices() {
     }
   };
 
+  const handleFftMouseLeave = () => {
+    fftClickStartRef.current = null;
+    if (fftPanDragRef.current === null) return;
+    fftPanDragRef.current = null;
+    if (fftZoomRafRef.current) { cancelAnimationFrame(fftZoomRafRef.current); fftZoomRafRef.current = 0; }
+    commitLiveFftZoomsNow();
+  };
+
   // A stationary click measures the d-spacing at the nearest FFT peak. The drag
   // ends before the async peak refinement, so a failed refinement cannot leave
   // the panel panning under a released button.
@@ -4602,18 +4756,50 @@ function Show3DSlices() {
     let imgCol = ((mouseX - centerX - view.panX) / view.zoom + centerX) / canvasW * fftW;
     let imgRow = ((mouseY - centerY - view.panY) / view.zoom + centerY) / canvasH * fftH;
     if (imgCol < 0 || imgCol >= fftW || imgRow < 0 || imgRow >= fftH) return;
+    const clickSeq = ++fftClickSeqRef.current;
+    const expectedDataToken = fftDataTokenRef.current;
+    const expectedComputedKey = gpuFftComputedKeyRef.current[axis];
     let cachedMag = fftMagCacheRefs.current[axis];
     if (!cachedMag && fftGpuActiveRef.current[axis]) {
-      try {
-        const read = await fftGpuEnginesRef.current[axis]?.readMagnitudeAsync();
-        if (read && read.width === fftW && read.height === fftH) {
-          cachedMag = read.data;
-          fftMagCacheRefs.current[axis] = cachedMag;
+      const engine = fftGpuEnginesRef.current[axis];
+      if (!engine) return;
+      const runSerializedRead = async (): Promise<Float32Array | null> => {
+        const prior = fftMagReadPromiseRef.current[axis];
+        if (prior) {
+          try { await prior; } catch { /* ignore */ }
         }
+        if (clickSeq !== fftClickSeqRef.current) return null;
+        if (fftMagCacheRefs.current[axis] && gpuFftComputedKeyRef.current[axis] === expectedComputedKey) {
+          return fftMagCacheRefs.current[axis];
+        }
+        const readPromise = engine.readMagnitudeAsync();
+        fftMagReadPromiseRef.current[axis] = readPromise;
+        try {
+          const read = await readPromise;
+          if (
+            read &&
+            read.width === fftW &&
+            read.height === fftH &&
+            expectedComputedKey === gpuFftComputedKeyRef.current[axis] &&
+            expectedDataToken === fftDataTokenRef.current
+          ) {
+            fftMagCacheRefs.current[axis] = read.data;
+            return read.data;
+          }
+          return null;
+        } finally {
+          if (fftMagReadPromiseRef.current[axis] === readPromise) {
+            fftMagReadPromiseRef.current[axis] = null;
+          }
+        }
+      };
+      try {
+        cachedMag = await runSerializedRead();
       } catch (error) {
         console.error("[Show3DSlices] WebGPU FFT magnitude readback failed", error);
         return;
       }
+      if (clickSeq !== fftClickSeqRef.current) return;
     }
     if (cachedMag) {
       let snapped: { row: number; col: number };
@@ -4623,6 +4809,7 @@ function Show3DSlices() {
         console.error("[Show3DSlices] WebGPU FFT peak refinement failed", error);
         return;
       }
+      if (clickSeq !== fftClickSeqRef.current) return;
       imgCol = snapped.col;
       imgRow = snapped.row;
     }
@@ -4635,7 +4822,7 @@ function Show3DSlices() {
     }
     let spatialFreq: number | null = null;
     let dSpacing: number | null = null;
-    const { row: rowSpacing, col: colSpacing } = panelSampling(voxelSizeA, obliqueAngle)[axis];
+    const { row: rowSpacing, col: colSpacing } = panelSampling(voxelSizeA, liveObliqueRef.current.angleDeg)[axis];
     if (rowSpacing > 0 && colSpacing > 0) {
       ({ spatialFrequency: spatialFreq, dSpacing } = reciprocalCoordinatesFromShiftedOffset(dcRow, dcCol, fftH, fftW, rowSpacing, colSpacing));
     }
@@ -4783,6 +4970,10 @@ function Show3DSlices() {
     liveSliceParamsRef.current = { sliceIndex: next[0], rowIndex: next[1], colIndex: next[2] };
     volumeRenderParamsRef.current = { ...volumeRenderParamsRef.current, ...liveSliceParamsRef.current };
     if (axis === 0) {
+      if (fftClickInfoRef.current?.axis === 0) {
+        fftClickSeqRef.current += 1;
+        setFftClickInfo(null);
+      }
       topSliceControlRef.current?.setLiveSlice(next[0]);
       const cs0 = canvasSizesRef.current[0];
       if (cs0 && canvasRefs.current[0]) {
@@ -4857,6 +5048,11 @@ function Show3DSlices() {
     commitPendingObliqueDragRef.current();
   };
   const stopPlaybackAndRewind = () => {
+    if (sliderPaintRafRef.current != null) {
+      cancelAnimationFrame(sliderPaintRafRef.current);
+      sliderPaintRafRef.current = null;
+    }
+    pendingPaintRef.current.clear();
     setPlaying(false);
     const axes = playbackAxis === 3 ? [0, 1] : [playbackAxis];
     const next = [...sliceValuesRef.current];
@@ -4878,6 +5074,11 @@ function Show3DSlices() {
     paintAndTrackRef.current?.(0, value);
   }, []);
   const handleTopCommitSlice = React.useCallback((value: number) => {
+    if (sliderPaintRafRef.current != null) {
+      cancelAnimationFrame(sliderPaintRafRef.current);
+      sliderPaintRafRef.current = null;
+    }
+    pendingPaintRef.current.clear();
     setSliceIndex(value);
   }, [setSliceIndex]);
   const handleTopLiveLoopRange = React.useCallback((start: number, end: number) => {
@@ -4905,6 +5106,11 @@ function Show3DSlices() {
       cancelAnimationFrame(loopRangeRafRef.current);
       loopRangeRafRef.current = null;
     }
+    if (sliderPaintRafRef.current != null) {
+      cancelAnimationFrame(sliderPaintRafRef.current);
+      sliderPaintRafRef.current = null;
+    }
+    pendingPaintRef.current.clear();
     const startsChanged = start !== loopStartsRef.current[0];
     const endsChanged = end !== loopEndsRef.current[0];
     pendingLoopRangeRef.current = null;
@@ -5198,7 +5404,7 @@ function Show3DSlices() {
       {controlsVisible && (
         <>
       <Typography sx={{ ...controlLabel }}>FFT</Typography>
-      <Switch checked={showFft} onChange={(event) => setShowFft(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle FFT power spectrum panels")} />
+      <Switch checked={Boolean(showFft)} onChange={(event) => setShowFft(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle FFT power spectrum panels")} />
       {(exportEnabled || canDownloadCurrentHtml) && (
         <>
         <Button
@@ -5327,17 +5533,17 @@ function Show3DSlices() {
                 </Box>
                 <Box sx={controlPair}>
                   <Typography sx={{ ...controlLabel }}>Ortho</Typography>
-                  <Switch checked={orthographic} onChange={(event) => setOrthographic(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle orthographic 3D projection")} />
+                  <Switch checked={Boolean(orthographic)} onChange={(event) => setOrthographic(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle orthographic 3D projection")} />
                 </Box>
                 {anySlicePlaneVisible && (
                   <Box sx={controlPair}>
                     <Typography sx={{ ...controlLabel }}>Opacity</Typography>
-                    <LiveNumberSlider value={slicePlaneOpacity} min={0.05} max={1} step={0.05} onLiveChange={(value) => handleVolumeControlChange("slicePlaneOpacity", value)} onCommit={(value) => handleVolumeControlCommit("slicePlaneOpacity", value)} sx={{ ...sliderStyles.small, width: 50 }} ariaLabel="Slice plane opacity" />
+                    <LiveNumberSlider value={safeSlicePlaneOpacity} min={0.05} max={1} step={0.05} onLiveChange={(value) => handleVolumeControlChange("slicePlaneOpacity", value)} onCommit={(value) => handleVolumeControlCommit("slicePlaneOpacity", value)} sx={{ ...sliderStyles.small, width: 50 }} ariaLabel="Slice plane opacity" />
                   </Box>
                 )}
                 <Box sx={controlPair}>
                   <Typography sx={{ ...controlLabel }}>Vol Strength</Typography>
-                  <LiveNumberSlider value={opacityA} min={0} max={1} step={0.05} onLiveChange={(value) => handleVolumeControlChange("opacity", value)} onCommit={(value) => handleVolumeControlCommit("opacity", value)} sx={{ ...sliderStyles.small, width: 50 }} ariaLabel="Volume strength" />
+                  <LiveNumberSlider value={safeOpacityA} min={0} max={1} step={0.05} onLiveChange={(value) => handleVolumeControlChange("opacity", value)} onCommit={(value) => handleVolumeControlCommit("opacity", value)} sx={{ ...sliderStyles.small, width: 50 }} ariaLabel="Volume strength" />
                 </Box>
               </Box>
               )}
@@ -5556,7 +5762,7 @@ function Show3DSlices() {
                     onMouseDown={(event) => handleFftMouseDown(event, axis)}
                     onMouseMove={(event) => handleFftMouseMove(event, axis)}
                     onMouseUp={(event) => handleFftMouseUp(event, axis)}
-                    onMouseLeave={() => { fftClickStartRef.current = null; fftPanDragRef.current = null; }}
+                    onMouseLeave={handleFftMouseLeave}
                     onWheel={(event) => handleFftWheel(event, axis)}
                     onDoubleClick={() => handleFftDoubleClick(axis)}
                   >
@@ -5651,13 +5857,13 @@ function Show3DSlices() {
             <MenuItem value="log">Log</MenuItem>
           </Select>
           <Typography sx={{ ...controlLabel }}>FFT Color</Typography>
-          <Select value={fftColormap} onChange={(event) => setFftColormap(String(event.target.value))} size="small" sx={{ ...denseSelect, minWidth: 60 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "FFT colormap" }}>
+          <Select value={fftColormap || "inferno"} onChange={(event) => setFftColormap(String(event.target.value))} size="small" sx={{ ...denseSelect, minWidth: 60 }} MenuProps={themedMenuProps} inputProps={{ "aria-label": "FFT colormap" }}>
             {COLORMAP_NAMES.map((name) => (<MenuItem key={name} value={name}>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>))}
           </Select>
           <Typography sx={{ ...controlLabel }}>FFT Auto</Typography>
-          <Switch checked={fftAuto} onChange={(event) => setFftAuto(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle automatic FFT contrast")} />
+          <Switch checked={Boolean(fftAuto)} onChange={(event) => setFftAuto(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle automatic FFT contrast")} />
           <Typography sx={{ ...controlLabel }} title="Apply a Hann window before zero-padding each slice FFT to reduce edge leakage.">Window</Typography>
-          <Switch checked={!!fftWindow} onChange={(event) => setFftWindow(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle Hann window before FFT")} />
+          <Switch checked={Boolean(fftWindow)} onChange={(event) => setFftWindow(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle Hann window before FFT")} />
         </Box>
       )}
       {/* Controls row with histogram anchored to the slice panel columns. */}
@@ -5678,13 +5884,13 @@ function Show3DSlices() {
           <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, justifyContent: "flex-start", minWidth: 0 }}>
             <Box sx={contentControlRow}>
               <Typography sx={{ ...controlLabel }}>Color</Typography>
-              <Select size="small" value={cmap} onChange={(event) => setCmap(event.target.value)} MenuProps={themedMenuProps} sx={{ ...denseSelect, minWidth: 60 }} inputProps={{ "aria-label": "Image colormap" }}>
+              <Select size="small" value={cmap || "inferno"} onChange={(event) => setCmap(event.target.value)} MenuProps={themedMenuProps} sx={{ ...denseSelect, minWidth: 60 }} inputProps={{ "aria-label": "Image colormap" }}>
                 {COLORMAP_NAMES.map((name) => (<MenuItem key={name} value={name}>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>))}
               </Select>
               <Typography sx={{ ...controlLabel }}>Colorbar</Typography>
-              <Switch checked={showColorbar} onChange={(event) => setShowColorbar(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle colorbar overlay")} />
+              <Switch checked={Boolean(showColorbar)} onChange={(event) => setShowColorbar(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle colorbar overlay")} />
               <Typography sx={{ ...controlLabel }} title="CSS bilinear interpolation on image canvas. Off = pixelated.">Smooth</Typography>
-              <Switch checked={smooth} onChange={(event) => setSmooth(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle bilinear smoothing")} />
+              <Switch checked={Boolean(smooth)} onChange={(event) => setSmooth(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle bilinear smoothing")} />
             </Box>
             <Box sx={contentControlRow}>
               <Box sx={controlPair}>
@@ -5693,15 +5899,15 @@ function Show3DSlices() {
               </Box>
               <Box sx={controlPair}>
                 <Typography sx={clickableControlLabel} title="Negate displayed values. Useful when phase sign is inverted." onClick={() => setFlip(!flip)}>Flip</Typography>
-                <Switch checked={flip} onChange={(event) => setFlip(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Flip (negate) displayed values")} />
+                <Switch checked={Boolean(flip)} onChange={(event) => setFlip(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Flip (negate) displayed values")} />
               </Box>
               <Box sx={controlPair}>
                 <Typography sx={{ ...controlLabel }} title="Log scale (signed log1p). Useful for high-dynamic-range volumes.">Log</Typography>
-                <Switch checked={logScale} onChange={(event) => setLogScale(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle log scale (signed log1p) display")} />
+                <Switch checked={Boolean(logScale)} onChange={(event) => setLogScale(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle log scale (signed log1p) display")} />
               </Box>
               <Box sx={controlPair}>
                 <Typography sx={{ ...controlLabel }} title={hasExplicitLimits ? "Off while vmin or vmax is set: the window is used as given" : undefined}>Auto</Typography>
-                <Switch checked={autoActive} disabled={hasExplicitLimits} onChange={(event) => handleAutoContrastChange(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle automatic percentile-based contrast")} />
+                <Switch checked={Boolean(autoActive)} disabled={hasExplicitLimits} onChange={(event) => handleAutoContrastChange(event.target.checked)} size="small" sx={switchStyles.small} slotProps={switchInputSlot("Toggle automatic percentile-based contrast")} />
               </Box>
               <Button
                 size="small"
@@ -5818,7 +6024,7 @@ function Show3DSlices() {
             <Box sx={{ display: "flex", flexDirection: "column", alignItems: "flex-end", justifyContent: "flex-start" }}>
               <Histogram
                 data={null}
-                bins={currentHistStats?.bins256 ?? null}
+                bins={histogramBins256}
                 vminPct={effectiveImageVminPct}
                 vmaxPct={effectiveImageVmaxPct}
                 onRangeChange={commitContrastRange}
@@ -5884,11 +6090,11 @@ function Show3DSlices() {
         </Box>
         <Box sx={controlPair}>
           <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>Loop</Typography>
-          <Switch size="small" checked={loop} onChange={() => setLoop(!loop)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle loop playback")} />
+          <Switch size="small" checked={Boolean(loop)} onChange={() => setLoop(!loop)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle loop playback")} />
         </Box>
         <Box sx={controlPair}>
           <Typography sx={{ ...controlLabel, color: themeColors.textMuted, flexShrink: 0 }}>Bounce</Typography>
-          <Switch size="small" checked={boomerang} onChange={() => setBoomerang(!boomerang)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle bounce (ping-pong) playback")} />
+          <Switch size="small" checked={Boolean(boomerang)} onChange={() => setBoomerang(!boomerang)} sx={{ ...switchStyles.small, flexShrink: 0 }} slotProps={switchInputSlot("Toggle bounce (ping-pong) playback")} />
         </Box>
       </Box>}
     </Box>

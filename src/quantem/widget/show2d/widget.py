@@ -1512,8 +1512,6 @@ class Show2D(
             self._compute_all_stats()
             self._update_all_frames()
             announce_browser_limit("Show2D", len(self.frame_bytes) + len(self.panel_stack_bytes), self.display_bin)
-            if self.value_flip:
-                self._negate_pixels()
         self._updating_panel_frames = False
 
     def _auto_display_bin(self, n_images: int, height: int, width: int) -> int:
@@ -1600,7 +1598,8 @@ class Show2D(
         # The saved frame is native (full resolution, before any display bin), mirrored like the
         # panel, with the panel's own colormap and the browser's contrast window for it.
         panel_rgb = self._rgb_frames[panel_index]
-        frame = self._flipped(self._data[panel_index], panel_index)
+        raw_frame = self._flipped(self._data[panel_index], panel_index)
+        frame = -raw_frame if (self.value_flip and panel_rgb is None) else raw_frame
         cmap_name = self._panel_cmap_for_index(panel_index)
         pixel_size = self.pixel_size / self._display_bin
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1913,32 +1912,6 @@ class Show2D(
             (self.image_rotations[panel] if panel < len(self.image_rotations) else 0) % 4
             for panel in range(n_panels)
         ]
-
-    @traitlets.observe("value_flip")
-    def _on_value_flip(self, change):
-        if bool(change["new"]) != bool(change["old"]):
-            self._negate_pixels()
-
-    def _negate_pixels(self):
-        """Negate the widget's own pixel copies (never the caller's array) once each, swap the contrast limits,
-        and resend. Views of an array already negated are skipped."""
-        done = []
-        arrays = [self._data, getattr(self, "_display_data", None),
-                  *(getattr(self, "_panel_stacks", None) or []), *(getattr(self, "_display_panel_stacks", None) or [])]
-        for array in arrays:
-            if not isinstance(array, np.ndarray) or array.size == 0 or array.dtype.kind != "f":
-                continue
-            if any(np.shares_memory(array, other) for other in done):
-                continue
-            np.negative(array, out=array)
-            done.append(array)
-        if self.vmin is not None or self.vmax is not None:
-            self.vmin, self.vmax = (None if self.vmax is None else -self.vmax), (None if self.vmin is None else -self.vmin)
-        if self.vmins is not None and self.vmaxs is not None:
-            self.vmins, self.vmaxs = ([None if v is None else -v for v in self.vmaxs],
-                                      [None if v is None else -v for v in self.vmins])
-        self._compute_all_stats()
-        self._update_all_frames()
 
     @traitlets.observe("image_rotations")
     def _on_image_rotations_changed(self, change):

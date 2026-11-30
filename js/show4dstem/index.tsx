@@ -44,7 +44,7 @@ import { COLORMAPS, COLORMAP_NAMES, GPUColormapEngine, applyColormap, reverseLut
 import { DisplayFFT, getDisplayFFT, fft2dAsync, fftshift, computeMagnitude, autoEnhanceFFT, nextPow2, applyHannWindow2D, fftClickReadout, zeroPadTopLeft } from "../display/fft";
 import { GPUFftDisplayEngine, type FftDisplayOptions } from "../display/fftDisplay";
 import { cropMaskedRegion, findFFTPeakBrowser, sampleLineProfileBrowser } from "../display/geometry";
-import { computePaddedIdpcGpuBuffer, isPow2Dims } from "./idpcPadded";
+import { computePaddedIdpcCpu, computePaddedIdpcGpuBuffer, isPow2Dims } from "./idpcPadded";
 import { reduceComputeFramesByMode, type ScanChunkBuffer } from "./scanRoiReduce";
 import { resolveFftClickSnap } from "./fftClickSnap";
 import { computeRowColumnMetrics, computeViCanvasSizePx } from "./layoutSizing";
@@ -1600,7 +1600,9 @@ const CompareVirtualGrid = React.memo(function CompareVirtualGrid({
     engine: GPUColormapEngine; context: GPUCanvasContext;
   }>());
   React.useEffect(() => () => {
-    for (const {context} of gpuContextsRef.current.values()) context.unconfigure();
+    for (const {context} of gpuContextsRef.current.values()) {
+      try { context.unconfigure(); } catch {}
+    }
     gpuContextsRef.current.clear();
   }, []);
   const canvasDrawCacheRef = React.useRef(new Map<number, {
@@ -1713,7 +1715,7 @@ const CompareVirtualGrid = React.memo(function CompareVirtualGrid({
     // an offscreen presentation texture can return black after compositing.
     for (const [canvas, target] of gpuContextsRef.current) {
       if (!canvas.isConnected || target.engine !== gpuEngine) {
-        target.context.unconfigure();
+        try { target.context.unconfigure(); } catch {}
         gpuContextsRef.current.delete(canvas);
       }
     }
@@ -1722,7 +1724,7 @@ const CompareVirtualGrid = React.memo(function CompareVirtualGrid({
     for (const panel of panels) {
       let target = gpuContextsRef.current.get(panel.canvas);
       if (!target || panel.canvas.width !== shapeCols || panel.canvas.height !== shapeRows) {
-        target?.context.unconfigure();
+        try { target?.context.unconfigure(); } catch {}
         const context = gpuEngine.configureCanvas(panel.canvas, shapeCols, shapeRows);
         if (!context) continue;
         target = {engine: gpuEngine, context};
@@ -3306,6 +3308,9 @@ function Show4DSTEM() {
   const finishDpRoiInteraction = React.useCallback(() => {
     const wasInteractive = dpRoiInteractiveRef.current;
     dpRoiInteractiveRef.current = false;
+    if (wasInteractive) {
+      setDpRoiInteractive(false);
+    }
     if (compareViLiveRafRef.current !== null) {
       cancelAnimationFrame(compareViLiveRafRef.current);
       compareViLiveRafRef.current = null;
@@ -3424,10 +3429,13 @@ function Show4DSTEM() {
   const compareGpuRangesRef = React.useRef(new Map<number, { min: number; max: number }>());
   const compareGpuHistogramGenRef = React.useRef(0);
   const compareHistogramPendingSettleRef = React.useRef(false);
+  const [dpRoiInteractive, setDpRoiInteractive] = React.useState(false);
+  const compareRangesDirtyRef = React.useRef(false);
   const beginDpRoiInteraction = React.useCallback(() => {
     if (!dpRoiInteractiveRef.current) {
       compareGpuHistogramGenRef.current++;
       compareHistogramPendingSettleRef.current = true;
+      setDpRoiInteractive(true);
     }
     dpRoiInteractiveRef.current = true;
   }, []);
@@ -3445,11 +3453,23 @@ function Show4DSTEM() {
   const viPersistentSlotBufRef = React.useRef<{ buffer: GPUBuffer; device: GPUDevice; byteLength: number } | null>(null);
   const viSlotSourceBufferRef = React.useRef<{ buffer: GPUBuffer; width: number; height: number; source: ViGpuSource } | null>(null);
   const viGpuRenderNowRef = React.useRef<(() => boolean) | null>(null);
+  const virtualGpuCaptureRef = React.useRef<(() => Promise<HTMLCanvasElement>) | null>(null);
+  const virtualGpuContextRef = React.useRef<{ engine: GPUColormapEngine; context: GPUCanvasContext } | null>(null);
+  const fftGpuContextRef = React.useRef<{ engine: GPUColormapEngine; context: GPUCanvasContext; w: number; h: number } | null>(null);
   const fftGpuEngineRef = React.useRef<GPUFftDisplayEngine | null>(null);
   const fftGpuReadyRef = React.useRef(false);
   const [fftGpuReady, setFftGpuReady] = React.useState(false);
+  const unconfigureGpuContext = React.useCallback((context: GPUCanvasContext | null | undefined) => {
+    if (!context) return;
+    try { context.unconfigure(); } catch {}
+  }, []);
   const ensureViGpuColormap = React.useCallback((device: GPUDevice): GPUColormapEngine => {
     if (!viGpuColormapRef.current || viGpuColormapDeviceRef.current !== device) {
+      unconfigureGpuContext(virtualGpuContextRef.current?.context);
+      virtualGpuContextRef.current = null;
+      virtualGpuCaptureRef.current = null;
+      unconfigureGpuContext(fftGpuContextRef.current?.context);
+      fftGpuContextRef.current = null;
       fftGpuEngineRef.current?.dispose();
       fftGpuEngineRef.current = null;
       fftGpuReadyRef.current = false;
@@ -3464,7 +3484,7 @@ function Show4DSTEM() {
       viGpuColormapDeviceRef.current = device;
     }
     return viGpuColormapRef.current;
-  }, []);
+  }, [unconfigureGpuContext]);
   const clearViGpuDisplay = React.useCallback(() => {
     viSlotSourceBufferRef.current = null;
     if (!viGpuImageRef.current) return;
@@ -3475,6 +3495,11 @@ function Show4DSTEM() {
   React.useEffect(() => () => {
     viGpuImageRef.current = null;
     viSlotSourceBufferRef.current = null;
+    unconfigureGpuContext(virtualGpuContextRef.current?.context);
+    virtualGpuContextRef.current = null;
+    virtualGpuCaptureRef.current = null;
+    unconfigureGpuContext(fftGpuContextRef.current?.context);
+    fftGpuContextRef.current = null;
     if (viPersistentSlotBufRef.current) {
       try { viPersistentSlotBufRef.current.buffer.destroy(); } catch {}
       viPersistentSlotBufRef.current = null;
@@ -3485,7 +3510,7 @@ function Show4DSTEM() {
     viGpuColormapRef.current?.destroy();
     viGpuColormapRef.current = null;
     viGpuColormapDeviceRef.current = null;
-  }, []);
+  }, [unconfigureGpuContext]);
 
   // ── Offline WebGPU compute backend ──────────────────────────────────────
   // Small datasets ship the full uint16 stack (the `_offline_stack` trait); we
@@ -3523,6 +3548,7 @@ function Show4DSTEM() {
     scanRegionPendingRef.current = null;
   }, []);
   const requestScanRegion = React.useCallback((row: number, col: number) => {
+    if (!Number.isFinite(row) || !Number.isFinite(col)) return;
     if (offline) {
       const pending = scanRegionPendingRef.current;
       if (pending && pending[0] === row && pending[1] === col) return;
@@ -4194,6 +4220,43 @@ function Show4DSTEM() {
         compute.badPx = new Uint32Array(JSON.parse(badPxJson) as number[]);
       }
       const dpcMask = buildFullDetectorMask(detectorRows, detectorCols);
+      const readGpuFloatBuffer = async (
+        device: GPUDevice,
+        buffer: GPUBuffer,
+        n: number,
+      ): Promise<Float32Array> => {
+        if (n <= 0) return new Float32Array(0);
+        const readback = device.createBuffer({
+          size: Math.max(4, n * 4),
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        let mapped = false;
+        try {
+          const encoder = device.createCommandEncoder();
+          encoder.copyBufferToBuffer(buffer, 0, readback, 0, n * 4);
+          device.queue.submit([encoder.finish()]);
+          await readback.mapAsync(GPUMapMode.READ);
+          mapped = true;
+          return new Float32Array(readback.getMappedRange().slice(0));
+        } finally {
+          if (mapped || readback.mapState === "mapped") {
+            try { readback.unmap(); } catch {}
+          }
+          try { readback.destroy(); } catch {}
+        }
+      };
+      const computeNonPow2IdpcFallback = async (
+        device: GPUDevice,
+        rowBuffer: GPUBuffer,
+        colBuffer: GPUBuffer,
+      ): Promise<Float32Array> => {
+        const count = scanRows * scanCols;
+        const [dpcRow, dpcCol] = await Promise.all([
+          readGpuFloatBuffer(device, rowBuffer, count),
+          readGpuFloatBuffer(device, colBuffer, count),
+        ]);
+        return computePaddedIdpcCpu(dpcRow, dpcCol, scanRows, scanCols);
+      };
       const computeDpcImage = async (
         backend: DetectorCompute,
         source: DpcGpuSource,
@@ -4202,27 +4265,35 @@ function Show4DSTEM() {
           if (isPow2Dims(scanRows, scanCols)) {
             return await backend.maskedIDpc(dpcMask, detectorCols, scanRows, scanCols, 0, false);
           }
-          const rowRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "row");
-          const colRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "col");
+          let rowRes: { buffer: GPUBuffer; n: number; cleanup?: () => void } | null = null;
+          let colRes: { buffer: GPUBuffer; n: number; cleanup?: () => void } | null = null;
           try {
+            rowRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "row");
+            colRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "col");
             if (rowRes.n === 0 || colRes.n === 0) return new Float32Array(scanRows * scanCols);
-            const paddedBuf = await computePaddedIdpcGpuBuffer(
-              backend.getDevice(),
-              rowRes.buffer,
-              colRes.buffer,
-              scanRows,
-              scanCols,
-            );
+            const device = backend.getDevice();
             try {
-              return await readGpuFloatBuffer(backend.getDevice(), paddedBuf, scanRows * scanCols);
-            } finally {
-              paddedBuf.destroy();
+              const paddedBuf = await computePaddedIdpcGpuBuffer(
+                device,
+                rowRes.buffer,
+                colRes.buffer,
+                scanRows,
+                scanCols,
+              );
+              try {
+                return await readGpuFloatBuffer(device, paddedBuf, scanRows * scanCols);
+              } finally {
+                try { paddedBuf.destroy(); } catch {}
+              }
+            } catch (gpuError) {
+              console.warn("Show4DSTEM non-pow2 GPU iDPC failed; falling back to CPU FFT", gpuError);
+              return await computeNonPow2IdpcFallback(device, rowRes.buffer, colRes.buffer);
             }
           } finally {
-            rowRes.cleanup?.();
-            colRes.cleanup?.();
-            rowRes.buffer.destroy();
-            colRes.buffer.destroy();
+            rowRes?.cleanup?.();
+            colRes?.cleanup?.();
+            try { rowRes?.buffer.destroy(); } catch {}
+            try { colRes?.buffer.destroy(); } catch {}
           }
         }
         return await backend.maskedDpc(dpcMask, detectorCols, source === "DPC_row" ? "row" : "col");
@@ -4361,7 +4432,6 @@ function Show4DSTEM() {
           };
           publishVirtualImageBytes(dataViewForFloat32(cached.data));
           setViGpuVersion(version => version + 1);
-          viGpuRenderNowRef.current?.();
           return true;
         }
         clearViGpuDisplay();
@@ -4382,23 +4452,42 @@ function Show4DSTEM() {
           let buffer: GPUBuffer;
           let n = 0;
           if (source === "iDPC" && !isPow2Dims(scanRows, scanCols)) {
-            const rowRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "row");
-            const colRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "col");
+            let rowRes: { buffer: GPUBuffer; n: number; cleanup?: () => void } | null = null;
+            let colRes: { buffer: GPUBuffer; n: number; cleanup?: () => void } | null = null;
             try {
+              rowRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "row");
+              colRes = backend.maskedDpcBuffer(dpcMask, detectorCols, "col");
               n = Math.min(rowRes.n, colRes.n);
               if (n === 0) return null;
-              buffer = await computePaddedIdpcGpuBuffer(
-                backend.getDevice(),
-                rowRes.buffer,
-                colRes.buffer,
-                scanRows,
-                scanCols,
-              );
+              const device = backend.getDevice();
+              try {
+                buffer = await computePaddedIdpcGpuBuffer(
+                  device,
+                  rowRes.buffer,
+                  colRes.buffer,
+                  scanRows,
+                  scanCols,
+                );
+              } catch (gpuError) {
+                console.warn("Show4DSTEM non-pow2 GPU iDPC failed; falling back to CPU FFT", gpuError);
+                const cpuPhase = await computeNonPow2IdpcFallback(device, rowRes.buffer, colRes.buffer);
+                buffer = device.createBuffer({
+                  size: Math.max(4, scanRows * scanCols * 4),
+                  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+                });
+                device.queue.writeBuffer(
+                  buffer,
+                  0,
+                  cpuPhase.buffer as ArrayBuffer,
+                  cpuPhase.byteOffset,
+                  cpuPhase.byteLength,
+                );
+              }
             } finally {
-              rowRes.cleanup?.();
-              colRes.cleanup?.();
-              rowRes.buffer.destroy();
-              colRes.buffer.destroy();
+              rowRes?.cleanup?.();
+              colRes?.cleanup?.();
+              try { rowRes?.buffer.destroy(); } catch {}
+              try { colRes?.buffer.destroy(); } catch {}
             }
           } else {
             const result: { buffer: GPUBuffer; n: number; cleanup?: () => void } = source === "iDPC"
@@ -4460,24 +4549,6 @@ function Show4DSTEM() {
           setViGpuVersion(version => version + 1);
         }
         return true;
-      };
-      const readGpuFloatBuffer = async (
-        device: GPUDevice,
-        buffer: GPUBuffer,
-        n: number,
-      ): Promise<Float32Array> => {
-        const readback = device.createBuffer({
-          size: Math.max(4, n * 4),
-          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        });
-        const encoder = device.createCommandEncoder();
-        encoder.copyBufferToBuffer(buffer, 0, readback, 0, n * 4);
-        device.queue.submit([encoder.finish()]);
-        await readback.mapAsync(GPUMapMode.READ);
-        const out = new Float32Array(readback.getMappedRange().slice(0));
-        readback.unmap();
-        readback.destroy();
-        return out;
       };
       const h5ProductFirstSourceUrl = (): string | null => {
         if (h5Urls.length !== 1) return null;
@@ -4706,6 +4777,7 @@ function Show4DSTEM() {
       // grid falls back to the exact (bad-px-corrected, mask-normalised) images.
       const settleCompareGpuSlots = () => {
         compareIncrementalRef.current = null;
+        compareRangesDirtyRef.current = false;
         if (compareGpuSlotsRef.current.size) {
           compareGpuSlotsRef.current.clear();
           compareGpuRangesRef.current.clear();
@@ -4801,6 +4873,9 @@ function Show4DSTEM() {
                 const frame = batchFrames[index];
                 if (frame !== undefined) compareGpuRangesRef.current.set(frame, range);
               });
+              if (!interactiveDrag) compareRangesDirtyRef.current = false;
+            } else {
+              compareRangesDirtyRef.current = true;
             }
             // A newer pass may have adopted its own buffers during the range
             // readback and retired these; only the latest pass records the
@@ -4813,7 +4888,7 @@ function Show4DSTEM() {
               };
             }
             if (interactiveDrag) compareGpuRenderNowRef.current?.();
-            compareGpuCompletion = engine.getDevice().queue.onSubmittedWorkDone();
+            compareGpuCompletion = engine.getDevice().queue.onSubmittedWorkDone().catch(() => {});
             if (interactiveDrag) await compareGpuCompletion;
             if (disposed || generation !== compareViGen) return false;
           }
@@ -5186,7 +5261,7 @@ function Show4DSTEM() {
       };
       const onViCenter = () => {
         const center = model.get("vi_roi_center");
-        if (Array.isArray(center) && center.length === 2) {
+        if (Array.isArray(center) && center.length === 2 && Number.isFinite(center[0]) && Number.isFinite(center[1])) {
           splittingViCenter = true;
           try {
             model.set("vi_roi_center_row", center[0]);
@@ -5342,6 +5417,7 @@ function Show4DSTEM() {
       setQemSeriesLoading(false);
       compareGpuHistogramGenRef.current++;
       compareHistogramPendingSettleRef.current = true;
+      compareRangesDirtyRef.current = false;
       if (roiRadiusRafRef.current !== null) cancelAnimationFrame(roiRadiusRafRef.current);
       roiRadiusRafRef.current = null;
       roiRadiusPendingRef.current = null;
@@ -6228,6 +6304,11 @@ function Show4DSTEM() {
     }
     const stopLoss = onGPULost(() => {
       if (disposed) return;
+      unconfigureGpuContext(virtualGpuContextRef.current?.context);
+      virtualGpuContextRef.current = null;
+      virtualGpuCaptureRef.current = null;
+      unconfigureGpuContext(fftGpuContextRef.current?.context);
+      fftGpuContextRef.current = null;
       fftGpuEngineRef.current?.dispose();
       fftGpuEngineRef.current = null;
       fftGpuReadyRef.current = false;
@@ -6237,7 +6318,7 @@ function Show4DSTEM() {
       disposed = true;
       stopLoss();
     };
-  }, [ensureViGpuColormap]);
+  }, [ensureViGpuColormap, unconfigureGpuContext]);
 
   // Root element ref (theme-aware styling handled via CSS variables)
   const rootRef = React.useRef<HTMLDivElement>(null);
@@ -6393,8 +6474,8 @@ function Show4DSTEM() {
   // Sync VI ROI local state
   React.useEffect(() => {
     if (!isDraggingViRoi && !isDraggingViRoiResize && !regionRequests.isPending()) {
-      setLocalViRoiCenterRow(viRoiCenterRow ?? shapeRows / 2);
-      setLocalViRoiCenterCol(viRoiCenterCol ?? shapeCols / 2);
+      setLocalViRoiCenterRow(Number.isFinite(viRoiCenterRow) ? viRoiCenterRow : shapeRows / 2);
+      setLocalViRoiCenterCol(Number.isFinite(viRoiCenterCol) ? viRoiCenterCol : shapeCols / 2);
     }
   }, [viRoiCenterRow, viRoiCenterCol, isDraggingViRoi, isDraggingViRoiResize, shapeRows, shapeCols]);
 
@@ -6407,16 +6488,14 @@ function Show4DSTEM() {
   const dpNeedsStagingRef = React.useRef(true);
   const dpLogBufferRef = React.useRef<Float32Array | null>(null);
   const virtualGpuCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
-  const virtualGpuCaptureRef = React.useRef<(() => Promise<HTMLCanvasElement>) | null>(null);
-  const virtualGpuContextRef = React.useRef<{ engine: GPUColormapEngine; context: GPUCanvasContext } | null>(null);
   const attachVirtualGpuCanvas = React.useCallback((canvas: HTMLCanvasElement | null) => {
     if (virtualGpuCanvasRef.current !== canvas) {
-      virtualGpuContextRef.current?.context.unconfigure();
+      unconfigureGpuContext(virtualGpuContextRef.current?.context);
       virtualGpuContextRef.current = null;
       virtualGpuCaptureRef.current = null;
       virtualGpuCanvasRef.current = canvas;
     }
-  }, []);
+  }, [unconfigureGpuContext]);
   const virtualCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const virtualOverlayRef = React.useRef<HTMLCanvasElement>(null);
   const viUiRef = React.useRef<HTMLCanvasElement>(null);  // High-DPI UI overlay for scale bar
@@ -6427,7 +6506,6 @@ function Show4DSTEM() {
   const viImageDataRef = React.useRef<ImageData | null>(null);
   const fftCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const fftGpuCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
-  const fftGpuContextRef = React.useRef<{ engine: GPUColormapEngine; context: GPUCanvasContext; w: number; h: number } | null>(null);
   const fftGpuActiveRef = React.useRef(false);
   const [fftGpuActive, setFftGpuActiveState] = React.useState(false);
   const setFftGpuActive = React.useCallback((active: boolean) => {
@@ -6436,11 +6514,11 @@ function Show4DSTEM() {
   }, []);
   const attachFftGpuCanvas = React.useCallback((canvas: HTMLCanvasElement | null) => {
     if (fftGpuCanvasRef.current !== canvas) {
-      fftGpuContextRef.current?.context.unconfigure();
+      unconfigureGpuContext(fftGpuContextRef.current?.context);
       fftGpuContextRef.current = null;
       fftGpuCanvasRef.current = canvas;
     }
-  }, []);
+  }, [unconfigureGpuContext]);
   const [fftHistogramBins, setFftHistogramBins] = React.useState<Uint32Array | number[] | null>(null);
   const fftRangeTokenRef = React.useRef(0);
   const fftRetainTimerRef = React.useRef(0);
@@ -6609,7 +6687,7 @@ function Show4DSTEM() {
     const gpuImage = viGpuImageRef.current;
     if (engine && activeViSource === "roi" && gpuImage?.source === activeViSource) {
       setViHistogramData(null);
-      void readSettledCompareHistogram(engine, [gpuImage.slot], viScaleMode === "log", () => !cancelled)
+      void readSettledCompareHistogram(engine, [gpuImage.slot], viScaleMode === "log", () => !cancelled && !dpRoiInteractiveRef.current)
         .then(summary => {
           if (!summary || cancelled) return;
           setViHistogramBins(summary.bins);
@@ -6716,12 +6794,15 @@ function Show4DSTEM() {
     const finalize = () => {
       compareHistogramPendingSettleRef.current = false;
       setCompareGpuVersion(version => version + 1);
+      if (!compareMode && activeViSource === "roi") {
+        setViGpuVersion(version => version + 1);
+      }
     };
     requestViFinalizeRef.current = finalize;
     return () => {
       if (requestViFinalizeRef.current === finalize) requestViFinalizeRef.current = null;
     };
-  }, [offline]);
+  }, [activeViSource, compareMode, offline]);
 
   React.useEffect(() => {
     if (!compareMode || activeViSource !== "roi") return;
@@ -7144,7 +7225,7 @@ function Show4DSTEM() {
     if (!canvas) return;
     let target = virtualGpuContextRef.current;
     if (!target || target.engine !== engine || canvas.width !== shapeCols || canvas.height !== shapeRows) {
-      target?.context.unconfigure();
+      unconfigureGpuContext(target?.context);
       const context = engine.configureCanvas(canvas, shapeCols, shapeRows);
       if (!context) { setViGpuRetainedReady(false); return; }
       context.configure({device: engine.getDevice(), format: navigator.gpu.getPreferredCanvasFormat(),
@@ -7270,7 +7351,7 @@ function Show4DSTEM() {
 
     let ctxTarget = fftGpuContextRef.current;
     if (!ctxTarget || ctxTarget.engine !== cmapEngine || ctxTarget.w !== fftRenderWidth || ctxTarget.h !== fftRenderHeight) {
-      ctxTarget?.context.unconfigure();
+      unconfigureGpuContext(ctxTarget?.context);
       const context = cmapEngine.configureCanvas(gpuCanvas, fftRenderWidth, fftRenderHeight);
       if (!context) {
         setFftGpuActive(false);
@@ -8023,6 +8104,7 @@ function Show4DSTEM() {
     const canvas = dpOverlayRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
     const screenX = (clientX - rect.left) * (canvas.width / rect.width);
     const screenY = (clientY - rect.top) * (canvas.height / rect.height);
     return {
@@ -8399,6 +8481,7 @@ function Show4DSTEM() {
     const canvas = virtualOverlayRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
     const screenX = (event.clientX - rect.left) * (canvas.width / rect.width);
     const screenY = (event.clientY - rect.top) * (canvas.height / rect.height);
     // scan_indices and pos_row/pos_col center scan pixel i at i (the image draws it over [i, i + 1))
@@ -8481,6 +8564,7 @@ function Show4DSTEM() {
     const canvas = virtualOverlayRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
     const screenX = (event.clientX - rect.left) * (canvas.width / rect.width);
     const screenY = (event.clientY - rect.top) * (canvas.height / rect.height);
     const imageRow = (screenY - viPanY) / viZoom;
@@ -8546,10 +8630,11 @@ function Show4DSTEM() {
         start: viResizeStartRef.current,
         preserveAspect: event.shiftKey,
       });
-      if (geometry?.width !== undefined && geometry.height !== undefined) {
+      if (geometry?.width !== undefined && geometry.height !== undefined
+          && Number.isFinite(geometry.width) && Number.isFinite(geometry.height)) {
         setViRoiWidth(Math.max(2, Math.round(geometry.width)));
         setViRoiHeight(Math.max(2, Math.round(geometry.height)));
-      } else if (geometry?.radius !== undefined) {
+      } else if (geometry?.radius !== undefined && Number.isFinite(geometry.radius)) {
         setViRoiRadius(Math.max(1, Math.round(geometry.radius)));
       }
       return;
@@ -8565,6 +8650,7 @@ function Show4DSTEM() {
     if (isDraggingViRoi) {
       const centerRow = maskRow - viRoiDragOffsetRef.current.dRow;
       const centerCol = maskCol - viRoiDragOffsetRef.current.dCol;
+      if (!Number.isFinite(centerRow) || !Number.isFinite(centerCol)) return;
       setLocalViRoiCenterRow(centerRow);
       setLocalViRoiCenterCol(centerCol);
       // Compound trait update: a single observer fires Python-side, so the reduced DP is
@@ -8607,22 +8693,24 @@ function Show4DSTEM() {
       const canvas = virtualOverlayRef.current;
       if (canvas) {
         const rect = canvas.getBoundingClientRect();
-        const endX = (event.clientX - rect.left) * (canvas.width / rect.width);
-        const endY = (event.clientY - rect.top) * (canvas.height / rect.height);
-        const dx = endX - viClickStartRef.current.x;
-        const dy = endY - viClickStartRef.current.y;
-        const wasDrag = Math.sqrt(dx * dx + dy * dy) > 3;
+        if (rect.width > 0 && rect.height > 0) {
+          const endX = (event.clientX - rect.left) * (canvas.width / rect.width);
+          const endY = (event.clientY - rect.top) * (canvas.height / rect.height);
+          const dx = endX - viClickStartRef.current.x;
+          const dy = endY - viClickStartRef.current.y;
+          const wasDrag = Math.sqrt(dx * dx + dy * dy) > 3;
 
-        if (!wasDrag) {
-          // Click to add a point on the scan pixel under the pointer (pixel i centered at i, as the sampler reads it)
-          const point = {
-            row: Math.round(Math.max(0, Math.min(shapeRows - 1, canvasToMask(endY, viZoom, viPanY)))),
-            col: Math.round(Math.max(0, Math.min(shapeCols - 1, canvasToMask(endX, viZoom, viPanX)))),
-          };
-          if (viProfilePoints.length < 2) {
-            setViProfilePoints([...viProfilePoints, point]);
-          } else {
-            setViProfilePoints([point]);
+          if (!wasDrag) {
+            // Click to add a point on the scan pixel under the pointer (pixel i centered at i, as the sampler reads it)
+            const point = {
+              row: Math.round(Math.max(0, Math.min(shapeRows - 1, canvasToMask(endY, viZoom, viPanY)))),
+              col: Math.round(Math.max(0, Math.min(shapeCols - 1, canvasToMask(endX, viZoom, viPanX)))),
+            };
+            if (viProfilePoints.length < 2) {
+              setViProfilePoints([...viProfilePoints, point]);
+            } else {
+              setViProfilePoints([point]);
+            }
           }
         }
       }
@@ -8640,6 +8728,7 @@ function Show4DSTEM() {
   };
   const handleViMouseLeave = () => {
     flushScanPosition();
+    flushScanRegion();
     viClickStartRef.current = null;
     setDraggingViProfileEndpoint(null);
     setIsDraggingViProfileLine(false);
@@ -8998,6 +9087,7 @@ function Show4DSTEM() {
     radius: viRoiRadius || 5, width: viRoiWidth || 10, height: viRoiHeight || 10,
   }), [viRoiMode, localViRoiCenterRow, localViRoiCenterCol, viRoiRadius, viRoiWidth, viRoiHeight]);
   const handleComparePositionChange = React.useCallback((row: number, col: number, commit = false) => {
+    if (!Number.isFinite(row) || !Number.isFinite(col)) return;
     if (viRoiMode === "off") {
       updateScanPosition(row, col, commit);
       return;
@@ -9005,7 +9095,8 @@ function Show4DSTEM() {
     setLocalViRoiCenterRow(row);
     setLocalViRoiCenterCol(col);
     requestScanRegion(row, col);
-  }, [viRoiMode, updateScanPosition, requestScanRegion]);
+    if (commit) flushScanRegion();
+  }, [viRoiMode, updateScanPosition, requestScanRegion, flushScanRegion]);
 
   const selectCompareFrame = React.useCallback((idx: number) => {
     setFrameIdx(Math.max(0, Math.min(nFrames - 1, idx)));
@@ -9143,6 +9234,8 @@ function Show4DSTEM() {
     mb: `${SPACING.XS}px`,
     minHeight: 28,
     height: "auto",
+    minWidth: 0,
+    maxWidth: "100%",
     flexWrap: "wrap",
     gap: `${SPACING.XS}px`,
     "@media (max-width: 700px)": {
@@ -9466,8 +9559,9 @@ function Show4DSTEM() {
       direction="row"
       spacing={`${SPACING.SM}px`}
       alignItems="center"
+      useFlexGap
       justifyContent="flex-start"
-      sx={{ flexWrap: "nowrap", whiteSpace: "nowrap" }}
+      sx={{ flexWrap: "wrap", rowGap: "2px", minWidth: 0, maxWidth: "100%", whiteSpace: "nowrap" }}
     >
       <Typography sx={{ ...themedTypography.label, fontSize: 10 }}>Profile</Typography>
       <Switch checked={profileActive} onChange={(event) => {
@@ -10012,8 +10106,8 @@ function Show4DSTEM() {
   // image it was below the fold of the scanning GUI); elsewhere it is under the image, no wider than it.
   const scanChoiceHidden = (streaming && !preview?.frozen) || keptFrames <= 1;
   const scanChoiceRows = controlsVisible && (nFrames > 1 || embedded) && (<Box data-show4dstem-scan-rows aria-hidden={scanChoiceHidden || undefined}
-        sx={scanChoiceHidden ? { visibility: "hidden", pointerEvents: "none" } : undefined}>
-        <Box sx={{ ...controlRow, columnGap: `${SPACING.XS}px`, rowGap: "2px", ...(embedded ? { mb: `${SPACING.XS}px`, flexWrap: "nowrap" } : { mt: `${SPACING.XS}px` }), border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
+        sx={{ minWidth: 0, maxWidth: "100%", ...(scanChoiceHidden ? { visibility: "hidden", pointerEvents: "none" } : undefined) }}>
+        <Box sx={{ ...controlRow, minWidth: 0, maxWidth: "100%", flexWrap: "wrap", columnGap: `${SPACING.XS}px`, rowGap: "2px", ...(embedded ? { mb: `${SPACING.XS}px` } : { mt: `${SPACING.XS}px` }), border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg }}>
           <Typography sx={{ ...themedTypography.label, fontSize: 10, flexShrink: 0 }}>View</Typography>
           <Select
             value={showingLivePreview ? "single" : viewMode}
@@ -10090,7 +10184,7 @@ function Show4DSTEM() {
               <StopIcon sx={{ fontSize: 16 }} />
             </IconButton>
           </Stack>
-          <Slider value={chosenFrameIdx} onChange={(_, value) => { setFramePlaying(false); setFrameIdx(value as number); }} min={0} max={Math.max(0, nFrames - 1)} size="small" aria-label={frameSliderAriaLabel} sx={{ flex: "0 1 auto", width: 200, minWidth: 60, "& .MuiSlider-thumb": { width: 10, height: 10 } }} />
+          <Slider value={chosenFrameIdx} onChange={(_, value) => { setFramePlaying(false); setFrameIdx(value as number); }} min={0} max={Math.max(0, nFrames - 1)} size="small" aria-label={frameSliderAriaLabel} sx={{ flex: "0 1 auto", width: 200, minWidth: 60, maxWidth: "100%", "& .MuiSlider-thumb": { width: 10, height: 10 } }} />
           <Typography sx={{ ...themedTypography.value, minWidth: 16, textAlign: "right", flexShrink: 0, whiteSpace: "nowrap", mr: "10px" }}>{frameLabels && frameLabels.length > frameIdx ? frameLabels[frameIdx] : `${frameIdx + 1}/${nFrames}`}</Typography>
           {/* The rate reads "5 fps" after its slider: with "fps" right after the dataset's label, "11 fps" read as the rate */}
           <Slider value={frameFps} min={1} max={30} step={1} onChange={(_, value) => setFrameFps(value as number)} size="small" aria-label="Frames per second" sx={{ ...sliderStyles.small, width: 35, flexShrink: 0 }} />
@@ -10255,7 +10349,7 @@ function Show4DSTEM() {
           {/* DP Header */}
           {/* One row, the same height as the image header, so the two canvases line up; the cursor
               readout already gives the scan position and k (also on hover here). */}
-          <Stack direction="row" justifyContent="flex-start" alignItems="center" sx={{ ...panelHeaderSx, flexWrap: "nowrap" }}
+          <Stack direction="row" justifyContent="flex-start" alignItems="center" sx={{ ...panelHeaderSx, flexWrap: "wrap", minWidth: 0, maxWidth: "100%" }}
             ref={dpHeader} title={dpHeaderTitle()}>
             {dpToolbarControls}
           </Stack>
@@ -10563,7 +10657,7 @@ function Show4DSTEM() {
           {compareMode ? (
             <CompareVirtualGrid
               residentCountView={residentCountView}
-              gpuBytesCurrent={!offline && activeViSource === "roi"}
+              gpuBytesCurrent={(!offline || dpRoiInteractiveRef.current || dpRoiInteractive || compareRangesDirtyRef.current) && activeViSource === "roi"}
               sourceLoading={qemSeriesLoading}
               scanRegion={compareScanRegion}
               bytes={displayedCompareVirtualImageBytes}
@@ -10644,7 +10738,14 @@ function Show4DSTEM() {
                 title="Scroll to zoom. Alt/Option-drag to pan."
                 onPointerDown={handleViMouseDown} onPointerMove={handleViMouseMove}
                 onPointerUp={handleViMouseUp} onPointerCancel={handleViMouseUp} onMouseLeave={handleViMouseLeave}
-                onLostPointerCapture={event => panelPan.vi.release(event)}
+                onLostPointerCapture={event => {
+                  if (panelPan.vi.release(event)) return;
+                  flushScanPosition();
+                  flushScanRegion();
+                  setIsDraggingVI(false);
+                  setIsDraggingViRoi(false);
+                  setIsDraggingViRoiResize(false);
+                }}
                 onWheel={createZoomHandler(setViZoom, setViPanX, setViPanY, viViewRef, virtualOverlayRef, true)}
                 onDoubleClick={handleViDoubleClick}
                 onTouchStart={handlePanelTouchStart("vi")}

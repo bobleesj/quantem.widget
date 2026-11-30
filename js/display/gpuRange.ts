@@ -393,8 +393,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if (val >= 0.0) { val = log(1.0 + val); } else { val = -log(1.0 - val); }
   }
   let half_span = range_in.vmax * 0.5 - range_in.vmin * 0.5;
-  let vmin = range_in.vmin + half_span * (2.0 * clamp(params.vmin_pct, 0.0, 100.0) / 100.0);
-  let vmax = range_in.vmin + half_span * (2.0 * clamp(params.vmax_pct, 0.0, 100.0) / 100.0);
+  let fmin = 2.0 * clamp(params.vmin_pct, 0.0, 100.0) / 100.0;
+  let fmax = 2.0 * clamp(params.vmax_pct, 0.0, 100.0) / 100.0;
+  let vmin = range_in.vmin + half_span * fmin;
+  let vmax = range_in.vmin + half_span * fmax;
   let t = display_normalize(val, vmin, vmax);
   let lutIdx = min(u32(t * 255.0), 255u);
   let rgb = lut[lutIdx];

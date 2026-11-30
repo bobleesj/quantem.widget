@@ -1,5 +1,23 @@
-import { describe, expect, it } from "vitest";
-import { computePaddedIdpcCpu, isPow2Dims } from "./idpcPadded";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as fftModule from "../display/fft";
+import { computePaddedIdpcCpu, computePaddedIdpcGpuBuffer, isPow2Dims } from "./idpcPadded";
+
+vi.mock("../display/fft", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../display/fft")>();
+  return {
+    ...actual,
+    requireWebGPUFFT: vi.fn(actual.requireWebGPUFFT),
+  };
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+beforeEach(() => {
+  vi.stubGlobal("GPUBufferUsage", { STORAGE: 128, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64 });
+});
 
 function pearsonCorrelation(a: Float32Array, b: Float32Array): number {
   const n = a.length;
@@ -80,5 +98,83 @@ describe("idpcPadded", () => {
     const integrated = computePaddedIdpcCpu(dpcRow, dpcCol, rows, cols);
     expect(integrated.length).toBe(rows * cols);
     expect(pearsonCorrelation(integrated, expected)).toBeGreaterThan(0.99);
+  });
+
+  it("destroys outBuf if requireWebGPUFFT rejects", async () => {
+    const buffers: { destroy: ReturnType<typeof vi.fn> }[] = [];
+    const device = {
+      createBuffer: vi.fn(() => {
+        const buf = { destroy: vi.fn() };
+        buffers.push(buf);
+        return buf;
+      }),
+      createShaderModule: vi.fn(() => ({})),
+      createComputePipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn(() => ({})) })),
+      queue: { writeBuffer: vi.fn(), submit: vi.fn() },
+    } as unknown as GPUDevice;
+    const dummyInput = {} as GPUBuffer;
+
+    vi.mocked(fftModule.requireWebGPUFFT).mockRejectedValueOnce(new Error("fft unavailable"));
+
+    await expect(computePaddedIdpcGpuBuffer(device, dummyInput, dummyInput, 6, 6)).rejects.toThrow("fft unavailable");
+    expect(buffers).toHaveLength(1);
+    expect(buffers[0].destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("destroys outBuf and partial temp buffers if temporary buffer creation fails", async () => {
+    const buffers: { destroy: ReturnType<typeof vi.fn> }[] = [];
+    let allocCount = 0;
+    const device = {
+      createBuffer: vi.fn(() => {
+        allocCount += 1;
+        if (allocCount === 3) throw new Error("out of memory");
+        const buf = { destroy: vi.fn() };
+        buffers.push(buf);
+        return buf;
+      }),
+      createShaderModule: vi.fn(() => ({})),
+      createComputePipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn(() => ({})) })),
+      queue: { writeBuffer: vi.fn(), submit: vi.fn() },
+    } as unknown as GPUDevice;
+    const dummyInput = {} as GPUBuffer;
+
+    vi.mocked(fftModule.requireWebGPUFFT).mockResolvedValueOnce({
+      encodeFFT2D: vi.fn(),
+    } as unknown as Awaited<ReturnType<typeof fftModule.requireWebGPUFFT>>);
+
+    await expect(computePaddedIdpcGpuBuffer(device, dummyInput, dummyInput, 6, 6)).rejects.toThrow("out of memory");
+    expect(buffers).toHaveLength(2);
+    expect(buffers[0].destroy).toHaveBeenCalledTimes(1);
+    expect(buffers[1].destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("destroys outBuf and all temp buffers if encoding throws", async () => {
+    const buffers: { destroy: ReturnType<typeof vi.fn> }[] = [];
+    const device = {
+      createBuffer: vi.fn(() => {
+        const buf = { destroy: vi.fn() };
+        buffers.push(buf);
+        return buf;
+      }),
+      createShaderModule: vi.fn(() => ({})),
+      createComputePipeline: vi.fn(() => ({ getBindGroupLayout: vi.fn(() => ({})) })),
+      createBindGroup: vi.fn(() => ({})),
+      createCommandEncoder: vi.fn(() => ({
+        beginComputePass: vi.fn(() => ({ setPipeline: vi.fn(), setBindGroup: vi.fn(), dispatchWorkgroups: vi.fn(), end: vi.fn() })),
+        finish: vi.fn(),
+      })),
+      queue: { writeBuffer: vi.fn(), submit: vi.fn() },
+    } as unknown as GPUDevice;
+    const dummyInput = {} as GPUBuffer;
+
+    vi.mocked(fftModule.requireWebGPUFFT).mockResolvedValueOnce({
+      encodeFFT2D: vi.fn(() => { throw new Error("encode failed"); }),
+    } as unknown as Awaited<ReturnType<typeof fftModule.requireWebGPUFFT>>);
+
+    await expect(computePaddedIdpcGpuBuffer(device, dummyInput, dummyInput, 6, 6)).rejects.toThrow("encode failed");
+    expect(buffers.length).toBeGreaterThanOrEqual(6);
+    for (const buf of buffers) {
+      expect(buf.destroy).toHaveBeenCalledTimes(1);
+    }
   });
 });
