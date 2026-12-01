@@ -22,10 +22,14 @@ import Switch from "@mui/material/Switch";
 import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Button from "@mui/material/Button";
+import IconButton from "@mui/material/IconButton";
+import Stack from "@mui/material/Stack";
 import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 import PauseIcon from "@mui/icons-material/Pause";
-import { SPACING, compactButton, controlPanel, switchStyles } from "../controlStyles";
-import { useTheme } from "../theme";
+import FastRewindIcon from "@mui/icons-material/FastRewind";
+import StopIcon from "@mui/icons-material/Stop";
+import { sliderStyles, SPACING, switchStyles, upwardMenuProps } from "../controlStyles";
+import { useTheme, WIDGET_UI_FONT } from "../theme";
 import {
   CameraState,
   DEFAULT_CAMERA,
@@ -70,9 +74,65 @@ import {
   type OverlayDrawOptions,
   type ProjectedMarker,
   drawVolumeOverlay,
-  paintColorbarCanvas,
   renderCompositeExportCanvas,
 } from "./overlay";
+
+const VOLUME_VIEW_PRESETS = [
+  { value: "tilted" as const, label: "Tilt", description: "tilted view, slab tipped toward you" },
+  { value: "top" as const, label: "Top", description: "top (XY) view" },
+  { value: "side" as const, label: "Side", description: "side vertical plane view" },
+] as const;
+
+const compactButton = {
+  borderRadius: 0,
+  fontSize: 10,
+  textTransform: "none" as const,
+  letterSpacing: 0,
+  whiteSpace: "nowrap" as const,
+  py: 0.25,
+  px: 1,
+  minWidth: 0,
+  "&.Mui-disabled": { color: "#666", borderColor: "#444" },
+};
+
+const planeToggleButtonSx = {
+  minWidth: 32,
+  height: 18,
+  px: 0.7,
+  py: 0.1,
+  fontSize: 10,
+  lineHeight: 1,
+  borderRadius: 0,
+  color: "primary.main",
+  borderColor: "divider",
+  textTransform: "none",
+  letterSpacing: 0,
+  "&.Mui-selected": {
+    color: "primary.contrastText",
+    bgcolor: "primary.main",
+    "&:hover": { bgcolor: "primary.dark" },
+  },
+  "&:hover": { bgcolor: "action.hover" },
+} as const;
+
+const controlRow = {
+  display: "flex",
+  alignItems: "center",
+  gap: `${SPACING.SM}px`,
+  px: 1,
+  py: 0.5,
+  width: "fit-content",
+  whiteSpace: "nowrap" as const,
+};
+
+const controlPanel = {
+  select: {
+    minWidth: 96,
+    flexShrink: 0,
+    fontSize: 11,
+    "& .MuiSelect-select": { py: 0.5, textOverflow: "clip", overflow: "visible" },
+  },
+};
 
 type VolumeView = "tilted" | "top" | "side";
 const VOLUME_VIEW_CAMERAS: Record<VolumeView, Pick<CameraState, "yaw" | "pitch" | "roll">> = {
@@ -356,9 +416,23 @@ function Show3DVolume() {
 
   const canvasRefs = React.useRef<Map<number, HTMLCanvasElement>>(new Map());
   const overlayRefs = React.useRef<Map<number, HTMLCanvasElement>>(new Map());
-  const colorbarRefs = React.useRef<Map<number, HTMLCanvasElement>>(new Map());
   const renderersRef = React.useRef<Map<number, VolumeRenderer>>(new Map());
   const projectedMarkersRef = React.useRef<Map<number, ProjectedMarker[]>>(new Map());
+
+  const [volumeCanvasSize, setVolumeCanvasSize] = React.useState<number>(() => {
+    const saved = (viewState as { volume_canvas_size?: unknown } | null)?.volume_canvas_size;
+    if (typeof saved === "number" && Number.isFinite(saved)) return clamp(Math.round(saved), 200, 960);
+    return clamp(Math.round(panelWidthPx || 450), 200, 960);
+  });
+  React.useEffect(() => {
+    const saved = (viewState as { volume_canvas_size?: unknown } | null)?.volume_canvas_size;
+    if (panelWidthPx > 0 && saved == null) setVolumeCanvasSize(clamp(Math.round(panelWidthPx), 200, 960));
+  }, [panelWidthPx, viewState]);
+  const [volumeResizing, setVolumeResizing] = React.useState(false);
+  const volumeResizeStartRef = React.useRef<{ x: number; y: number; size: number } | null>(null);
+  const [turntableReverse, setTurntableReverse] = React.useState(false);
+  const [clipPanelOpen, setClipPanelOpen] = React.useState(true);
+  const [cameraChanged, setCameraChanged] = React.useState(false);
 
   // Live camera & slider refs for 60–120 fps GPU draws with zero React commits while dragging
   const initialCamera = React.useMemo<CameraState>(() => {
@@ -495,12 +569,15 @@ function Show3DVolume() {
   const bgCss = themeInfo.theme === "dark" ? "#0e0f12" : "#f7f8fa";
 
   const renderStateRef = React.useRef({
-    renderMode, logScale, flip, orthographic, showAxes, showClipBox, showMarkers, markerSize,
+    renderMode, cmap, logScale, flip, orthographic, showColorbar, showAxes, showClipBox, showMarkers, markerSize,
     markers, voxelSizeA, dimLabels, darkTheme: themeInfo.theme === "dark", bgRgb,
+    dispMin: dataStats.min, dispMax: dataStats.max,
   });
   renderStateRef.current = {
-    renderMode, logScale, flip, orthographic, showAxes, showClipBox, showMarkers, markerSize,
+    renderMode, cmap, logScale, flip, orthographic, showColorbar, showAxes, showClipBox, showMarkers, markerSize,
     markers, voxelSizeA, dimLabels, darkTheme: themeInfo.theme === "dark", bgRgb,
+    dispMin: logScale ? dataStats.logMin : dataStats.min,
+    dispMax: logScale ? dataStats.logMax : dataStats.max,
   };
 
   const renderPanelImmediate = React.useCallback((panelIdx: number, draft = false) => {
@@ -545,6 +622,9 @@ function Show3DVolume() {
     const hCss = canvas.clientHeight;
     if (overlayCanvas && wCss > 0 && hCss > 0) {
       const hoveredIdx = hoveredMarkerRef.current?.panel === panelIdx ? hoveredMarkerRef.current.idx : null;
+      const [volMin, volMax] = renderer.getVolumeRange();
+      const dispLo = volMin + nVmin * (volMax - volMin);
+      const dispHi = volMin + nVmax * (volMax - volMin);
       const projected = drawVolumeOverlay(overlayCanvas, wCss, hCss, {
         volumeShape: [numSlices, numRows, numCols],
         aspectRatio,
@@ -561,6 +641,10 @@ function Show3DVolume() {
         hoveredMarkerIndex: hoveredIdx,
         darkTheme: st.darkTheme,
         dimLabels: st.dimLabels,
+        showColorbar: st.showColorbar,
+        cmapName: st.cmap,
+        colorbarMin: st.flip ? dispHi : dispLo,
+        colorbarMax: st.flip ? dispLo : dispHi,
       });
       projectedMarkersRef.current.set(panelIdx, projected);
     }
@@ -661,12 +745,11 @@ function Show3DVolume() {
     scheduleRender();
   }, [panelVolumes, numCols, numRows, numSlices, visiblePanelIndices, scheduleRender]);
 
-  // Upload colormap LUT & repaint panel colorbars
+  // Upload colormap LUT
   React.useEffect(() => {
     const lut = COLORMAPS[cmap] ?? COLORMAPS.plasma;
     for (const pIdx of visiblePanelIndices) {
       renderersRef.current.get(pIdx)?.uploadColormap(lut);
-      if (showColorbar) paintColorbarCanvas(colorbarRefs.current.get(pIdx) ?? null, cmap);
     }
     scheduleRender();
   }, [cmap, showColorbar, visiblePanelIndices, gpuReadyCount, scheduleRender]);
@@ -698,12 +781,13 @@ function Show3DVolume() {
     if (!turntable) return;
     let rafId = 0;
     let lastTime = performance.now();
+    const dir = turntableReverse ? -1 : 1;
     const tick = (now: number) => {
       const dt = Math.min(0.1, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
       cameraRef.current = {
         ...cameraRef.current,
-        yaw: cameraRef.current.yaw + dt * 0.65 * (turntableSpeed || 1),
+        yaw: cameraRef.current.yaw + dir * dt * 0.65 * (turntableSpeed || 1),
       };
       renderAllPanels(false);
       rafId = window.requestAnimationFrame(tick);
@@ -711,15 +795,54 @@ function Show3DVolume() {
     rafId = window.requestAnimationFrame(tick);
     return () => {
       window.cancelAnimationFrame(rafId);
-      // Persist stopped turntable orientation once
+      setCameraChanged(true);
       setViewState({ ...(viewState || {}), camera: { ...cameraRef.current } });
     };
-  }, [turntable, turntableSpeed, renderAllPanels]);
+  }, [turntable, turntableSpeed, turntableReverse, renderAllPanels]);
+
+  const handleVolumeResizeStart = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setVolumeResizing(true);
+    volumeResizeStartRef.current = { x: event.clientX, y: event.clientY, size: volumeCanvasSize };
+  }, [volumeCanvasSize]);
+
+  React.useEffect(() => {
+    if (!volumeResizing) return;
+    const onMove = (e: PointerEvent) => {
+      if (!volumeResizeStartRef.current) return;
+      const delta = Math.max(e.clientX - volumeResizeStartRef.current.x, e.clientY - volumeResizeStartRef.current.y);
+      setVolumeCanvasSize(clamp(Math.round(volumeResizeStartRef.current.size + delta), 200, 960));
+    };
+    const onUp = () => {
+      setVolumeResizing(false);
+      volumeResizeStartRef.current = null;
+      setViewState({ ...(viewState || {}), volume_canvas_size: volumeCanvasSize });
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, [volumeResizing, volumeCanvasSize, viewState, setViewState]);
 
   // Pointer orbit / pan / wheel zoom (100% camera-locked across ALL visible panels)
-  const commitCameraToModel = React.useCallback(() => {
+  const commitCameraToModel = React.useCallback((changed = true) => {
+    setCameraChanged(changed);
     setViewState({ ...(viewState || {}), camera: { ...cameraRef.current } });
   }, [viewState, setViewState]);
+
+  const rollVolumeView = React.useCallback((dir: 1 | -1) => {
+    cameraRef.current = {
+      ...cameraRef.current,
+      roll: (cameraRef.current.roll ?? 0) + (dir * Math.PI) / 2,
+    };
+    scheduleRender(false);
+    commitCameraToModel(true);
+  }, [scheduleRender, commitCameraToModel]);
 
   const handlePointerDown = React.useCallback((panelIdx: number, event: React.PointerEvent<HTMLCanvasElement>) => {
     event.preventDefault();
@@ -814,6 +937,7 @@ function Show3DVolume() {
   const applyViewPreset = React.useCallback((preset: VolumeView) => {
     setTurntable(false);
     setView(preset);
+    setCameraChanged(false);
     cameraRef.current = viewCamera(preset);
     scheduleRender(false);
     setViewState({ ...(viewState || {}), camera: { ...cameraRef.current } });
@@ -973,6 +1097,9 @@ function Show3DVolume() {
         heightPx,
       );
       if (!rgba) continue;
+      const [volMin, volMax] = renderer.getVolumeRange();
+      const dispLo = volMin + nVmin * (volMax - volMin);
+      const dispHi = volMin + nVmax * (volMax - volMin);
       const overlayOpts: OverlayDrawOptions = {
         volumeShape: [numSlices, numRows, numCols],
         aspectRatio,
@@ -989,6 +1116,10 @@ function Show3DVolume() {
         hoveredMarkerIndex: null,
         darkTheme: themeInfo.theme === "dark",
         dimLabels,
+        showColorbar,
+        cmapName: cmap,
+        colorbarMin: flip ? dispHi : dispLo,
+        colorbarMax: flip ? dispLo : dispHi,
       };
       captures.push({
         title: panelTitles?.[pIdx] ?? (visiblePanelIndices.length > 1 ? `Panel ${pIdx + 1}` : ""),
@@ -1180,23 +1311,6 @@ function Show3DVolume() {
     : `${numSlices} × ${numRows} × ${numCols}`;
   const displayTitle = title || "Show3DVolume";
 
-  const basePanelMaxW = Math.max(200, Math.min(960, panelWidthPx || 450));
-  const multiPanel = visiblePanelIndices.length > 1;
-  const gridTemplateColumns = multiPanel
-    ? `repeat(auto-fit, minmax(min(100%, ${Math.min(340, basePanelMaxW)}px), 1fr))`
-    : "minmax(0, 1fr)";
-
-  const themedMenuProps = {
-    ...{
-      anchorOrigin: { vertical: "bottom" as const, horizontal: "left" as const },
-      transformOrigin: { vertical: "top" as const, horizontal: "left" as const },
-      sx: { zIndex: 9999 },
-    },
-    slotProps: {
-      paper: { sx: { bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } },
-    },
-  };
-
   const boundsMin = logScale ? dataStats.logMin : dataStats.min;
   const boundsMax = logScale ? dataStats.logMax : dataStats.max;
 
@@ -1207,6 +1321,87 @@ function Show3DVolume() {
   const autoCount = (markers || []).filter((m) => m.source === "auto").length;
   const totalMarkersCount = (markers || []).length;
 
+  // Exact Show3DSlices design tokens
+  const controlLabel = { fontSize: 10, color: themeColors.text, lineHeight: 1.2 };
+  const controlRowHeight = 28;
+  const denseControlRow = {
+    ...controlRow,
+    minHeight: controlRowHeight,
+    py: 0.25,
+    boxSizing: "border-box" as const,
+  };
+  const panelControlRow = {
+    ...denseControlRow,
+    border: `1px solid ${themeColors.border}`,
+    bgcolor: themeColors.controlBg,
+    boxSizing: "border-box" as const,
+  };
+  const inlineVolumeControlRow = {
+    ...denseControlRow,
+    px: 0,
+    py: 0,
+    minHeight: 22,
+    width: "fit-content",
+    maxWidth: "100%",
+    flexWrap: "wrap" as const,
+    rowGap: `${SPACING.XS}px`,
+    alignSelf: "flex-start",
+  };
+  const controlPair = {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: `${SPACING.SM}px`,
+    flexWrap: "nowrap" as const,
+    flexShrink: 0,
+  };
+  const denseSelect = {
+    ...controlPanel.select,
+    borderRadius: 0,
+    bgcolor: themeColors.controlBg,
+    color: themeColors.text,
+    height: 22,
+    fontSize: 10,
+    "& .MuiSelect-select": { py: 0.25, px: 1 },
+    "& .MuiOutlinedInput-notchedOutline": { borderRadius: 0, borderColor: themeColors.border },
+    "&:hover .MuiOutlinedInput-notchedOutline": { borderColor: themeColors.accent },
+  };
+  const resizeHandleSx = {
+    position: "absolute",
+    bottom: 0,
+    right: 0,
+    width: 16,
+    height: 16,
+    cursor: "nwse-resize",
+    opacity: 0.6,
+    background: `linear-gradient(135deg, transparent 50%, ${themeColors.accent} 50%)`,
+    touchAction: "none",
+    "@media (pointer: coarse)": { opacity: 0.9, "&::before": { content: '""', position: "absolute", inset: -14 } },
+    zIndex: 5,
+    "&:hover": { opacity: 1 },
+  };
+  const multiPanel = visiblePanelIndices.length > 1;
+  const effectivePanelW = multiPanel ? Math.min(volumeCanvasSize, 420) : volumeCanvasSize;
+  const stageTotalW = multiPanel
+    ? visiblePanelIndices.length * effectivePanelW + (visiblePanelIndices.length - 1) * SPACING.SM
+    : effectivePanelW;
+  const histogramW = 110;
+  const histogramH = controlRowHeight * 2 + SPACING.XS;
+
+  const themedMenuProps = {
+    ...upwardMenuProps,
+    slotProps: {
+      paper: { sx: { borderRadius: 0, bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } },
+    },
+  };
+
+  const activeClipRangeSliderSx = {
+    ...sliderStyles.small,
+    width: 76,
+    minWidth: 56,
+    flexShrink: 0,
+    "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px", borderRadius: 0 },
+  };
+
   return (
     <Box
       className="show3dvolume-root"
@@ -1214,154 +1409,113 @@ function Show3DVolume() {
       tabIndex={0}
       onKeyDown={handleKeyDown}
       sx={{
-        width: "100%",
+        p: 2,
+        bgcolor: themeColors.bg,
+        color: themeColors.text,
+        fontFamily: WIDGET_UI_FONT,
+        width: "fit-content",
         maxWidth: "100%",
         boxSizing: "border-box",
         overflowX: "clip",
-        bgcolor: themeColors.bg,
-        color: themeColors.text,
-        p: `${SPACING.XS}px`,
+        position: "relative",
         outline: "none",
-        fontFamily: "system-ui, -apple-system, sans-serif",
+        "&:focus::after": { content: '""', position: "absolute", inset: 0, pointerEvents: "none", zIndex: 20, boxShadow: "inset 0 0 0 2px #0af" },
         "& canvas": { display: "block" },
       }}
     >
-      {/* Header Toolbar */}
-      <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: `${SPACING.XS}px`, mb: `${SPACING.XS}px`, width: "100%" }}>
-        <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: `${SPACING.XS}px`, minWidth: 0 }}>
-          {showTitle && (
-            <Typography sx={{ fontSize: 12, fontWeight: 700, color: themeColors.accent, lineHeight: 1.2, overflowWrap: "anywhere" }}>
-              {displayTitle}
-            </Typography>
-          )}
-          <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
-            {numSlices}×{numRows}×{numCols} · {calStr}
+      {/* Header row matching Show3DSlices: title + RenderPathBadge + InfoTooltip left, flat actions right */}
+      <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: `${SPACING.SM}px`, width: stageTotalW, maxWidth: "100%", mb: `${SPACING.XS}px` }}>
+        {showTitle ? (
+          <Typography
+            variant="caption"
+            sx={{
+              fontSize: 11,
+              fontWeight: "bold",
+              color: themeColors.accent,
+              display: "inline-flex",
+              alignItems: "center",
+              flexWrap: "wrap",
+              minHeight: 16,
+              lineHeight: "16px",
+              whiteSpace: "normal",
+              overflowWrap: "anywhere",
+            }}
+          >
+            {displayTitle}
+            <RenderPathBadge colors={themeColors} />
+            <InfoTooltip
+              theme={themeInfo.theme}
+              text={
+                <Box sx={{ display: "flex", flexDirection: "column", gap: 1 }}>
+                  <MetadataSection
+                    rows={[
+                      ...(isPaged ? [["Pages", `${safeNPages} (${pageLabels?.[safePageIdx] || `Page ${safePageIdx + 1}`})`] as [string, React.ReactNode]] : []),
+                      ...(multiPanel ? [["Panels", String(visiblePanelIndices.length)] as [string, React.ReactNode]] : []),
+                      ["Shape", `${numSlices} × ${numRows} × ${numCols}`],
+                      ["Physical", calStr],
+                      ["Axes", labels.join(", ")],
+                      ["Sampling", voxelSizeA?.some((s) => s > 0) ? `${voxelSizeA.map((s) => formatNumber(s, 3)).join(" × ")} Å/vx` : "not set, lengths in px"],
+                      ["Render", `${renderMode} · ${orthographic ? "orthographic" : "perspective"}`],
+                    ]}
+                  />
+                  <Typography sx={{ fontSize: 11, fontWeight: "bold" }}>Controls</Typography>
+                  <Typography sx={{ fontSize: 11, lineHeight: 1.4 }}>
+                    Alpha composites emission-absorption raymarching; MIP shows maximum intensity; Iso renders a gradient-shaded 3D surface.
+                  </Typography>
+                  <Typography sx={{ fontSize: 11, lineHeight: 1.4 }}>
+                    Multi-panel cameras are locked: orbit, pan, and zoom synchronize across every panel in real time.
+                  </Typography>
+                  <KeyboardShortcuts
+                    items={[
+                      ["Drag", "Orbit (locked panels)"],
+                      ["Shift+Drag", "Pan"],
+                      ["Wheel", "Zoom"],
+                      ["Dbl-click", "Reset view"],
+                      ["Space", "Turntable"],
+                      ["1 / 2 / 3", "Tilted / Top / Side"],
+                      ["R", "Reset view"],
+                    ]}
+                  />
+                </Box>
+              }
+            />
           </Typography>
-          <RenderPathBadge colors={themeColors} />
-          <InfoTooltip
-            theme={themeInfo.theme}
-            text={
-              <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
-                <MetadataSection
-                  rows={[
-                    ["Shape", `${numSlices} × ${numRows} × ${numCols}`],
-                    ["Axes", labels.join(", ")],
-                    ["Panels", `${visiblePanelIndices.length}${isPaged ? ` / ${safeNPages} pages` : ""}`],
-                    ["Sampling", voxelSizeA?.some((s) => s > 0) ? `${voxelSizeA.map((s) => formatNumber(s, 3)).join(" × ")} Å/vx` : "uncalibrated (voxels)"],
-                    ["Render", `${renderMode} · ${orthographic ? "ortho" : "persp"}`],
-                  ]}
-                />
-                <KeyboardShortcuts
-                  items={[
-                    ["Drag", "Orbit (locked panels)"],
-                    ["Shift+Drag", "Pan"],
-                    ["Wheel", "Zoom"],
-                    ["Dbl-click", "Reset view"],
-                    ["Space", "Turntable"],
-                    ["1 / 2 / 3", "Tilted / Top / Side"],
-                    ["R", "Reset view"],
-                  ]}
-                />
-              </Box>
-            }
-          />
-        </Box>
+        ) : <Box />}
 
-        <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: `${SPACING.XS}px` }}>
+        <Box sx={{ ...controlRow, py: 0, px: 0, minHeight: 22, flexWrap: "wrap", maxWidth: "100%" }}>
           {isPaged && (
             <Select
               size="small"
               value={safePageIdx}
               onChange={(e) => setPageIdx(Number(e.target.value))}
               aria-label="Select volume page"
-              sx={{ ...controlPanel.select, fontSize: 10, height: 22, bgcolor: themeColors.controlBg, color: themeColors.text }}
+              MenuProps={themedMenuProps}
+              sx={denseSelect}
             >
               {Array.from({ length: safeNPages }, (_, i) => (
                 <MenuItem key={i} value={i}>{pageLabels?.[i] || `Page ${i + 1}`}</MenuItem>
               ))}
             </Select>
           )}
-
-          {/* Camera Views */}
-          <ToggleButtonGroup
-            size="small"
-            exclusive
-            value={view || "tilted"}
-            onChange={(_, next) => { if (next) applyViewPreset(next as VolumeView); }}
-            aria-label="Camera orientation preset"
-            sx={{ height: 22 }}
-          >
-            {(["tilted", "top", "side"] as const).map((v) => (
-              <ToggleButton
-                key={v}
-                value={v}
-                aria-label={`View ${v}`}
-                sx={{ px: 0.9, py: 0, fontSize: 10, textTransform: "none", color: themeColors.text, borderColor: themeColors.border, "&.Mui-selected": { bgcolor: themeColors.accent, color: "#000", fontWeight: 700 } }}
-              >
-                {v === "tilted" ? "Tilt" : v === "top" ? "Top" : "Side"}
-              </ToggleButton>
-            ))}
-          </ToggleButtonGroup>
-
-          <Button
-            size="small"
-            variant={orthographic ? "contained" : "outlined"}
-            onClick={() => setOrthographic(!orthographic)}
-            aria-label="Toggle orthographic projection"
-            sx={{ ...compactButton, height: 22, borderColor: themeColors.border, color: orthographic ? "#000" : themeColors.text, bgcolor: orthographic ? themeColors.accent : "transparent" }}
-          >
-            Ortho
-          </Button>
-
-          <Button
-            size="small"
-            variant="outlined"
-            onClick={handleResetView}
-            aria-label="Reset camera view"
-            sx={{ ...compactButton, height: 22, borderColor: themeColors.border, color: themeColors.text }}
-          >
-            Reset
-          </Button>
-
-          {/* Turntable */}
-          <Button
-            size="small"
-            variant={turntable ? "contained" : "outlined"}
-            onClick={() => setTurntable(!turntable)}
-            startIcon={turntable ? <PauseIcon sx={{ fontSize: 13 }} /> : <PlayArrowIcon sx={{ fontSize: 13 }} />}
-            aria-label={turntable ? "Pause turntable" : "Play turntable"}
-            sx={{ ...compactButton, height: 22, borderColor: themeColors.border, color: turntable ? "#000" : themeColors.text, bgcolor: turntable ? themeColors.accent : "transparent", "& .MuiButton-startIcon": { mr: 0.3 } }}
-          >
-            Orbit
-          </Button>
-          {turntable && (
-            <Select
+          {showControls && (
+            <Button
               size="small"
-              value={String(turntableSpeed || 1)}
-              onChange={(e) => setTurntableSpeed(Number(e.target.value))}
-              aria-label="Turntable speed"
-              sx={{ ...controlPanel.select, minWidth: 50, fontSize: 10, height: 22, bgcolor: themeColors.controlBg, color: themeColors.text }}
+              sx={compactButton}
+              onClick={() => setControlsCollapsed(!controlsCollapsed)}
+              aria-label={controlsCollapsed ? "Show controls" : "Hide controls"}
             >
-              {TURNTABLE_SPEEDS.map((sp) => (
-                <MenuItem key={sp} value={String(sp)}>{sp}×</MenuItem>
-              ))}
-            </Select>
+              {controlsCollapsed ? "Controls" : "Hide"}
+            </Button>
           )}
-
-          {/* Auto Atom & Contrast Popover */}
           <Button
             size="small"
-            variant={totalMarkersCount > 0 ? "contained" : "outlined"}
             onClick={(e) => setAtomsAnchor(e.currentTarget)}
             aria-label="Atom detection and markers menu"
             aria-haspopup="dialog"
             sx={{
               ...compactButton,
-              height: 22,
-              borderColor: themeColors.border,
-              color: totalMarkersCount > 0 ? "#000" : themeColors.text,
-              bgcolor: totalMarkersCount > 0 ? "#ffd166" : "transparent",
-              "&:hover": { bgcolor: totalMarkersCount > 0 ? "#ffca47" : undefined },
+              color: totalMarkersCount > 0 ? themeColors.accent : themeColors.text,
+              fontWeight: totalMarkersCount > 0 ? 600 : 400,
             }}
           >
             {autoCount > 0 ? `Atoms · ${autoCount} ▾` : totalMarkersCount > 0 ? `Markers · ${totalMarkersCount} ▾` : "Atoms ▾"}
@@ -1376,8 +1530,9 @@ function Show3DVolume() {
             slotProps={{
               paper: {
                 sx: {
+                  borderRadius: 0,
                   p: 1.25,
-                  width: 268,
+                  width: 260,
                   maxWidth: "92vw",
                   bgcolor: themeColors.controlBg,
                   color: themeColors.text,
@@ -1386,27 +1541,30 @@ function Show3DVolume() {
               },
             }}
           >
-            <Box sx={{ display: "flex", flexDirection: "column", gap: 0.85 }}>
-              <Typography sx={{ fontSize: 11, fontWeight: 700, color: themeColors.accent }}>
-                3D Atom & Contrast Studio
+            <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
+              <Typography sx={{ fontSize: 10.5, fontWeight: "bold", color: themeColors.accent }}>
+                3D Atom & Peak Detection
               </Typography>
-              <Box sx={{ display: "flex", gap: 0.75 }}>
+              <Box sx={{ display: "flex", gap: 0.5 }}>
                 <Button
                   size="small"
-                  variant="contained"
-                  fullWidth
                   onClick={runAutoAtomDetect}
                   aria-label="Run auto atom detection"
-                  sx={{ ...compactButton, py: 0.5, bgcolor: "#ffd166", color: "#000", fontWeight: 700, "&:hover": { bgcolor: "#ffca47" } }}
+                  sx={{
+                    ...compactButton,
+                    flex: 1,
+                    bgcolor: themeColors.accent,
+                    color: themeInfo.theme === "dark" ? "#000" : "#fff",
+                    "&:hover": { bgcolor: themeColors.accent },
+                  }}
                 >
                   Auto Detect Atoms
                 </Button>
                 <Button
                   size="small"
-                  variant="outlined"
                   onClick={runAutoVacuumFloor}
                   aria-label="Auto tune vacuum floor"
-                  sx={{ ...compactButton, py: 0.5, borderColor: themeColors.border, color: themeColors.text, flexShrink: 0 }}
+                  sx={{ ...compactButton, border: `1px solid ${themeColors.border}`, color: themeColors.text }}
                 >
                   Auto Floor
                 </Button>
@@ -1418,13 +1576,14 @@ function Show3DVolume() {
               )}
 
               <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
-                <Typography sx={{ fontSize: 10 }}>Method</Typography>
+                <Typography sx={controlLabel}>Method</Typography>
                 <Select
                   size="small"
                   value={detectMode}
                   onChange={(e) => setDetectMode(e.target.value as AtomDetectMode)}
                   aria-label="Atom detection method"
-                  sx={{ ...controlPanel.select, height: 22, fontSize: 10, bgcolor: themeColors.bg, color: themeColors.text }}
+                  MenuProps={themedMenuProps}
+                  sx={denseSelect}
                 >
                   <MenuItem value="contrast">Contrast + DoG</MenuItem>
                   <MenuItem value="quantile">Quantile (seed_peaks)</MenuItem>
@@ -1432,13 +1591,14 @@ function Show3DVolume() {
               </Box>
 
               <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
-                <Typography sx={{ fontSize: 10 }}>Polarity</Typography>
+                <Typography sx={controlLabel}>Polarity</Typography>
                 <Select
                   size="small"
                   value={detectPolarity}
                   onChange={(e) => setDetectPolarity(e.target.value as "auto" | AtomDetectPolarity)}
                   aria-label="Atom polarity"
-                  sx={{ ...controlPanel.select, height: 22, fontSize: 10, bgcolor: themeColors.bg, color: themeColors.text }}
+                  MenuProps={themedMenuProps}
+                  sx={denseSelect}
                 >
                   <MenuItem value="auto">Auto ({flip ? "Dark" : "Bright"})</MenuItem>
                   <MenuItem value="bright">Bright peaks</MenuItem>
@@ -1448,7 +1608,7 @@ function Show3DVolume() {
 
               <Box>
                 <Box sx={{ display: "flex", justifyContent: "space-between" }}>
-                  <Typography sx={{ fontSize: 10 }}>Sensitivity</Typography>
+                  <Typography sx={controlLabel}>Sensitivity</Typography>
                   <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{Math.round(detectSensitivity * 100)}%</Typography>
                 </Box>
                 <Slider
@@ -1457,13 +1617,14 @@ function Show3DVolume() {
                   min={0.1}
                   max={0.95}
                   step={0.05}
+                  sx={sliderStyles.small}
                   onChange={(_, v) => setDetectSensitivity(v as number)}
                   aria-label="Atom detection sensitivity"
                 />
               </Box>
 
               <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <Typography sx={{ fontSize: 10 }}>Auto NN spacing</Typography>
+                <Typography sx={controlLabel}>Auto NN spacing</Typography>
                 <Switch
                   size="small"
                   checked={detectAutoSpacing}
@@ -1475,7 +1636,7 @@ function Show3DVolume() {
               {!detectAutoSpacing && (
                 <Box>
                   <Box sx={{ display: "flex", justifyContent: "space-between" }}>
-                    <Typography sx={{ fontSize: 10 }}>Min spacing (vx)</Typography>
+                    <Typography sx={controlLabel}>Min spacing (vx)</Typography>
                     <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{detectMinSpacing.toFixed(1)}</Typography>
                   </Box>
                   <Slider
@@ -1484,6 +1645,7 @@ function Show3DVolume() {
                     min={1.5}
                     max={15}
                     step={0.5}
+                    sx={sliderStyles.small}
                     onChange={(_, v) => setDetectMinSpacing(v as number)}
                     aria-label="Minimum atom spacing in voxels"
                   />
@@ -1491,7 +1653,7 @@ function Show3DVolume() {
               )}
 
               <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <Typography sx={{ fontSize: 10 }}>Classify species color</Typography>
+                <Typography sx={controlLabel}>Classify species color</Typography>
                 <Switch
                   size="small"
                   checked={detectClassifySpecies}
@@ -1502,7 +1664,7 @@ function Show3DVolume() {
               </Box>
 
               <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <Typography sx={{ fontSize: 10 }}>Show 3D markers</Typography>
+                <Typography sx={controlLabel}>Show 3D markers</Typography>
                 <Switch
                   size="small"
                   checked={Boolean(showMarkers)}
@@ -1512,24 +1674,22 @@ function Show3DVolume() {
                 />
               </Box>
 
-              <Box sx={{ display: "flex", gap: 0.75, pt: 0.25 }}>
+              <Box sx={{ display: "flex", gap: 0.5, pt: 0.25 }}>
                 <Button
                   size="small"
-                  variant="outlined"
                   disabled={autoCount === 0}
                   onClick={handleClearAutoMarkers}
                   aria-label="Clear auto detected atoms"
-                  sx={{ ...compactButton, flex: 1, borderColor: themeColors.border, color: themeColors.text }}
+                  sx={{ ...compactButton, flex: 1, border: `1px solid ${themeColors.border}`, color: themeColors.text }}
                 >
                   Clear Auto
                 </Button>
                 <Button
                   size="small"
-                  variant="outlined"
                   disabled={totalMarkersCount === 0}
                   onClick={handleExportCsvMarkers}
                   aria-label="Export 3D atom coordinates CSV"
-                  sx={{ ...compactButton, flex: 1, borderColor: themeColors.border, color: themeColors.text }}
+                  sx={{ ...compactButton, flex: 1, border: `1px solid ${themeColors.border}`, color: themeColors.text }}
                 >
                   CSV
                 </Button>
@@ -1537,17 +1697,15 @@ function Show3DVolume() {
             </Box>
           </Popover>
 
-          {/* Export Dropdown */}
           <Button
             size="small"
-            variant="outlined"
             disabled={exportBusy}
             onClick={(e) => setExportMenuAnchor(e.currentTarget)}
             aria-label="Export 3D volume menu"
             aria-haspopup="menu"
-            sx={{ ...compactButton, height: 22, borderColor: themeColors.border, color: themeColors.text }}
+            sx={compactButton}
           >
-            {exportBusy ? "Exporting..." : "Export ▾"}
+            {exportBusy ? "Exporting" : "Export"}
           </Button>
           <Menu
             anchorEl={exportMenuAnchor}
@@ -1558,73 +1716,167 @@ function Show3DVolume() {
             <MenuItem onClick={handleExportPng} disabled={!webgpuSupported}>Snapshot PNG</MenuItem>
             <MenuItem onClick={handleExportGif} disabled={!webgpuSupported}>Turntable GIF (360°)</MenuItem>
             <MenuItem onClick={handleExportVideo} disabled={!webgpuSupported}>Turntable Video (MP4/WebM)</MenuItem>
-            {exportEnabled && <MenuItem onClick={() => handleExportHtml("full")}>Standalone HTML ({exactHtmlEstimate})</MenuItem>}
-            {exportEnabled && <MenuItem onClick={() => handleExportHtml("uint8")}>Quantized HTML ({quantizedHtmlEstimate})</MenuItem>}
+            {exportEnabled && <MenuItem onClick={() => handleExportHtml("full")}>Exact float32 ({exactHtmlEstimate})</MenuItem>}
+            {exportEnabled && <MenuItem onClick={() => handleExportHtml("uint8")}>Quantized uint8 ({quantizedHtmlEstimate})</MenuItem>}
             {canDownloadCurrentHtml && <MenuItem onClick={handleStandaloneHtmlDownload}>Download Current HTML</MenuItem>}
           </Menu>
-
-          {showControls && (
-            <Button
-              size="small"
-              onClick={() => setControlsCollapsed(!controlsCollapsed)}
-              aria-label={controlsCollapsed ? "Show controls" : "Hide controls"}
-              sx={{ ...compactButton, height: 22, color: themeColors.textMuted }}
-            >
-              {controlsCollapsed ? "Controls" : "Hide"}
-            </Button>
-          )}
         </Box>
       </Box>
 
-      {(localExportStatus || exportStatus) && (
-        <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted, mb: `${SPACING.XS}px` }}>
-          {localExportStatus || exportStatus}
-        </Typography>
+      {/* Inline volume controls directly above the 3D canvas(es) — exact Show3DSlices bar */}
+      {controlsVisible && (
+        <Box sx={{ ...inlineVolumeControlRow, mb: `${SPACING.XS}px`, maxWidth: "100%" }}>
+          <Box sx={controlPair}>
+            <Typography sx={controlLabel}>Mode</Typography>
+            <ToggleButtonGroup
+              size="small"
+              exclusive
+              value={renderMode}
+              onChange={(_, next) => { if (next) setRenderMode(next as VolumeRenderMode); }}
+              aria-label="3D render mode"
+              sx={{ height: 18, "& .MuiToggleButtonGroup-grouped": { m: 0 } }}
+            >
+              {RENDER_MODES.map((m) => (
+                <ToggleButton
+                  key={m.value}
+                  value={m.value}
+                  title={m.tip}
+                  aria-label={`${m.label} render mode`}
+                  sx={planeToggleButtonSx}
+                >
+                  {m.label}
+                </ToggleButton>
+              ))}
+            </ToggleButtonGroup>
+          </Box>
+          <Box sx={controlPair}>
+            <Typography sx={controlLabel}>Ortho</Typography>
+            <Switch
+              checked={Boolean(orthographic)}
+              onChange={(event) => setOrthographic(event.target.checked)}
+              size="small"
+              sx={switchStyles.small}
+              slotProps={switchInputSlot("Toggle orthographic 3D projection")}
+            />
+          </Box>
+          <Box sx={controlPair}>
+            <Typography sx={controlLabel}>Floor</Typography>
+            <LiveNumberSlider
+              value={thresholdFloor}
+              min={0}
+              max={0.95}
+              step={0.01}
+              ariaLabel="Vacuum threshold floor"
+              sx={{ ...sliderStyles.small, width: 52 }}
+              onLiveChange={(val) => {
+                liveParamsRef.current.thresholdFloor = val;
+                scheduleRender(true);
+              }}
+              onCommit={(val) => {
+                liveParamsRef.current.thresholdFloor = val;
+                setThresholdFloor(val);
+                scheduleRender(false);
+              }}
+            />
+          </Box>
+          <Box sx={controlPair}>
+            <Typography sx={controlLabel}>Vol Strength</Typography>
+            <LiveNumberSlider
+              value={volumeOpacity}
+              min={0}
+              max={1}
+              step={0.02}
+              ariaLabel="Volume opacity strength"
+              sx={{ ...sliderStyles.small, width: 52 }}
+              onLiveChange={(val) => {
+                liveParamsRef.current.opacity = val;
+                scheduleRender(true);
+              }}
+              onCommit={(val) => {
+                liveParamsRef.current.opacity = val;
+                setVolumeOpacity(val);
+                scheduleRender(false);
+              }}
+            />
+          </Box>
+          <Box sx={controlPair}>
+            <Typography sx={controlLabel}>Gamma</Typography>
+            <LiveNumberSlider
+              value={gamma}
+              min={0.2}
+              max={3.0}
+              step={0.05}
+              ariaLabel="Transfer function gamma"
+              sx={{ ...sliderStyles.small, width: 46 }}
+              onLiveChange={(val) => {
+                liveParamsRef.current.gamma = val;
+                scheduleRender(true);
+              }}
+              onCommit={(val) => {
+                liveParamsRef.current.gamma = val;
+                setGamma(val);
+                scheduleRender(false);
+              }}
+            />
+          </Box>
+          {renderMode === "isosurface" && (
+            <Box sx={controlPair}>
+              <Typography sx={controlLabel}>Iso</Typography>
+              <LiveNumberSlider
+                value={isoLevel}
+                min={0.05}
+                max={0.95}
+                step={0.01}
+                ariaLabel="Isosurface level"
+                sx={{ ...sliderStyles.small, width: 48 }}
+                onLiveChange={(val) => {
+                  liveParamsRef.current.isoLevel = val;
+                  scheduleRender(true);
+                }}
+                onCommit={(val) => {
+                  liveParamsRef.current.isoLevel = val;
+                  setIsoLevel(val);
+                  scheduleRender(false);
+                }}
+              />
+            </Box>
+          )}
+        </Box>
       )}
 
       {/* Multi-Panel Camera-Locked WebGPU Stage */}
       {webgpuSupported ? (
-        <Box
-          sx={{
-            display: "grid",
-            gridTemplateColumns,
-            gap: `${SPACING.SM}px`,
-            width: "100%",
-            maxWidth: multiPanel ? "100%" : `${basePanelMaxW}px`,
-            mx: multiPanel ? 0 : "auto",
-            alignItems: "start",
-          }}
-        >
+        <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: `${SPACING.SM}px`, maxWidth: "100%" }}>
           {visiblePanelIndices.map((pIdx) => {
             const pTitle = panelTitles?.[pIdx] ?? (multiPanel ? `Panel ${pIdx + 1}` : "");
             const panelMarkerCount = (markers || []).filter((m) => m.panel === undefined || m.panel === null || m.panel === pIdx).length;
             const isActive = pIdx === activePanel;
             return (
-              <Box
-                key={pIdx}
-                data-panel-index={pIdx}
-                sx={{
-                  minWidth: 0,
-                  width: "100%",
-                  border: `1px solid ${multiPanel && isActive ? themeColors.accent : themeColors.border}`,
-                  bgcolor: themeColors.bg,
-                  overflow: "hidden",
-                }}
-              >
-                {(pTitle || (panelMarkerCount > 0 && showMarkers)) && (
-                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", px: 1, py: 0.35, borderBottom: `1px solid ${themeColors.border}` }}>
-                    <Typography sx={{ fontSize: 11, fontWeight: isActive ? 700 : 500, color: multiPanel && isActive ? themeColors.accent : themeColors.text }}>
-                      {pTitle || "Volume"}
+              <Box key={pIdx} data-panel-index={pIdx} sx={{ display: "flex", flexDirection: "column", maxWidth: "100%" }}>
+                {pTitle && (
+                  <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", mb: "2px" }}>
+                    <Typography sx={{ fontSize: 11, fontWeight: multiPanel && isActive ? "bold" : "normal", color: multiPanel && isActive ? themeColors.accent : themeColors.text }}>
+                      {pTitle}
                     </Typography>
                     {panelMarkerCount > 0 && showMarkers && (
-                      <Typography sx={{ fontSize: 9.5, fontFamily: "monospace", color: "#ffd166" }}>
+                      <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
                         {panelMarkerCount} sites
                       </Typography>
                     )}
                   </Box>
                 )}
-
-                <Box sx={{ position: "relative", width: "100%", aspectRatio: "1 / 1", maxHeight: "70vh", overflow: "hidden" }}>
+                <Box
+                  sx={{
+                    width: effectivePanelW,
+                    maxWidth: "100%",
+                    aspectRatio: "1 / 1",
+                    border: `1px solid ${multiPanel && isActive ? themeColors.accent : themeColors.border}`,
+                    bgcolor: themeColors.bg,
+                    position: "relative",
+                    overflow: "hidden",
+                    boxSizing: "border-box",
+                  }}
+                >
                   <canvas
                     ref={(el) => {
                       if (el) canvasRefs.current.set(pIdx, el);
@@ -1653,19 +1905,42 @@ function Show3DVolume() {
                     style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
                   />
 
+                  {cameraChanged && (
+                    <Button
+                      size="small"
+                      sx={{
+                        ...compactButton,
+                        position: "absolute",
+                        top: 4,
+                        right: 4,
+                        minWidth: 0,
+                        px: 0.75,
+                        bgcolor: themeInfo.theme === "dark" ? "rgba(30,30,30,0.8)" : "rgba(255,255,255,0.75)",
+                        color: themeColors.text,
+                        "&:hover": { bgcolor: themeInfo.theme === "dark" ? "rgba(45,45,45,0.95)" : "rgba(255,255,255,0.92)" },
+                      }}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        handleResetView();
+                      }}
+                      aria-label="Reset camera view"
+                    >
+                      Reset View
+                    </Button>
+                  )}
+
                   {hoveredMarkerInfo && hoveredMarkerInfo.panel === pIdx && (
                     <Box
                       sx={{
                         position: "absolute",
-                        top: 6,
-                        right: 6,
+                        top: 4,
+                        left: 4,
                         px: 0.75,
-                        py: 0.35,
+                        py: 0.25,
                         bgcolor: "rgba(0, 0, 0, 0.78)",
                         color: "#fff",
                         fontSize: 10,
                         fontFamily: "monospace",
-                        borderRadius: "3px",
                         pointerEvents: "none",
                       }}
                     >
@@ -1674,27 +1949,9 @@ function Show3DVolume() {
                       {hoveredMarkerInfo.marker.intensity !== undefined ? ` · ${formatNumber(hoveredMarkerInfo.marker.intensity, 3)}` : ""}
                     </Box>
                   )}
-                </Box>
 
-                {showColorbar && (
-                  <Box sx={{ display: "flex", alignItems: "center", gap: 0.75, px: 1, py: 0.35, borderTop: `1px solid ${themeColors.border}` }}>
-                    <Typography sx={{ fontSize: 9.5, fontFamily: "monospace", color: themeColors.textMuted }}>
-                      {formatNumber(flip ? dataStats.max : dataStats.min, 3)}
-                    </Typography>
-                    <canvas
-                      ref={(el) => {
-                        if (el) colorbarRefs.current.set(pIdx, el);
-                        else colorbarRefs.current.delete(pIdx);
-                      }}
-                      width={160}
-                      height={8}
-                      style={{ flex: 1, height: 8, minWidth: 40, borderRadius: 1 }}
-                    />
-                    <Typography sx={{ fontSize: 9.5, fontFamily: "monospace", color: themeColors.textMuted }}>
-                      {formatNumber(flip ? dataStats.min : dataStats.max, 3)}
-                    </Typography>
-                  </Box>
-                )}
+                  <Box onPointerDown={handleVolumeResizeStart} sx={resizeHandleSx} />
+                </Box>
               </Box>
             );
           })}
@@ -1705,95 +1962,215 @@ function Show3DVolume() {
         </Box>
       )}
 
-      {/* Volume-First Studio Control Deck */}
+      {/* Inline bottom View & Turntable row — matching Show3DSlices directly under the 3D box */}
+      {webgpuSupported && (
+        <Box sx={{ ...inlineVolumeControlRow, mt: "2px" }}>
+          <Typography sx={controlLabel}>View</Typography>
+          {VOLUME_VIEW_PRESETS.map(({ value, label, description }) => (
+            <Button
+              key={value}
+              size="small"
+              sx={{
+                ...compactButton,
+                minWidth: label === "Top" ? 28 : 30,
+                px: 0.5,
+                color: view === value ? themeColors.accent : themeColors.text,
+              }}
+              onClick={() => applyViewPreset(value)}
+              aria-label={`View ${value}`}
+              title={`Set 3D view to ${description}`}
+            >
+              {label}
+            </Button>
+          ))}
+          <Button
+            size="small"
+            sx={{ ...compactButton, minWidth: 26, px: 0.5, fontSize: 13 }}
+            onClick={() => rollVolumeView(1)}
+            aria-label="Roll 3D camera view counterclockwise 90 degrees"
+            title="Roll counterclockwise 90 degrees"
+          >
+            ↺90
+          </Button>
+          <Button
+            size="small"
+            sx={{ ...compactButton, minWidth: 26, px: 0.5, fontSize: 13 }}
+            onClick={() => rollVolumeView(-1)}
+            aria-label="Roll 3D camera view clockwise 90 degrees"
+            title="Roll clockwise 90 degrees"
+          >
+            ↻90
+          </Button>
+          <Box sx={{ width: 6 }} />
+          <Stack direction="row" spacing={0} sx={{ alignItems: "center", flexShrink: 0 }}>
+            <IconButton
+              size="small"
+              onClick={() => setTurntableReverse((r) => !r)}
+              sx={{ color: turntableReverse ? themeColors.accent : themeColors.textMuted, p: 0.25 }}
+              aria-label={turntableReverse ? "Turntable reverse" : "Turntable forward"}
+              title={turntableReverse ? "Direction: reverse" : "Direction: forward"}
+            >
+              <FastRewindIcon sx={{ fontSize: 16, transform: turntableReverse ? "none" : "scaleX(-1)" }} />
+            </IconButton>
+            <IconButton
+              size="small"
+              onClick={() => setTurntable(!turntable)}
+              sx={{ color: themeColors.accent, p: 0.25 }}
+              aria-label={turntable ? "Pause turntable" : "Play turntable"}
+              title={turntable ? "Pause turntable (Space)" : "Play turntable (Space)"}
+            >
+              {turntable ? <PauseIcon sx={{ fontSize: 18 }} /> : <PlayArrowIcon sx={{ fontSize: 18 }} />}
+            </IconButton>
+            <IconButton
+              size="small"
+              onClick={() => {
+                setTurntable(false);
+                handleResetView();
+              }}
+              sx={{ color: themeColors.textMuted, p: 0.25 }}
+              aria-label="Stop turntable and reset view"
+              title="Stop & reset view"
+            >
+              <StopIcon sx={{ fontSize: 15 }} />
+            </IconButton>
+          </Stack>
+          <Select
+            size="small"
+            value={String(turntableSpeed || 1)}
+            onChange={(e) => setTurntableSpeed(Number(e.target.value))}
+            aria-label="Turntable speed"
+            MenuProps={themedMenuProps}
+            sx={{ ...denseSelect, minWidth: 46 }}
+          >
+            {TURNTABLE_SPEEDS.map((sp) => (
+              <MenuItem key={sp} value={String(sp)}>{sp}×</MenuItem>
+            ))}
+          </Select>
+          {(localExportStatus || exportStatus || detectStatus) && (
+            <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
+              {localExportStatus || exportStatus || detectStatus}
+            </Typography>
+          )}
+        </Box>
+      )}
+
+      {/* Control strips + height-matched Histogram — exact Show3DSlices layout */}
       {controlsVisible && (
-        <Box
-          sx={{
-            mt: `${SPACING.SM}px`,
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 275px), 1fr))",
-            gap: `${SPACING.SM}px`,
-            width: "100%",
-          }}
-        >
-          {/* Transfer Function Card */}
-          <Box sx={{ border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg, p: 1, display: "flex", flexDirection: "column", gap: 0.75, minWidth: 0 }}>
-            <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 0.75 }}>
-              <Typography sx={{ fontSize: 10.5, fontWeight: 700, color: themeColors.accent }}>
-                Transfer Function
-              </Typography>
-              <ToggleButtonGroup
+        <Box sx={{ mt: `${SPACING.SM}px`, display: "flex", gap: `${SPACING.SM}px`, alignItems: "flex-start", width: "fit-content", maxWidth: "100%", flexWrap: "wrap", boxSizing: "border-box" }}>
+          <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, justifyContent: "flex-start", minWidth: 0, maxWidth: "100%" }}>
+            {/* Row 1: Color, Colorbar, Axes, Box, Markers */}
+            <Box sx={{ ...panelControlRow, flexWrap: "wrap", maxWidth: "100%" }}>
+              <Typography sx={controlLabel}>Color</Typography>
+              <Select
                 size="small"
-                exclusive
-                value={renderMode}
-                onChange={(_, next) => { if (next) setRenderMode(next as VolumeRenderMode); }}
-                aria-label="3D render mode"
-                sx={{ height: 20 }}
+                value={cmap}
+                onChange={(e) => setCmap(e.target.value)}
+                MenuProps={themedMenuProps}
+                sx={{ ...denseSelect, minWidth: 68 }}
+                inputProps={{ "aria-label": "Colormap" }}
               >
-                {RENDER_MODES.map((m) => (
-                  <ToggleButton
-                    key={m.value}
-                    value={m.value}
-                    title={m.tip}
-                    aria-label={`${m.label} render mode`}
-                    sx={{ px: 0.9, py: 0, fontSize: 10, textTransform: "none", color: themeColors.text, borderColor: themeColors.border, "&.Mui-selected": { bgcolor: themeColors.accent, color: "#000", fontWeight: 700 } }}
-                  >
-                    {m.label}
-                  </ToggleButton>
+                {COLORMAP_NAMES.map((name) => (
+                  <MenuItem key={name} value={name}>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>
                 ))}
-              </ToggleButtonGroup>
+              </Select>
+              <Box sx={controlPair}>
+                <Typography sx={controlLabel}>Colorbar</Typography>
+                <Switch
+                  size="small"
+                  checked={Boolean(showColorbar)}
+                  onChange={(e) => setShowColorbar(e.target.checked)}
+                  sx={switchStyles.small}
+                  slotProps={switchInputSlot("Toggle panel colorbar")}
+                />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={controlLabel}>Axes</Typography>
+                <Switch
+                  size="small"
+                  checked={Boolean(showAxes)}
+                  onChange={(e) => setShowAxes(e.target.checked)}
+                  sx={switchStyles.small}
+                  slotProps={switchInputSlot("Toggle 3D axes triad")}
+                />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={controlLabel}>Box</Typography>
+                <Switch
+                  size="small"
+                  checked={Boolean(showClipBox)}
+                  onChange={(e) => setShowClipBox(e.target.checked)}
+                  sx={switchStyles.small}
+                  slotProps={switchInputSlot("Toggle 3D clip box wireframe")}
+                />
+              </Box>
+              {totalMarkersCount > 0 && (
+                <Box sx={controlPair}>
+                  <Typography sx={controlLabel}>Markers</Typography>
+                  <Switch
+                    size="small"
+                    checked={Boolean(showMarkers)}
+                    onChange={(e) => setShowMarkers(e.target.checked)}
+                    sx={switchStyles.small}
+                    slotProps={switchInputSlot("Toggle 3D markers")}
+                  />
+                </Box>
+              )}
             </Box>
 
-            {/* Colormap + Contrast toggles + Histogram */}
-            <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 1 }}>
-              <Histogram
-                data={dataStats.sampleF32}
-                vminPct={imageVminPct}
-                vmaxPct={imageVmaxPct}
-                dataMin={boundsMin}
-                dataMax={boundsMax}
-                theme={themeInfo.theme}
-                width={126}
-                height={34}
-                onRangePreview={(lo, hi) => {
-                  liveParamsRef.current.vminPct = lo;
-                  liveParamsRef.current.vmaxPct = hi;
-                  scheduleRender(true);
-                }}
-                onRangeChange={(lo, hi) => {
-                  liveParamsRef.current.vminPct = lo;
-                  liveParamsRef.current.vmaxPct = hi;
-                  setImageVminPct(lo);
-                  setImageVmaxPct(hi);
-                  scheduleRender(false);
-                }}
-                onRangeCommit={(lo, hi) => {
-                  setTraitVmin(null);
-                  setTraitVmax(null);
-                  setAutoContrast(false);
-                  setImageVminPct(lo);
-                  setImageVmaxPct(hi);
-                  scheduleRender(false);
-                }}
-              />
-
-              <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 0.65, flex: 1, minWidth: 140 }}>
-                <Select
-                  size="small"
-                  value={cmap}
-                  onChange={(e) => setCmap(e.target.value)}
-                  aria-label="Colormap"
-                  sx={{ ...controlPanel.select, height: 22, fontSize: 10, bgcolor: themeColors.bg, color: themeColors.text }}
+            {/* Row 2: Z stretch, Flip, Log, Auto, Clip */}
+            <Box sx={{ ...panelControlRow, flexWrap: "wrap", maxWidth: "100%" }}>
+              <Box sx={controlPair}>
+                <Typography sx={controlLabel}>Z stretch</Typography>
+                <LiveNumberSlider
+                  value={sliceStretch}
+                  min={0.02}
+                  max={20}
+                  step={0.02}
+                  ariaLabel="Physical Z slice stretch"
+                  sx={{ ...sliderStyles.small, width: 72, "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px", borderRadius: 0 } }}
+                  onLiveChange={(val) => {
+                    liveParamsRef.current.sliceStretch = val;
+                    scheduleRender(true);
+                  }}
+                  onCommit={(val) => {
+                    liveParamsRef.current.sliceStretch = val;
+                    setSliceStretch(val);
+                    scheduleRender(false);
+                  }}
+                />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography
+                  sx={{ ...controlLabel, cursor: "pointer" }}
+                  onClick={() => setFlip(!flip)}
                 >
-                  {COLORMAP_NAMES.map((name) => (
-                    <MenuItem key={name} value={name}>{name}</MenuItem>
-                  ))}
-                </Select>
-                <Button
+                  Flip
+                </Typography>
+                <Switch
                   size="small"
-                  variant={autoContrast ? "contained" : "outlined"}
-                  onClick={() => {
-                    const next = !autoContrast;
+                  checked={Boolean(flip)}
+                  onChange={(e) => setFlip(e.target.checked)}
+                  sx={switchStyles.small}
+                  slotProps={switchInputSlot("Flip contrast polarity")}
+                />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={controlLabel}>Log</Typography>
+                <Switch
+                  size="small"
+                  checked={Boolean(logScale)}
+                  onChange={(e) => setLogScale(e.target.checked)}
+                  sx={switchStyles.small}
+                  slotProps={switchInputSlot("Toggle log scale")}
+                />
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={controlLabel}>Auto</Typography>
+                <Switch
+                  size="small"
+                  checked={Boolean(autoContrast)}
+                  onChange={(e) => {
+                    const next = e.target.checked;
                     setAutoContrast(next);
                     if (next) {
                       setTraitVmin(null);
@@ -1802,268 +2179,109 @@ function Show3DVolume() {
                       setImageVmaxPct(100);
                     }
                   }}
-                  aria-label="Toggle auto contrast"
-                  sx={{ ...compactButton, height: 22, borderColor: themeColors.border, color: autoContrast ? "#000" : themeColors.text, bgcolor: autoContrast ? themeColors.accent : "transparent" }}
-                >
-                  Auto
-                </Button>
-                <Button
-                  size="small"
-                  variant={logScale ? "contained" : "outlined"}
-                  onClick={() => setLogScale(!logScale)}
-                  aria-label="Toggle log scale"
-                  sx={{ ...compactButton, height: 22, borderColor: themeColors.border, color: logScale ? "#000" : themeColors.text, bgcolor: logScale ? themeColors.accent : "transparent" }}
-                >
-                  Log
-                </Button>
-                <Button
-                  size="small"
-                  variant={flip ? "contained" : "outlined"}
-                  onClick={() => setFlip(!flip)}
-                  aria-label="Flip contrast polarity"
-                  sx={{ ...compactButton, height: 22, borderColor: themeColors.border, color: flip ? "#000" : themeColors.text, bgcolor: flip ? themeColors.accent : "transparent" }}
-                >
-                  Flip
-                </Button>
-              </Box>
-            </Box>
-
-            {/* Sliders: Floor, Opacity, Gamma, Iso / Z-Stretch */}
-            <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(115px, 1fr))", gap: 0.75 }}>
-              <Box>
-                <Box sx={{ display: "flex", justifyContent: "space-between" }}>
-                  <Typography sx={{ fontSize: 10 }}>Vacuum floor</Typography>
-                  <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{thresholdFloor.toFixed(2)}</Typography>
-                </Box>
-                <LiveNumberSlider
-                  value={thresholdFloor}
-                  min={0}
-                  max={0.95}
-                  step={0.01}
-                  ariaLabel="Vacuum threshold floor"
-                  onLiveChange={(val) => {
-                    liveParamsRef.current.thresholdFloor = val;
-                    scheduleRender(true);
-                  }}
-                  onCommit={(val) => {
-                    liveParamsRef.current.thresholdFloor = val;
-                    setThresholdFloor(val);
-                    scheduleRender(false);
-                  }}
+                  sx={switchStyles.small}
+                  slotProps={switchInputSlot("Toggle auto contrast")}
                 />
               </Box>
+              <Button
+                size="small"
+                sx={{ ...compactButton, color: clipPanelOpen || isClipped ? themeColors.accent : themeColors.textMuted }}
+                onClick={() => setClipPanelOpen((v) => !v)}
+                aria-expanded={clipPanelOpen}
+              >
+                Clip
+              </Button>
+            </Box>
+          </Box>
 
-              <Box>
-                <Box sx={{ display: "flex", justifyContent: "space-between" }}>
-                  <Typography sx={{ fontSize: 10 }}>Opacity</Typography>
-                  <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{volumeOpacity.toFixed(2)}</Typography>
-                </Box>
-                <LiveNumberSlider
-                  value={volumeOpacity}
+          {/* Height-matched Histogram right next to Row 1 + Row 2 */}
+          <Histogram
+            data={dataStats.sampleF32}
+            vminPct={imageVminPct}
+            vmaxPct={imageVmaxPct}
+            dataMin={boundsMin}
+            dataMax={boundsMax}
+            theme={themeInfo.theme}
+            width={histogramW}
+            height={histogramH}
+            onRangePreview={(lo, hi) => {
+              liveParamsRef.current.vminPct = lo;
+              liveParamsRef.current.vmaxPct = hi;
+              scheduleRender(true);
+            }}
+            onRangeChange={(lo, hi) => {
+              liveParamsRef.current.vminPct = lo;
+              liveParamsRef.current.vmaxPct = hi;
+              setImageVminPct(lo);
+              setImageVmaxPct(hi);
+              scheduleRender(false);
+            }}
+            onRangeCommit={(lo, hi) => {
+              setTraitVmin(null);
+              setTraitVmax(null);
+              setAutoContrast(false);
+              setImageVminPct(lo);
+              setImageVmaxPct(hi);
+              scheduleRender(false);
+            }}
+          />
+        </Box>
+      )}
+
+      {/* Row 3: 3D Clip Box Strip — single sharp control row matching Show3DSlices */}
+      {controlsVisible && clipPanelOpen && (
+        <Box sx={{ ...panelControlRow, mt: `${SPACING.XS}px`, flexWrap: "wrap", maxWidth: "100%" }}>
+          {[
+            { key: "z", label: labels[0] || "slice", total: numSlices, val: liveClipZ, setLive: setLiveClipZ, commit: setClipZ, axisIdx: 0 as const, aria: "Clip Z slice range" },
+            { key: "row", label: labels[1] || "row", total: numRows, val: liveClipRow, setLive: setLiveClipRow, commit: setClipRow, axisIdx: 1 as const, aria: "Clip Row range" },
+            { key: "col", label: labels[2] || "col", total: numCols, val: liveClipCol, setLive: setLiveClipCol, commit: setClipCol, axisIdx: 2 as const, aria: "Clip Col range" },
+          ].map((axis) => {
+            const i0 = Math.max(0, Math.min(axis.total - 1, Math.floor(axis.val[0] * axis.total)));
+            const i1 = Math.max(i0 + 1, Math.min(axis.total, Math.ceil(axis.val[1] * axis.total)));
+            const step = 1 / Math.max(4, axis.total);
+            return (
+              <Box key={axis.key} sx={controlPair}>
+                <Typography sx={controlLabel}>{axis.label}</Typography>
+                <Slider
+                  size="small"
+                  value={axis.val}
                   min={0}
                   max={1}
-                  step={0.02}
-                  ariaLabel="Volume opacity strength"
-                  onLiveChange={(val) => {
-                    liveParamsRef.current.opacity = val;
+                  step={step}
+                  disableSwap
+                  sx={activeClipRangeSliderSx}
+                  aria-label={axis.aria}
+                  onChange={(_, v) => {
+                    const next = v as [number, number];
+                    axis.setLive(next);
+                    liveParamsRef.current.clipMin[axis.axisIdx] = next[0];
+                    liveParamsRef.current.clipMax[axis.axisIdx] = next[1];
                     scheduleRender(true);
                   }}
-                  onCommit={(val) => {
-                    liveParamsRef.current.opacity = val;
-                    setVolumeOpacity(val);
+                  onChangeCommitted={(_, v) => {
+                    const next = v as [number, number];
+                    axis.setLive(next);
+                    liveParamsRef.current.clipMin[axis.axisIdx] = next[0];
+                    liveParamsRef.current.clipMax[axis.axisIdx] = next[1];
+                    axis.commit([next[0], next[1]]);
                     scheduleRender(false);
                   }}
                 />
+                <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
+                  {i0}–{i1}/{axis.total}
+                </Typography>
               </Box>
-
-              <Box>
-                <Box sx={{ display: "flex", justifyContent: "space-between" }}>
-                  <Typography sx={{ fontSize: 10 }}>Gamma</Typography>
-                  <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{gamma.toFixed(2)}</Typography>
-                </Box>
-                <LiveNumberSlider
-                  value={gamma}
-                  min={0.2}
-                  max={3.0}
-                  step={0.05}
-                  ariaLabel="Transfer function gamma"
-                  onLiveChange={(val) => {
-                    liveParamsRef.current.gamma = val;
-                    scheduleRender(true);
-                  }}
-                  onCommit={(val) => {
-                    liveParamsRef.current.gamma = val;
-                    setGamma(val);
-                    scheduleRender(false);
-                  }}
-                />
-              </Box>
-
-              {renderMode === "isosurface" ? (
-                <Box>
-                  <Box sx={{ display: "flex", justifyContent: "space-between" }}>
-                    <Typography sx={{ fontSize: 10 }}>Iso level</Typography>
-                    <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{isoLevel.toFixed(2)}</Typography>
-                  </Box>
-                  <LiveNumberSlider
-                    value={isoLevel}
-                    min={0.05}
-                    max={0.95}
-                    step={0.01}
-                    ariaLabel="Isosurface level"
-                    onLiveChange={(val) => {
-                      liveParamsRef.current.isoLevel = val;
-                      scheduleRender(true);
-                    }}
-                    onCommit={(val) => {
-                      liveParamsRef.current.isoLevel = val;
-                      setIsoLevel(val);
-                      scheduleRender(false);
-                    }}
-                  />
-                </Box>
-              ) : (
-                <Box>
-                  <Box sx={{ display: "flex", justifyContent: "space-between" }}>
-                    <Typography sx={{ fontSize: 10 }}>Z stretch</Typography>
-                    <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{sliceStretch.toFixed(2)}×</Typography>
-                  </Box>
-                  <LiveNumberSlider
-                    value={sliceStretch}
-                    min={0.02}
-                    max={20}
-                    step={0.02}
-                    ariaLabel="Physical Z slice stretch"
-                    onLiveChange={(val) => {
-                      liveParamsRef.current.sliceStretch = val;
-                      scheduleRender(true);
-                    }}
-                    onCommit={(val) => {
-                      liveParamsRef.current.sliceStretch = val;
-                      setSliceStretch(val);
-                      scheduleRender(false);
-                    }}
-                  />
-                </Box>
-              )}
-            </Box>
-          </Box>
-
-          {/* 3D Clip Box Card */}
-          <Box sx={{ border: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg, p: 1, display: "flex", flexDirection: "column", gap: 0.65, minWidth: 0 }}>
-            <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 0.75 }}>
-              <Typography sx={{ fontSize: 10.5, fontWeight: 700, color: themeColors.accent }}>
-                3D Clip Box
-              </Typography>
-              <Box sx={{ display: "flex", alignItems: "center", gap: 0.75 }}>
-                <Typography sx={{ fontSize: 10 }}>Box</Typography>
-                <Switch
-                  size="small"
-                  checked={Boolean(showClipBox)}
-                  onChange={(e) => setShowClipBox(e.target.checked)}
-                  sx={switchStyles.small}
-                  slotProps={switchInputSlot("Toggle 3D clip box wireframe")}
-                />
-                <Typography sx={{ fontSize: 10 }}>Axes</Typography>
-                <Switch
-                  size="small"
-                  checked={Boolean(showAxes)}
-                  onChange={(e) => setShowAxes(e.target.checked)}
-                  sx={switchStyles.small}
-                  slotProps={switchInputSlot("Toggle 3D axes triad")}
-                />
-                <Typography sx={{ fontSize: 10 }}>Bar</Typography>
-                <Switch
-                  size="small"
-                  checked={Boolean(showColorbar)}
-                  onChange={(e) => setShowColorbar(e.target.checked)}
-                  sx={switchStyles.small}
-                  slotProps={switchInputSlot("Toggle panel colorbar")}
-                />
-                <Button
-                  size="small"
-                  variant="outlined"
-                  disabled={!isClipped}
-                  onClick={handleResetClip}
-                  aria-label="Reset 3D clip box"
-                  sx={{ ...compactButton, height: 20, borderColor: themeColors.border, color: themeColors.text }}
-                >
-                  Reset
-                </Button>
-              </Box>
-            </Box>
-
-            {[
-              {
-                key: "z",
-                label: labels[0] || "Z",
-                total: numSlices,
-                val: liveClipZ,
-                setLive: setLiveClipZ,
-                commit: setClipZ,
-                axisIdx: 0 as const,
-                aria: "Clip Z slice range",
-              },
-              {
-                key: "row",
-                label: labels[1] || "Row",
-                total: numRows,
-                val: liveClipRow,
-                setLive: setLiveClipRow,
-                commit: setClipRow,
-                axisIdx: 1 as const,
-                aria: "Clip Row range",
-              },
-              {
-                key: "col",
-                label: labels[2] || "Col",
-                total: numCols,
-                val: liveClipCol,
-                setLive: setLiveClipCol,
-                commit: setClipCol,
-                axisIdx: 2 as const,
-                aria: "Clip Col range",
-              },
-            ].map((axis) => {
-              const i0 = Math.max(0, Math.min(axis.total - 1, Math.floor(axis.val[0] * axis.total)));
-              const i1 = Math.max(i0 + 1, Math.min(axis.total, Math.ceil(axis.val[1] * axis.total)));
-              const step = 1 / Math.max(4, axis.total);
-              return (
-                <Box key={axis.key}>
-                  <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <Typography sx={{ fontSize: 10 }}>{axis.label}</Typography>
-                    <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
-                      {i0}–{i1} / {axis.total}
-                    </Typography>
-                  </Box>
-                  <Slider
-                    size="small"
-                    value={axis.val}
-                    min={0}
-                    max={1}
-                    step={step}
-                    disableSwap
-                    aria-label={axis.aria}
-                    onChange={(_, v) => {
-                      const next = v as [number, number];
-                      axis.setLive(next);
-                      liveParamsRef.current.clipMin[axis.axisIdx] = next[0];
-                      liveParamsRef.current.clipMax[axis.axisIdx] = next[1];
-                      scheduleRender(true);
-                    }}
-                    onChangeCommitted={(_, v) => {
-                      const next = v as [number, number];
-                      axis.setLive(next);
-                      liveParamsRef.current.clipMin[axis.axisIdx] = next[0];
-                      liveParamsRef.current.clipMax[axis.axisIdx] = next[1];
-                      axis.commit([next[0], next[1]]);
-                      scheduleRender(false);
-                    }}
-                  />
-                </Box>
-              );
-            })}
-          </Box>
+            );
+          })}
+          <Button
+            size="small"
+            disabled={!isClipped}
+            onClick={handleResetClip}
+            aria-label="Reset 3D clip box"
+            sx={{ ...compactButton, color: themeColors.accent }}
+          >
+            Reset
+          </Button>
         </Box>
       )}
     </Box>

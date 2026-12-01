@@ -4,6 +4,7 @@
  */
 import { type CameraState, projectVolumePoint } from "../show3dslices/webgpu-volume";
 import { COLORMAPS } from "../display/colormaps";
+import { formatNumber } from "../format";
 import type { VolumeMarker } from "./atomDetect";
 
 export interface OverlayDrawOptions {
@@ -22,6 +23,10 @@ export interface OverlayDrawOptions {
   hoveredMarkerIndex?: number | null;
   darkTheme: boolean;
   dimLabels?: readonly string[];
+  showColorbar?: boolean;
+  cmapName?: string;
+  colorbarMin?: number;
+  colorbarMax?: number;
 }
 
 export interface ProjectedMarker {
@@ -189,6 +194,58 @@ function drawOrientationTriad(
   ctx.restore();
 }
 
+function drawCanvasColorbar(
+  ctx: CanvasRenderingContext2D,
+  widthCss: number,
+  heightCss: number,
+  opts: OverlayDrawOptions,
+): void {
+  if (!opts.showColorbar || widthCss < 120 || heightCss < 90) return;
+  const lut = COLORMAPS[opts.cmapName || "plasma"] ?? COLORMAPS.plasma;
+  const barW = Math.min(84, Math.max(48, Math.round(widthCss * 0.24)));
+  const barH = 7;
+  const padRight = 10;
+  const padBottom = 18;
+  const x0 = widthCss - padRight - barW;
+  const y0 = heightCss - padBottom - barH;
+
+  ctx.save();
+  // Crisp horizontal gradient matching LUT
+  const steps = Math.min(barW, 64);
+  for (let i = 0; i < steps; i++) {
+    const t = i / Math.max(1, steps - 1);
+    const idx = Math.min(255, Math.max(0, Math.round(t * 255)));
+    ctx.fillStyle = `rgb(${lut[idx * 3]},${lut[idx * 3 + 1]},${lut[idx * 3 + 2]})`;
+    const sx = x0 + (i / steps) * barW;
+    const sw = Math.ceil(barW / steps) + 0.5;
+    ctx.fillRect(sx, y0, sw, barH);
+  }
+  ctx.strokeStyle = opts.darkTheme ? "rgba(255,255,255,0.45)" : "rgba(0,0,0,0.45)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x0 + 0.5, y0 + 0.5, barW - 1, barH - 1);
+
+  const minLabel = formatNumber(opts.colorbarMin ?? 0, 2);
+  const maxLabel = formatNumber(opts.colorbarMax ?? 1, 2);
+  ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.textBaseline = "top";
+  const labelY = y0 + barH + 3;
+  const textFill = opts.darkTheme ? "#e0e0e0" : "#1e1e1e";
+  const haloFill = opts.darkTheme ? "rgba(0,0,0,0.7)" : "rgba(255,255,255,0.8)";
+
+  ctx.textAlign = "left";
+  ctx.fillStyle = haloFill;
+  ctx.fillText(minLabel, x0 + 1, labelY + 1);
+  ctx.fillStyle = textFill;
+  ctx.fillText(minLabel, x0, labelY);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = haloFill;
+  ctx.fillText(maxLabel, x0 + barW + 1, labelY + 1);
+  ctx.fillStyle = textFill;
+  ctx.fillText(maxLabel, x0 + barW, labelY);
+  ctx.restore();
+}
+
 export function drawVolumeOverlay(
   canvas: HTMLCanvasElement | null,
   widthCss: number,
@@ -209,6 +266,7 @@ export function drawVolumeOverlay(
 
   drawClipWireframe(ctx, widthCss, heightCss, opts);
   drawOrientationTriad(ctx, widthCss, heightCss, opts);
+  drawCanvasColorbar(ctx, widthCss, heightCss, opts);
 
   if (!opts.showMarkers || opts.markers.length === 0) return [];
   const projected = projectPanelMarkers(
@@ -345,6 +403,7 @@ export function renderCompositeExportCanvas(
       // Temporarily force DPR=1 semantics by drawing directly at cellW x cellH
       drawClipWireframe(oCtx, cellW, cellH, panel.overlayOpts);
       drawOrientationTriad(oCtx, cellW, cellH, panel.overlayOpts);
+      drawCanvasColorbar(oCtx, cellW, cellH, panel.overlayOpts);
       if (panel.overlayOpts.showMarkers && panel.overlayOpts.markers.length > 0) {
         const projected = projectPanelMarkers(
           panel.overlayOpts.markers,
