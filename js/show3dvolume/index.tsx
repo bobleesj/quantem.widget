@@ -1658,9 +1658,7 @@ function Show3DVolume() {
     : multiPanel
       ? Math.min(volumeCanvasSize, 420)
       : volumeCanvasSize;
-  const stageTotalW = totalVisibleSlots > 1
-    ? totalVisibleSlots * effectivePanelW + (totalVisibleSlots - 1) * SPACING.SM
-    : effectivePanelW;
+  const stageTotalW = totalVisibleSlots * effectivePanelW;
   const diffLabelA = panelTitles?.[diffIdxA] || `P${diffIdxA + 1}`;
   const diffLabelB = panelTitles?.[diffIdxB] || `P${diffIdxB + 1}`;
   const histogramW = 110;
@@ -1936,7 +1934,7 @@ function Show3DVolume() {
 
       {/* Multi-Panel Camera-Locked WebGPU Stage */}
       {webgpuSupported ? (
-        <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: `${SPACING.SM}px`, maxWidth: "100%" }}>
+        <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: 0, maxWidth: "100%" }}>
           {visiblePanelIndices.map((pIdx) => {
             const pTitle = panelTitles?.[pIdx] ?? (multiPanel ? `Panel ${pIdx + 1}` : "");
             const panelMarkerCount = (markers || []).filter((m) => m.panel === undefined || m.panel === null || m.panel === pIdx).length;
@@ -1944,7 +1942,7 @@ function Show3DVolume() {
             return (
               <Box key={pIdx} data-panel-index={pIdx} sx={{ display: "flex", flexDirection: "column", maxWidth: "100%" }}>
                 {pTitle && (
-                  <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", mb: "2px" }}>
+                  <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", px: "4px", boxSizing: "border-box", mb: "2px" }}>
                     <Typography sx={{ fontSize: 11, fontWeight: multiPanel && isActive ? "bold" : "normal", color: multiPanel && isActive ? themeColors.accent : themeColors.text }}>
                       {pTitle}
                     </Typography>
@@ -2046,7 +2044,7 @@ function Show3DVolume() {
           })}
           {diffActive && (
             <Box data-panel-diff="true" sx={{ display: "flex", flexDirection: "column", maxWidth: "100%" }}>
-              <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 1, mb: "2px", maxWidth: effectivePanelW }}>
+              <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 1, px: "4px", boxSizing: "border-box", mb: "2px", maxWidth: effectivePanelW }}>
                 <Typography sx={{ fontSize: 11, fontWeight: "bold", color: themeColors.accent, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
                   {resolvedDiffMode === "signed" ? `Diff (${diffLabelB} − ${diffLabelA})` : `|${diffLabelB} − ${diffLabelA}|`}
                 </Typography>

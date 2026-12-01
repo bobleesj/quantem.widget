@@ -362,7 +362,7 @@ export function renderCompositeExportCanvas(
   const cellH = Math.max(1, panels[0]?.rgba.height ?? 512);
   const hasAnyTitle = panels.some((p) => p.title.length > 0);
   const titleH = hasAnyTitle ? 26 : 0;
-  const gap = count > 1 ? 8 : 0;
+  const gap = 0;
   const totalW = cols * cellW + Math.max(0, cols - 1) * gap;
   const totalH = rows * (cellH + titleH) + Math.max(0, rows - 1) * gap;
 
