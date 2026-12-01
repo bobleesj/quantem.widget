@@ -546,7 +546,8 @@ function Show3DVolume() {
   React.useEffect(() => { setLiveClipRow([clipRow?.[0] ?? 0, clipRow?.[1] ?? 1]); }, [clipRow]);
   React.useEffect(() => { setLiveClipCol([clipCol?.[0] ?? 0, clipCol?.[1] ?? 1]); }, [clipCol]);
 
-  // Atom / Peak Detection popover state
+  // Display & Atom / Peak Detection popover state
+  const [advancedAnchor, setAdvancedAnchor] = React.useState<HTMLButtonElement | null>(null);
   const [atomsAnchor, setAtomsAnchor] = React.useState<HTMLButtonElement | null>(null);
   const [detectMode, setDetectMode] = React.useState<AtomDetectMode>("contrast");
   const [detectPolarity, setDetectPolarity] = React.useState<"auto" | AtomDetectPolarity>("auto");
@@ -1958,7 +1959,6 @@ function Show3DVolume() {
                     width: effectivePanelW,
                     maxWidth: "100%",
                     aspectRatio: "1 / 1",
-                    border: `1px solid ${multiPanel && isActive ? themeColors.accent : themeColors.border}`,
                     bgcolor: VIEWPORT_BG_CSS,
                     position: "relative",
                     overflow: "hidden",
@@ -2059,7 +2059,6 @@ function Show3DVolume() {
                   width: effectivePanelW,
                   maxWidth: "100%",
                   aspectRatio: "1 / 1",
-                  border: `1px solid ${themeColors.border}`,
                   bgcolor: VIEWPORT_BG_CSS,
                   position: "relative",
                   overflow: "hidden",
@@ -2208,7 +2207,7 @@ function Show3DVolume() {
       {controlsVisible && (
         <Box sx={{ mt: `${SPACING.SM}px`, display: "flex", gap: `${SPACING.SM}px`, alignItems: "flex-start", width: "fit-content", maxWidth: "100%", flexWrap: "wrap", boxSizing: "border-box" }}>
           <Box sx={{ display: "flex", flexDirection: "column", gap: `${SPACING.XS}px`, justifyContent: "flex-start", minWidth: 0, maxWidth: "100%" }}>
-            {/* Row 1: Color, Colorbar, Axes, Box, Markers */}
+            {/* Row 1: Color, Diff (multi-panel), Advanced display settings */}
             <Box sx={{ ...panelControlRow, flexWrap: "wrap", maxWidth: "100%" }}>
               <Typography sx={controlLabel}>Color</Typography>
               <Select
@@ -2223,48 +2222,6 @@ function Show3DVolume() {
                   <MenuItem key={name} value={name}>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>
                 ))}
               </Select>
-              <Box sx={controlPair}>
-                <Typography sx={controlLabel}>Colorbar</Typography>
-                <Switch
-                  size="small"
-                  checked={Boolean(showColorbar)}
-                  onChange={(e) => setShowColorbar(e.target.checked)}
-                  sx={switchStyles.small}
-                  slotProps={switchInputSlot("Toggle panel colorbar")}
-                />
-              </Box>
-              <Box sx={controlPair}>
-                <Typography sx={controlLabel}>Axes</Typography>
-                <Switch
-                  size="small"
-                  checked={Boolean(showAxes)}
-                  onChange={(e) => setShowAxes(e.target.checked)}
-                  sx={switchStyles.small}
-                  slotProps={switchInputSlot("Toggle 3D axes triad")}
-                />
-              </Box>
-              <Box sx={controlPair}>
-                <Typography sx={controlLabel}>Box</Typography>
-                <Switch
-                  size="small"
-                  checked={Boolean(showClipBox)}
-                  onChange={(e) => setShowClipBox(e.target.checked)}
-                  sx={switchStyles.small}
-                  slotProps={switchInputSlot("Toggle 3D clip box wireframe")}
-                />
-              </Box>
-              {totalMarkersCount > 0 && (
-                <Box sx={controlPair}>
-                  <Typography sx={controlLabel}>Markers</Typography>
-                  <Switch
-                    size="small"
-                    checked={Boolean(showMarkers)}
-                    onChange={(e) => setShowMarkers(e.target.checked)}
-                    sx={switchStyles.small}
-                    slotProps={switchInputSlot("Toggle 3D markers")}
-                  />
-                </Box>
-              )}
               {canDiff && (
                 <Box sx={controlPair}>
                   <Typography sx={{ ...controlLabel, cursor: "pointer" }} onClick={() => setShowDiff(!showDiff)}>
@@ -2279,6 +2236,84 @@ function Show3DVolume() {
                   />
                 </Box>
               )}
+              <Button
+                size="small"
+                onClick={(e) => setAdvancedAnchor(e.currentTarget)}
+                aria-label="Advanced display settings"
+                aria-haspopup="dialog"
+                aria-expanded={Boolean(advancedAnchor)}
+                sx={{
+                  ...compactButton,
+                  color: Boolean(advancedAnchor) || showColorbar || showAxes ? themeColors.accent : themeColors.textMuted,
+                }}
+              >
+                Advanced
+              </Button>
+              <Popover
+                open={Boolean(advancedAnchor)}
+                anchorEl={advancedAnchor}
+                onClose={() => setAdvancedAnchor(null)}
+                anchorOrigin={{ vertical: "top", horizontal: "left" }}
+                transformOrigin={{ vertical: "bottom", horizontal: "left" }}
+                slotProps={{
+                  paper: {
+                    sx: {
+                      borderRadius: 0,
+                      p: 1.25,
+                      width: 210,
+                      maxWidth: "92vw",
+                      bgcolor: themeColors.controlBg,
+                      color: themeColors.text,
+                      border: `1px solid ${themeColors.border}`,
+                    },
+                  },
+                }}
+              >
+                <Box sx={{ display: "flex", flexDirection: "column", gap: 0.5 }}>
+                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+                    <Typography sx={controlLabel}>Colorbar</Typography>
+                    <Switch
+                      size="small"
+                      checked={Boolean(showColorbar)}
+                      onChange={(e) => setShowColorbar(e.target.checked)}
+                      sx={switchStyles.small}
+                      slotProps={switchInputSlot("Toggle panel colorbar")}
+                    />
+                  </Box>
+                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+                    <Typography sx={controlLabel}>Axes</Typography>
+                    <Switch
+                      size="small"
+                      checked={Boolean(showAxes)}
+                      onChange={(e) => setShowAxes(e.target.checked)}
+                      sx={switchStyles.small}
+                      slotProps={switchInputSlot("Toggle 3D axes triad")}
+                    />
+                  </Box>
+                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+                    <Typography sx={controlLabel}>Box</Typography>
+                    <Switch
+                      size="small"
+                      checked={Boolean(showClipBox)}
+                      onChange={(e) => setShowClipBox(e.target.checked)}
+                      sx={switchStyles.small}
+                      slotProps={switchInputSlot("Toggle 3D clip box wireframe")}
+                    />
+                  </Box>
+                  {totalMarkersCount > 0 && (
+                    <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+                      <Typography sx={controlLabel}>Markers</Typography>
+                      <Switch
+                        size="small"
+                        checked={Boolean(showMarkers)}
+                        onChange={(e) => setShowMarkers(e.target.checked)}
+                        sx={switchStyles.small}
+                        slotProps={switchInputSlot("Toggle 3D markers")}
+                      />
+                    </Box>
+                  )}
+                </Box>
+              </Popover>
             </Box>
 
             {/* Row 2: Z stretch, Flip, Log, Auto, Clip */}
