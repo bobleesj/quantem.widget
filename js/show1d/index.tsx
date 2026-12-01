@@ -29,8 +29,9 @@ import { sampleLineProfile } from "../display/geometry";
 import { findDataRange, percentileClip } from "../display/stats";
 import { applyHannWindow2D, autoEnhanceFFT, getDisplayFFT, nextPow2, shiftedMagnitude } from "../display/fft";
 import { formatScaleLabel, roundToNiceValue } from "../figure";
-import { useTheme } from "../theme";
-import { compactButton, switchStyles, controlPanel } from "../controlStyles";
+import { useTheme, WIDGET_UI_FONT } from "../theme";
+import { compactButton, controlRow, sliderStyles, switchStyles, controlPanel } from "../controlStyles";
+import { DEFAULT_TICK_FACTORS, niceTicks as sharedNiceTicks } from "../shared/ticks";
 import { exportTitleSlug, formatEstimatedHtmlSize, formatSavedBytes } from "../shared/exportFormat";
 import { HTML_PICKER_TYPE, type PendingSave, pickSaveHandle, useSaveExportPayload } from "../shared/exportSave";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
@@ -131,17 +132,6 @@ const SNAPSHOT_FFT_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 const SNAPSHOT_FFT_PREWARM_MAX_IMAGES = 16;
 const SNAPSHOT_OVERLAY_POSITIONS: SnapshotOverlayPosition[] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 const PROFILE_COLORS = ["#4fc3f7", "#81c784", "#ffb74d", "#ce93d8", "#ef5350", "#ffd54f", "#90a4ae", "#a1887f"];
-const controlRow = {
-  display: "flex",
-  alignItems: "center",
-  flexWrap: "wrap",
-  gap: "6px",
-  px: 0.75,
-  py: 0.5,
-  width: "fit-content",
-  maxWidth: "100%",
-  boxSizing: "border-box" as const,
-};
 
 function readSnapshotFftCache(
   cache: Map<string, SnapshotFftCacheEntry>,
@@ -171,15 +161,6 @@ function enforceSnapshotFftCacheBudget(
   }
 }
 
-const sliderStyles = {
-  small: {
-    py: 0,
-    "& .MuiSlider-thumb": { width: 10, height: 10 },
-    "& .MuiSlider-rail": { height: 2 },
-    "& .MuiSlider-track": { height: 2 },
-    "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px" },
-  },
-};
 const snapshotContrastPresets = [
   { value: "full", label: "full", low: 0, high: 100 },
   { value: "0.5-99.5", label: "0.5-99.5", low: 0.5, high: 99.5 },
@@ -264,20 +245,7 @@ function xExtent(xData: Float32Array, nPoints: number): [number, number] {
 
 function niceTicks(lo: number, hi: number, target = 5): number[] {
   if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo === hi) return [lo];
-  const span = Math.abs(hi - lo);
-  const raw = span / Math.max(1, target);
-  const power = Math.pow(10, Math.floor(Math.log10(raw)));
-  const unit = raw / power;
-  const step = (unit >= 5 ? 5 : unit >= 2 ? 2 : 1) * power;
-  const end = Math.max(lo, hi);
-  const ticks: number[] = [];
-  // Whole multiples of the step: summing steps drifts, so the tick at zero
-  // would read -5.55e-17 instead of 0.
-  for (let multiple = Math.ceil(Math.min(lo, hi) / step); multiple * step <= end + step * 0.5; multiple += 1) {
-    ticks.push(multiple * step);
-    if (ticks.length > 12) break;
-  }
-  return ticks.length ? ticks : [lo, hi];
+  return sharedNiceTicks(lo, hi, target, DEFAULT_TICK_FACTORS, "floor").values;
 }
 
 // Log axes label round values. Nice steps of the exponent read 10^3.75 = 5623.4
@@ -4160,11 +4128,11 @@ function Show1DWidget() {
         bgcolor: themeColors.bg,
         color: themeColors.text,
         border: "none",
-        borderRadius: 0,
+        borderRadius: "2px",
         overflow: "hidden",
         maxHeight: viewportShellHeight,
         overscrollBehavior: "contain",
-        fontFamily: "system-ui, sans-serif",
+        fontFamily: WIDGET_UI_FONT,
       }}
     >
       {showControls && (

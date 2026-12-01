@@ -9,8 +9,9 @@ import {
   renderToOffscreen,
 } from "../display/colormaps";
 import { extractBytes, downloadBlob } from "../format";
-import { detectTheme, getThemeColors, useTheme } from "../theme";
+import { detectTheme, getThemeColors, useTheme, WIDGET_UI_FONT } from "../theme";
 import { useHideStaticFallback } from "../staticFallback";
+import { HALF_STEP_TICK_FACTORS, niceTicks as sharedNiceTicks } from "../shared/ticks";
 
 type Model = {
   get(key: string): any;
@@ -27,29 +28,9 @@ const TICK_LABEL_GAP = 6;
 const X_TICK_LABEL_TOP = 8;
 const X_TICK_LABEL_SPACING = 10;
 const Y_TITLE_RIGHT = 22;
-const NICE_STEP_FACTORS = [1, 2, 2.5, 5, 10];
 
-/**
- * Tick values at 1, 2, 2.5 or 5 times a power of ten inside [low, high], at
- * most `maxCount` of them, labelled with the decimals the step needs
- * (exponent notation for very large or very small values). Ticks placed at the
- * zoom bounds themselves gave long labels that collided at the plot corner and
- * ran past the canvas edge after a zoom.
- */
 function niceTicks(low: number, high: number, maxCount: number): { values: number[]; labels: string[] } {
-  const raw = (high - low) / maxCount;
-  const power = 10 ** Math.floor(Math.log10(raw));
-  const factor = NICE_STEP_FACTORS.find((candidate) => candidate * power >= raw * (1 - 1e-9))!;
-  const step = factor * power;
-  const values: number[] = [];
-  for (let index = Math.ceil(low / step - 1e-9); index <= Math.floor(high / step + 1e-9); index++) values.push(index * step);
-  const stepDecade = Math.floor(Math.log10(step) + 1e-9);
-  const extra = factor === 2.5 ? 1 : 0;
-  const largest = Math.max(Math.abs(low), Math.abs(high));
-  const exponent = largest >= 1e5 || stepDecade < -4;
-  const digits = Math.max(0, (exponent ? Math.floor(Math.log10(largest)) : 0) - stepDecade + extra);
-  const labels = values.map((value) => (!exponent ? value.toFixed(digits) : value === 0 ? "0" : value.toExponential(digits)));
-  return { values, labels };
+  return sharedNiceTicks(low, high, maxCount, HALF_STEP_TICK_FACTORS);
 }
 
 function render({ model, el }: { model: Model; el: HTMLElement }) {
@@ -57,7 +38,7 @@ function render({ model, el }: { model: Model; el: HTMLElement }) {
   const host = document.createElement("div");
   host.dataset.quantemPlot2d = "true";
   host.style.cssText =
-    "width:100%;min-width:260px;font:12px system-ui;";
+    `width:100%;min-width:260px;font:12px ${WIDGET_UI_FONT};`;
   const preview = document.createElement("img");
   preview.alt = "Plot2D saved preview; rerun the cell for interaction";
   preview.style.cssText = "display:none;width:100%;height:auto";
@@ -200,7 +181,7 @@ function render({ model, el }: { model: Model; el: HTMLElement }) {
     canvas.style.height = `${layout.height}px`;
     const ctx = canvas.getContext("2d")!;
     ctx.scale(ratio, ratio);
-    ctx.font = "12px system-ui";
+    ctx.font = `12px ${WIDGET_UI_FONT}`;
     // The left margin grows to fit the widest y tick label beside the y-axis title.
     const height = layout.height - layout.top - layout.bottom;
     const yTicks = niceTicks(bounds[2], bounds[3], Math.max(2, Math.min(6, Math.floor(height / 30))));

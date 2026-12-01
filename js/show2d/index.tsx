@@ -29,7 +29,7 @@ import VisibilityIcon from "@mui/icons-material/Visibility";
 import VisibilityOffIcon from "@mui/icons-material/VisibilityOff";
 import DragIndicatorIcon from "@mui/icons-material/DragIndicator";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
-import { PANEL_WIDTHS, useTheme, WIDGET_TYPOGRAPHY as typography } from "../theme";
+import { PANEL_WIDTHS, useTheme, WIDGET_TYPOGRAPHY as typography, WIDGET_UI_FONT } from "../theme";
 import { SPACING, controlRow, compactButton, switchStyles, sliderStyles, upwardMenuProps, reorderBadgeSx, panelStarButtonSx } from "../controlStyles";
 import { useCanvasRepaintSignal } from "../canvasLifecycle";
 import { type ScaleBarOptions, drawColorbar, drawScaleBarInRegion, formatZoomLabel, roundToNiceValue, scaleBarGeometry, strokePeakMarker } from "../figure";
@@ -4969,7 +4969,7 @@ function Show2D() {
     ctx.moveTo(centerX, centerY - 8); ctx.lineTo(centerX, centerY + 8);
     ctx.stroke();
     ctx.fillStyle = "rgba(255,255,255,0.7)";
-    ctx.font = "10px monospace";
+    ctx.font = `10px ${WIDGET_UI_FONT}`;
     ctx.fillText(`${lensMag}×`, lensX + 4, lensY + lensSize - 4);
     ctx.restore();
   };
@@ -8430,7 +8430,7 @@ function Show2D() {
         boxShadow: "0 1px 3px rgba(0,0,0,0.45)",
       }}
     >
-      <Typography sx={{ fontSize: 9, fontFamily: "monospace", whiteSpace: "nowrap", lineHeight: 1.2 }}>
+      <Typography sx={{ fontSize: 9, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap", lineHeight: 1.2 }}>
         {insetHoverInfo.text}
       </Typography>
     </Box>
@@ -9555,7 +9555,7 @@ function Show2D() {
                       style={{ display: "none" }}
                       sx={{ position: "absolute", top: 28, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right", zIndex: 2 }}
                     >
-                      <Typography ref={(el) => { cursorTextRefs.current[i] = el; }} sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }} />
+                      <Typography ref={(el) => { cursorTextRefs.current[i] = el; }} sx={{ fontSize: 9, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }} />
                     </Box>
                     {renderInsetHoverReadout(i)}
                     {renderPanelAnnotations(i)}
@@ -9816,7 +9816,7 @@ function Show2D() {
                       )}
                       {fftComputing && !fftOffscreensRef.current[i] && (
                         <Box sx={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", bgcolor: "rgba(0,0,0,0.6)", pointerEvents: "none" }}>
-                          <Typography sx={{ fontSize: 10, color: "#aaa", fontFamily: "monospace", "@keyframes pulse": { "0%,100%": { opacity: 0.4 }, "50%": { opacity: 1 } }, animation: "pulse 1.2s ease-in-out infinite" }}>FFT…</Typography>
+                          <Typography sx={{ fontSize: 10, color: "#aaa", fontFamily: WIDGET_UI_FONT, "@keyframes pulse": { "0%,100%": { opacity: 0.4 }, "50%": { opacity: 1 } }, animation: "pulse 1.2s ease-in-out infinite" }}>FFT…</Typography>
                         </Box>
                       )}
                       {showResizeControls && (
@@ -9927,7 +9927,7 @@ function Show2D() {
                 style={{ display: "none" }}
                 sx={{ position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}
               >
-                <Typography ref={(el) => { cursorTextRefs.current[0] = el; }} sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }} />
+                <Typography ref={(el) => { cursorTextRefs.current[0] = el; }} sx={{ fontSize: 9, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }} />
               </Box>
               {renderInsetHoverReadout(0)}
               {renderPanelAnnotations(0)}
@@ -10337,7 +10337,7 @@ function Show2D() {
                         return (
                           <Box key={i} onClick={() => setRoiSelectedIdx(i)} sx={{ display: "flex", alignItems: "center", gap: "3px", lineHeight: 1.6, cursor: "pointer", "&:hover .roi-delete": { opacity: 1 } }}>
                             <Box sx={{ width: 8, height: 8, borderRadius: roi.shape === "square" || roi.shape === "rectangle" ? 0 : "50%", bgcolor: roiColor, border: isSelected ? "2px solid #fff" : "1px solid transparent", flexShrink: 0 }} />
-                            <Typography component="span" sx={{ fontSize: 10, fontFamily: "monospace", color: isSelected ? themeColors.text : themeColors.textMuted, fontWeight: isSelected ? "bold" : "normal" }}>
+                            <Typography component="span" sx={{ fontSize: 10, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: isSelected ? themeColors.text : themeColors.textMuted, fontWeight: isSelected ? "bold" : "normal" }}>
                               <Box component="span" sx={{ color: roiColor }}>{i + 1}</Box>{" "}
                               {roi.shape} ({roi.row}, {roi.col}) {shapeLabel}
                             </Typography>
@@ -10463,10 +10463,10 @@ function Show2D() {
             {/* Controls row: matches the main panel controls row height */}
             <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: `${SPACING.XS}px`, minHeight: 28, height: "auto", flexWrap: "wrap", gap: `${SPACING.XS}px`, "@media (max-width: 700px)": { display: "none" } }}>
               {fftComputing ? (
-                <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted, "@keyframes pulse": { "0%,100%": { opacity: 0.4 }, "50%": { opacity: 1 } }, animation: "pulse 1.2s ease-in-out infinite" }}>
+                <Typography sx={{ fontSize: 10, fontFamily: WIDGET_UI_FONT, color: themeColors.textMuted, "@keyframes pulse": { "0%,100%": { opacity: 0.4 }, "50%": { opacity: 1 } }, animation: "pulse 1.2s ease-in-out infinite" }}>
                   {fftProgress || "Computing FFT…"}</Typography>
               ) : roiFftActive && fftCropDims ? (
-                <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.accentGreen }}>
+                <Typography sx={{ fontSize: 10, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: themeColors.accentGreen }}>
                   ROI FFT ({fftCropDims.cropWidth}&times;{fftCropDims.cropHeight})
                 </Typography>
               ) : <Box />}
@@ -10558,7 +10558,7 @@ function Show2D() {
               )}
               {fftComputing && !fftOffscreenRef.current && !fftGpuActive && (
                 <Box sx={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", bgcolor: "rgba(0,0,0,0.6)", pointerEvents: "none" }}>
-                  <Typography sx={{ fontSize: 11, color: "#aaa", fontFamily: "monospace", "@keyframes pulse": { "0%,100%": { opacity: 0.4 }, "50%": { opacity: 1 } }, animation: "pulse 1.2s ease-in-out infinite" }}>
+                  <Typography sx={{ fontSize: 11, color: "#aaa", fontFamily: WIDGET_UI_FONT, "@keyframes pulse": { "0%,100%": { opacity: 0.4 }, "50%": { opacity: 1 } }, animation: "pulse 1.2s ease-in-out infinite" }}>
                     {fftProgress || "Computing FFT…"}
                   </Typography>
                 </Box>

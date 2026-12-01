@@ -8,7 +8,15 @@
  * and colormapped in JavaScript.
  */
 import * as React from "react";
-import { sliderStyles, SPACING, switchStyles, upwardMenuProps } from "../controlStyles";
+import {
+  compactButton as sharedCompactButton,
+  controlPanel as sharedControlPanel,
+  controlRow as sharedControlRow,
+  sliderStyles,
+  SPACING,
+  switchStyles,
+  upwardMenuProps,
+} from "../controlStyles";
 import { createRender, useModel, useModelState } from "@anywidget/react";
 import Box from "@mui/material/Box";
 import Typography from "@mui/material/Typography";
@@ -26,15 +34,13 @@ import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 import PauseIcon from "@mui/icons-material/Pause";
 import FastRewindIcon from "@mui/icons-material/FastRewind";
 import StopIcon from "@mui/icons-material/Stop";
-import { useTheme } from "../theme";
+import { useTheme, WIDGET_UI_FONT } from "../theme";
 import { VolumeRenderer, CameraState, DEFAULT_CAMERA } from "./webgpu-volume";
 import { drawScaleBarHiDPI, drawFFTScaleBarHiDPI, drawColorbar } from "../figure";
 import {
   applyStandaloneWidgetViewState,
   asFloat32,
   downloadBlob,
-  extractBytes,
-  extractVolumeArray,
   formatNumber,
   preserveRestoredWidgetModelsOnSave,
   standaloneHtmlWithCurrentWidgetState,
@@ -43,7 +49,7 @@ import {
 } from "../format";
 import { findDataRange, applyLogScale, percentileHistogram, percentileWindow, signedLog1p, sliderRange, type PercentileHistogram } from "../display/stats";
 import { MetadataSection } from "../widgetInfo";
-import { dequantizeUint8 } from "../display/quantization";
+import { extractVolume, switchInputSlot } from "../shared/volumeDecode";
 import { InfoTooltip } from "../shared/InfoTooltip";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
 import { remountOnGPULoss } from "../shared/gpuLossRemount";
@@ -69,30 +75,19 @@ const PLANE_LABELS = ["Top", "Side"] as const;
 const PLANE_COLORS = ["#4d80ff", "#4dff66"] as const;
 const OBLIQUE_PROFILE_EDGE_INSET = 1;
 const controlRow = {
-  display: "flex",
-  alignItems: "center",
-  gap: `${SPACING.SM}px`,
-  px: 1,
-  py: 0.5,
-  width: "fit-content",
+  ...sharedControlRow,
   whiteSpace: "nowrap" as const,
 };
 const compactButton = {
-  borderRadius: 0,
-  fontSize: 10,
-  textTransform: "none" as const,
-  letterSpacing: 0,
+  ...sharedCompactButton,
   whiteSpace: "nowrap" as const,
-  py: 0.25,
-  px: 1,
-  minWidth: 0,
-  "&.Mui-disabled": { color: "#666", borderColor: "#444" },
 };
 const planeToggleButtonSx = {
   minWidth: 30,
   height: 18,
   px: 0.7,
   py: 0.1,
+  fontFamily: WIDGET_UI_FONT,
   fontSize: 10,
   lineHeight: 1,
   color: "primary.main",
@@ -106,23 +101,18 @@ const planeToggleButtonSx = {
   },
   "&:hover": { bgcolor: "action.hover" },
 } as const;
-// MUI 7 Switch drops `inputProps` (its own input slot props win), so the
-// accessible name goes through slotProps.input, which also replaces the default
-// role and so restates it.
-function switchInputSlot(ariaLabel: string) {
-  return { input: { role: "switch", "aria-label": ariaLabel } };
-}
 
 const typographyLabel = {
+  fontFamily: WIDGET_UI_FONT,
   fontSize: 10,
   textTransform: "none" as const,
   letterSpacing: 0,
 };
 const typography = {
-  label: { fontSize: 11 },
-  labelSmall: { fontSize: 10 },
-  value: { fontSize: 10, fontFamily: "monospace" },
-  title: { fontWeight: "bold" as const },
+  label: { fontFamily: WIDGET_UI_FONT, fontSize: 11 },
+  labelSmall: { fontFamily: WIDGET_UI_FONT, fontSize: 10 },
+  value: { fontFamily: WIDGET_UI_FONT, fontSize: 10, fontVariantNumeric: "tabular-nums" as const },
+  title: { fontFamily: WIDGET_UI_FONT, fontWeight: "bold" as const },
 };
 
 // A position in the volume is (row, col) in voxels; x and y are kept for canvas and pointer positions.
@@ -376,31 +366,6 @@ function extractOblique(
 
 // Copies a row-major slice into the top-left of a zero-filled power-of-two
 // grid, the input layout the FFT needs.
-// The volume in the type the kernel sent (no copy). An offline report's uint8 levels are rescaled to float32.
-function extractVolume(
-  dataView: DataView | ArrayBuffer | Uint8Array,
-  dtype: string,
-  offline: boolean,
-  offlineMin: number,
-  offlineMax: number,
-  numCols: number,
-  numRows: number,
-  numSlices: number,
-  panelCount = 1,
-): VolumeArray | null {
-  const panels = Math.max(1, Math.floor(panelCount || 1));
-  const count = Math.max(0, Math.floor(numCols) * Math.floor(numRows) * Math.floor(numSlices) * panels);
-  if (!offline) return extractVolumeArray(dataView, dtype, count);
-  const bytes = extractBytes(dataView);
-  if (bytes.length === 0 || count === 0) return null;
-  const usable = Math.min(count, bytes.length);
-  const lo = Number.isFinite(offlineMin) ? offlineMin : 0;
-  const hi = Number.isFinite(offlineMax) ? offlineMax : lo;
-  const out = new Float32Array(count);
-  dequantizeUint8(bytes.subarray(0, usable), lo, hi, out);
-  if (usable < count) out.fill(lo, usable);
-  return out;
-}
 
 function makeExportFilename(title: string, numSlices: number, numRows: number, numCols: number, encoding: "full" | "uint8"): string {
   const slug = exportTitleSlug(title, "show3dslices");
@@ -674,7 +639,8 @@ const NumberCommitInput = React.memo(function NumberCommitInput({
         bgcolor: "background.paper",
         color: "text.primary",
         fontSize: 10,
-        fontFamily: "monospace",
+        fontFamily: WIDGET_UI_FONT,
+        fontVariantNumeric: "tabular-nums",
         textAlign: "right",
         "&:focus": { outline: "1px solid", outlineColor: "primary.main" },
       }}
@@ -1117,15 +1083,16 @@ const clickableControlLabel = {
 } as const;
 
 const controlPanel = {
+  ...sharedControlPanel,
   // flexShrink 0 + overflow visible so the view label ("Top"/"Side") is never
   // compressed below its width and truncated to "S..." in a narrow column.
-  select: { minWidth: 96, flexShrink: 0, fontSize: 11, "& .MuiSelect-select": { py: 0.5, textOverflow: "clip", overflow: "visible" } },
+  select: { ...sharedControlPanel.select, minWidth: 96, flexShrink: 0, "& .MuiSelect-select": { py: 0.5, textOverflow: "clip", overflow: "visible" } },
 };
 
 const container = {
   // overflowX:auto so panels stay reachable via horizontal scroll on narrow
   // viewport instead of being silently clipped past the cell edge.
-  root: { p: 2, bgcolor: "transparent", color: "inherit", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif", overflowX: "auto", overflowY: "visible" },
+  root: { p: 2, bgcolor: "transparent", color: "inherit", fontFamily: WIDGET_UI_FONT, overflowX: "auto", overflowY: "visible" },
   imageBox: { bgcolor: "#000", border: "1px solid #444", overflow: "hidden", position: "relative" as const },
 };
 
@@ -1235,17 +1202,16 @@ function Show3DSlices() {
 
   const themedSelect = {
     ...controlPanel.select,
-    borderRadius: 0,
     bgcolor: themeColors.controlBg,
     color: themeColors.text,
     "& .MuiSelect-select": { py: 0.5 },
-    "& .MuiOutlinedInput-notchedOutline": { borderRadius: 0, borderColor: themeColors.border },
+    "& .MuiOutlinedInput-notchedOutline": { borderColor: themeColors.border },
     "&:hover .MuiOutlinedInput-notchedOutline": { borderColor: themeColors.accent },
   };
 
   const themedMenuProps = {
     ...upwardMenuProps,
-    slotProps: { paper: { sx: { borderRadius: 0, bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } } },
+    slotProps: { paper: { sx: { borderRadius: "4px", fontFamily: WIDGET_UI_FONT, bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } } },
   };
 
   const [volumeShape] = useModelState<number[]>("volume_shape");
@@ -5701,7 +5667,7 @@ function Show3DSlices() {
                 >
                   <Typography
                     ref={(el: HTMLElement | null) => { cursorTextRefs.current[axis] = el; }}
-                    sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}
+                    sx={{ fontSize: 9, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}
                   />
                 </Box>
                 {axis === 0 && maskEnabled && <div
@@ -5746,7 +5712,7 @@ function Show3DSlices() {
                         {`FFT ${axis === 0 ? "Top" : `oblique ${obliqueAngle.toFixed(1)}°`}${fftPath === "CPU" ? " (CPU fallback)" : ""}`}
                       </Typography>
                       {fftClickInfo && fftClickInfo.axis === axis && (
-                        <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted, ml: 1, whiteSpace: "nowrap" }}>
+                        <Typography sx={{ fontSize: 10, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: themeColors.textMuted, ml: 1, whiteSpace: "nowrap" }}>
                           {fftClickInfo.dSpacing != null ? (
                             <>d=<Box component="span" sx={{ color: themeColors.accent, fontWeight: "bold" }}>{fftClickInfo.dSpacing >= 10 ? `${(fftClickInfo.dSpacing / 10).toFixed(2)} nm` : `${fftClickInfo.dSpacing.toFixed(2)} \u00C5`}</Box>{" |g|="}<Box component="span" sx={{ color: themeColors.accent }}>{`${fftClickInfo.spatialFreq!.toFixed(4)} \u00C5\u207B\u00B9`}</Box></>
                           ) : (

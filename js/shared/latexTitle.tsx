@@ -1,4 +1,5 @@
 import * as React from "react";
+import { WIDGET_UI_FONT } from "../theme";
 
 /** Rich panel titles: a tiny LaTeX subset (sub/superscripts, \\mathrm, Greek and
  *  common symbols) rendered as spans so titles like $\\chi^2$ read like body text
@@ -78,13 +79,10 @@ function renderLatexMath(expr: string, keyPrefix: string): React.ReactNode[] {
   return nodes;
 }
 
-// Same UI font as panel titles / badges (not Cambria Math italic) so χ², λ, etc. match body text.
-const UI_MATH_FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-
 export function renderMathExpression(expr: string, keyPrefix: string): React.ReactNode {
   const normalized = expr.trim().replace(/\\+(?=[A-Za-z])/g, "\\");
   return (
-    <span key={keyPrefix} data-quantem-math="true" style={{ fontFamily: UI_MATH_FONT, fontStyle: "normal" }}>
+    <span key={keyPrefix} data-quantem-math="true" style={{ fontFamily: WIDGET_UI_FONT, fontStyle: "normal" }}>
       {renderLatexMath(normalized, keyPrefix)}
     </span>
   );

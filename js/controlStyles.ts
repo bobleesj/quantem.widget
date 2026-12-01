@@ -1,4 +1,6 @@
 /** Shared compact control styles of the widget toolbars. */
+import { WIDGET_UI_FONT } from "./theme";
+
 export const SPACING = { XS: 4, SM: 8, MD: 12, LG: 16 } as const;
 
 /** One bordered row of controls. */
@@ -16,7 +18,10 @@ export const controlRow = {
 
 /** Small text button (Reset, Export). */
 export const compactButton = {
+  fontFamily: WIDGET_UI_FONT,
   fontSize: 10,
+  letterSpacing: 0,
+  whiteSpace: "nowrap" as const,
   py: 0.25,
   px: 1,
   minWidth: 0,
@@ -40,7 +45,7 @@ export const upwardMenuProps = {
 };
 
 export const controlPanel = {
-  select: { minWidth: 90, fontSize: 11, "& .MuiSelect-select": { py: 0.5 } },
+  select: { minWidth: 90, fontFamily: WIDGET_UI_FONT, fontSize: 11, "& .MuiSelect-select": { py: 0.5 } },
 };
 
 /** The drag handle drawn on a panel in reorder mode. */

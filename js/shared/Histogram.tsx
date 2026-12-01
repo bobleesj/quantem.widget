@@ -4,6 +4,7 @@ import Slider from "./Slider";
 import Typography from "@mui/material/Typography";
 import { computeHistogramFromBytes } from "../display/stats";
 import { formatNumber } from "../format";
+import { WIDGET_UI_FONT } from "../theme";
 
 export interface HistogramProps {
   /** Pre-computed 256-element bin array (GPU histogram). Wins over `data`. */
@@ -54,7 +55,7 @@ export const Histogram = React.memo(function Histogram({
   dataMin = 0, dataMax = 1, ariaHidden = false,
   fixedRange,
   valueDecimals = 1,
-  labelFontFamily = "monospace",
+  labelFontFamily = WIDGET_UI_FONT,
   sliderInset = 4,
   darkBackground = "#1a1a1a",
 }: HistogramProps) {

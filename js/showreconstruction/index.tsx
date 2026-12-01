@@ -13,6 +13,7 @@ import NavigateNextIcon from "@mui/icons-material/NavigateNext";
 import { useTheme, WIDGET_UI_FONT, WIDGET_TYPOGRAPHY } from "../theme";
 import { scaleBarGeometry } from "../figure";
 import { compactButton, controlRow, sliderStyles, switchStyles, SPACING } from "../controlStyles";
+import { niceTicks as sharedNiceTicks } from "../shared/ticks";
 import { COLORMAP_NAMES, COLORMAPS } from "../display/luts";
 import { GPUColormapEngine } from "../display/colormaps";
 import { createColormapEngine, createCPUColormapEngine, type DisplayColormapEngine } from "../display/cpuColormap";
@@ -73,12 +74,8 @@ function change(delta: number | null | undefined, digits = 5): string {
 function niceTicks(low: number, high: number, count = 3): { value: number; label: string }[] {
   const span = high - low;
   if (!(span > 0) || !Number.isFinite(span)) return [{ value: low, label: plain(low, 3) }];
-  const raw = span / count, magnitude = 10 ** Math.floor(Math.log10(raw)), norm = raw / magnitude;
-  const step = (norm < 1.5 ? 1 : norm < 3 ? 2 : norm < 7 ? 5 : 10) * magnitude;
-  const decimals = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
-  const ticks: { value: number; label: string }[] = [];
-  for (let value = Math.ceil(low / step - 1e-9) * step; value <= high + step * 1e-9; value += step) ticks.push({ value, label: value.toFixed(decimals) });
-  return ticks;
+  const { values, labels } = sharedNiceTicks(low, high, count);
+  return values.map((value, i) => ({ value, label: labels[i] }));
 }
 
 function seconds(value: number | null | undefined): string {

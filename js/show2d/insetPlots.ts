@@ -1,8 +1,10 @@
 // Inset line plots drawn over a Show2D panel (the inset_plots trait): the
 // box geometry inside the panel, the canvas drawing, and the hover readout.
 
+import { WIDGET_UI_FONT } from "../theme";
+
 /** The widget's UI font stack (canvas text, SVG export, panel titles). */
-export const SYSTEM_FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+export const SYSTEM_FONT = WIDGET_UI_FONT;
 
 export type InsetPlotSpec = {
   x?: number[];

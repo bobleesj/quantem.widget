@@ -11,7 +11,9 @@ import Menu from "@mui/material/Menu";
 import Slider, { type SliderProps } from "@mui/material/Slider";
 import CircularProgress from "@mui/material/CircularProgress";
 import { alpha } from "@mui/material/styles";
-import { useTheme } from "../theme";
+import { WIDGET_UI_FONT, useTheme } from "../theme";
+import { SPACING } from "../controlStyles";
+import { niceTicks } from "../shared/ticks";
 import { useHideStaticFallback } from "../staticFallback";
 import { COLORMAPS, renderToOffscreen, renderToOffscreenReuse } from "../display/colormaps";
 import { findDataRange, percentileClip, applyLogScale } from "../display/stats";
@@ -35,7 +37,6 @@ import {
   sampledBinIndices,
 } from "./linescan";
 import { committedFitEnd, committedWindowEnd } from "./kwindow";
-import { roundToNiceValue } from "../figure";
 import { drawNavScaleBar } from "./scalebar";
 import { rCutSlider } from "./rcut";
 
@@ -43,9 +44,6 @@ import { rCutSlider } from "./rcut";
 // Constants
 // ============================================================================
 const DPR = Math.max(1, window.devicePixelRatio || 1);
-const SPACING = { XS: 4, SM: 8, MD: 12, LG: 16 };
-const FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
-const MONO = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace";
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 32;
 const CMAP_OPTIONS = ["gray", "inferno", "viridis", "magma"] as const;
@@ -326,14 +324,8 @@ function snap(v: number): number {
 function computeTicks(min: number, max: number, maxTicks = 8): number[] {
   const range = max - min;
   if (range <= 0 || !isFinite(range)) return [min, max];
-  const step = roundToNiceValue(range / maxTicks);
-  if (step <= 0) return [min, max];
-  const start = Math.ceil(min / step) * step;
-  const ticks: number[] = [];
-  for (let v = start; v <= max + step * 0.001; v += step) {
-    if (v >= min - step * 0.001) ticks.push(v);
-  }
-  return ticks.length > 0 ? ticks : [min, max];
+  const { values } = niceTicks(min, max, maxTicks);
+  return values.length > 0 ? values : [min, max];
 }
 
 // Stroke one straight segment with the current style.
@@ -486,7 +478,7 @@ function drawLineEnds(
       ctx.ellipse(ex, ey, hr, hr, 0, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.font = `${12 / zoom}px ${FONT}`;
+    ctx.font = `${12 / zoom}px ${WIDGET_UI_FONT}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
     ctx.fillText(label, ex + hr + 1 / zoom, ey - hr);
@@ -538,7 +530,7 @@ function linescanPlaceholder(computing: boolean, hasLine: boolean): string {
 // A gray message centered at (x, y), for a plot with nothing to draw.
 function drawPlotMessage(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, isDark: boolean) {
   ctx.fillStyle = isDark ? "#888" : "#777";
-  ctx.font = `14px ${FONT}`;
+  ctx.font = `14px ${WIDGET_UI_FONT}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText(text, x, y);
@@ -568,7 +560,7 @@ function drawColorbar(
   ctx.lineWidth = 1;
   ctx.strokeRect(snap(barX), snap(barY), barW, barH);
   ctx.fillStyle = isDark ? "#aaa" : "#555";
-  ctx.font = `10px ${MONO}`;
+  ctx.font = `10px ${WIDGET_UI_FONT}`;
   ctx.textAlign = "left";
   const labelX = barX + barW + 3;
   ctx.textBaseline = "top";
@@ -586,7 +578,7 @@ function drawValueLabel(
 ) {
   const top = MARGIN_TOP;
   const bottom = MARGIN_TOP + PLOT_AREA_H;
-  ctx.font = `12px ${MONO}`;
+  ctx.font = `12px ${WIDGET_UI_FONT}`;
   const tw = ctx.measureText(label).width + 8;
   let bx = cx + 10;
   if (bx + tw > right) bx = cx - tw - 10;
@@ -1340,7 +1332,7 @@ function ShowPDFWidget() {
       strokeSegment(ctx, cx, mT, cx, mT + ph);
       ctx.setLineDash([]);
       ctx.fillStyle = isDark ? "#eee" : "#222";
-      ctx.font = `10px ${MONO}`;
+      ctx.font = `10px ${WIDGET_UI_FONT}`;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";
       ctx.fillText(formatNumber(gv), cx, mT + 2);
@@ -1352,7 +1344,7 @@ function ShowPDFWidget() {
     ctx.setLineDash([]);
     strokeAxes(ctx, mL, mT, pwH, ph);
     ctx.fillStyle = isDark ? "#aaa" : "#555";
-    ctx.font = `13px ${FONT}`;
+    ctx.font = `13px ${WIDGET_UI_FONT}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     for (const tv of computeTicks(rLo, rHi, Math.max(3, Math.floor(pwH / TICK_LABEL_W)))) {
@@ -1369,7 +1361,7 @@ function ShowPDFWidget() {
       strokeSegment(ctx, mL, cy, mL - AXIS_TICK_PX, cy);
       ctx.fillText(formatNumber(tv), mL - AXIS_TICK_PX - 2, cy);
     }
-    ctx.font = `14px ${FONT}`;
+    ctx.font = `14px ${WIDGET_UI_FONT}`;
     ctx.fillStyle = isDark ? "#ccc" : "#333";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
@@ -1383,7 +1375,7 @@ function ShowPDFWidget() {
     ctx.restore();
 
     // B and A, tying the plot to the ends of the scan line.
-    ctx.font = `11px ${MONO}`;
+    ctx.font = `11px ${WIDGET_UI_FONT}`;
     ctx.textAlign = "left";
     ctx.fillStyle = "rgba(255,110,110,1)";
     ctx.textBaseline = "top";
@@ -1458,7 +1450,7 @@ function ShowPDFWidget() {
     ctx.lineWidth = 1;
     strokeAxes(ctx, mL, mT, pw, ph);
     ctx.fillStyle = isDark ? "#aaa" : "#555";
-    ctx.font = `13px ${FONT}`;
+    ctx.font = `13px ${WIDGET_UI_FONT}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     for (const tv of xTicks) {
@@ -1477,7 +1469,7 @@ function ShowPDFWidget() {
       yTickW = Math.max(yTickW, ctx.measureText(text).width);
     }
     // Axis titles; the y title moves left of wide tick labels (log I(k): "100.00").
-    ctx.font = `14px ${FONT}`;
+    ctx.font = `14px ${WIDGET_UI_FONT}`;
     ctx.fillStyle = isDark ? "#ccc" : "#333";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
@@ -1526,7 +1518,7 @@ function ShowPDFWidget() {
       ctx.lineWidth = 2.5;
       ctx.setLineDash([14, 6]);
       ctx.fillStyle = color;
-      ctx.font = `11px ${MONO}`;
+      ctx.font = `11px ${WIDGET_UI_FONT}`;
       ctx.textBaseline = "top";
       for (const [kv, lbl, align] of [[k0, label0, "left"], [k1, label1, "right"]] as const) {
         if (!isFinite(kv)) continue;
@@ -2671,10 +2663,10 @@ function ShowPDFWidget() {
 
   // Styles that follow the theme.
   const typo = {
-    title: { fontSize: 15, fontWeight: 600, color: colors.accent, fontFamily: FONT },
-    label: { fontSize: 13, color: colors.text, fontFamily: FONT },
-    labelSmall: { fontSize: 12, fontWeight: 600, color: colors.textMuted, fontFamily: FONT },
-    value: { fontSize: 12, fontFamily: MONO, color: colors.text },
+    title: { fontSize: 15, fontWeight: 600, color: colors.accent, fontFamily: WIDGET_UI_FONT },
+    label: { fontSize: 13, color: colors.text, fontFamily: WIDGET_UI_FONT },
+    labelSmall: { fontSize: 12, fontWeight: 600, color: colors.textMuted, fontFamily: WIDGET_UI_FONT },
+    value: { fontSize: 12, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: colors.text },
   };
   const parameterLabelSx = { ...typo.labelSmall, minWidth: 55, flexShrink: 0 };
   const readoutSx = { ...typo.value, ...numericSx, color: colors.textMuted };
@@ -2719,7 +2711,7 @@ function ShowPDFWidget() {
       tabIndex={0}
       onKeyDown={handleKeyDown}
       sx={{
-        fontFamily: FONT, outline: "none", border: "none", p: 1, overflowX: "auto", bgcolor: colors.bg,
+        fontFamily: WIDGET_UI_FONT, outline: "none", border: "none", p: 1, overflowX: "auto", bgcolor: colors.bg,
         color: colors.text, "&:focus": { outline: "none" }, "&:focus-visible": { outline: "none" },
       }}
     >
@@ -2779,7 +2771,7 @@ function ShowPDFWidget() {
             alignItems="center"
             sx={{ mb: `${SPACING.XS}px`, minHeight: 32, flexWrap: "wrap", rowGap: `${SPACING.XS}px` }}
           >
-            <span style={{ fontSize: 12, fontFamily: FONT, color: colors.textMuted }}>
+            <span style={{ fontSize: 12, fontFamily: WIDGET_UI_FONT, color: colors.textMuted }}>
               Scan ({scanRows}×{scanCols})
             </span>
             <Stack direction="row" alignItems="center" spacing={`2px`}>
@@ -2871,7 +2863,7 @@ function ShowPDFWidget() {
           {showStats && (
             <div
               style={{
-                fontSize: 12, fontFamily: MONO, color: colors.textMuted, marginTop: SPACING.XS,
+                fontSize: 12, fontFamily: WIDGET_UI_FONT, color: colors.textMuted, marginTop: SPACING.XS,
                 fontVariantNumeric: "tabular-nums",
               }}
             >
@@ -3041,7 +3033,7 @@ function ShowPDFWidget() {
               {exportShownStatus && (
                 <Typography
                   sx={{
-                    ...typo.value, fontFamily: FONT, mt: `${SPACING.XS}px`, overflow: "hidden",
+                    ...typo.value, fontFamily: WIDGET_UI_FONT, mt: `${SPACING.XS}px`, overflow: "hidden",
                     textOverflow: "ellipsis", whiteSpace: "nowrap",
                     color: exportShownStatus.startsWith("Export failed") ? "#d32f2f" : colors.textMuted,
                   }}
@@ -3143,7 +3135,7 @@ function ShowPDFWidget() {
                     onBlur={commitWaterfallCount}
                     onKeyDown={blurOnEnter}
                     style={{
-                      width: 48, boxSizing: "content-box", fontSize: 12, padding: "2px 4px", fontFamily: MONO,
+                      width: 48, boxSizing: "content-box", fontSize: 12, padding: "2px 4px", fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums",
                       background: colors.controlBg, color: colors.text, border: `1px solid ${colors.border}`,
                     }}
                   />
@@ -3338,7 +3330,7 @@ function ShowPDFWidget() {
                     onBlur={handleDensityBlur}
                     onKeyDown={blurOnEnter}
                     style={{
-                      width: 90, boxSizing: "content-box", fontSize: 12, padding: "3px 6px", fontFamily: MONO,
+                      width: 90, boxSizing: "content-box", fontSize: 12, padding: "3px 6px", fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums",
                       border: `1px solid ${colors.border}`,
                       background: isDark ? "#1a1a1a" : "#fff",
                       color: colors.text,
@@ -3370,7 +3362,7 @@ function ShowPDFRoot() {
   useHideStaticFallback(model, rootRef, hasPixels);
   if (!hasPixels && scanRows > 0 && preview) {
     return (
-      <div ref={rootRef} style={{ fontFamily: FONT, padding: 8 }}>
+      <div ref={rootRef} style={{ fontFamily: WIDGET_UI_FONT, padding: 8 }}>
         <img
           src={`data:${previewMime || "image/png"};base64,${preview}`}
           alt="Saved ShowPDF view"

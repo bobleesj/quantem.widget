@@ -374,7 +374,7 @@ function useDevicePixelRatio(): number {
 // ============================================================================
 
 const container = {
-  root: { p: 2, bgcolor: "transparent", color: "inherit", fontFamily: "monospace", overflow: "visible" },
+  root: { p: 2, bgcolor: "transparent", color: "inherit", fontFamily: SHOW4DSTEM_UI_FONT, overflow: "visible" },
   imageBox: { bgcolor: "#000", border: "1px solid #444", overflow: "hidden", position: "relative" as const },
 };
 
@@ -476,7 +476,7 @@ function FftInset({ offscreen, version, size, panelWidth, panelHeight, box, onBo
         width: size, height: size, border: `1px solid ${borderColor}`, cursor: "move", touchAction: "none", userSelect: "none", zIndex: 2 }}>
       <canvas ref={canvasRef} aria-label="FFT inset" data-quantem-scientific-output="show4dstem-fft-inset"
         style={{ width: size, height: size, display: "block", imageRendering: "pixelated", pointerEvents: "none" }} />
-      <Typography sx={{ position: "absolute", top: 2, left: 4, fontSize: 9, fontFamily: "monospace", color: "#fff", textShadow: "0 1px 2px #000", lineHeight: 1, pointerEvents: "none" }}>FFT</Typography>
+      <Typography sx={{ position: "absolute", top: 2, left: 4, fontSize: 9, fontFamily: SHOW4DSTEM_UI_FONT, color: "#fff", textShadow: "0 1px 2px #000", lineHeight: 1, pointerEvents: "none" }}>FFT</Typography>
       <Box component="button" aria-label="Dock FFT as a panel" title="Show the FFT as its own panel"
         onPointerDown={(event: React.PointerEvent) => event.stopPropagation()} onClick={onDock}
         sx={{ position: "absolute", top: 1, right: 1, p: 0, width: 14, height: 14, lineHeight: "12px", fontSize: 10, border: "none", bgcolor: "rgba(0,0,0,0.5)", color: "#fff", cursor: "pointer" }}>{"⇲"}</Box>
@@ -731,7 +731,7 @@ function drawViPositionMarker(
     ctx.shadowBlur = 0;
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = 0;
-    ctx.font = "11px monospace";
+    ctx.font = `11px ${SHOW4DSTEM_UI_FONT}`;
     ctx.textBaseline = "bottom";
     const textWidth = ctx.measureText(label).width;
     const { x: labelX, y: labelY } = positionLabelAnchor(screenX, screenY, textWidth, cssWidth, cssHeight, crosshairSize + 4);
@@ -2335,7 +2335,7 @@ const CompareVirtualGrid = React.memo(function CompareVirtualGrid({
                   right: "min(28px, 10%)",
                   px: 0.5,
                   color: "rgba(255,255,255,0.95)",
-                  fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+                  fontFamily: SHOW4DSTEM_UI_FONT,
                   fontSize: 11,
                   fontWeight: 700,
                   lineHeight: 1.2,
@@ -10390,7 +10390,7 @@ function Show4DSTEM() {
             )}
             {panelChromeVisible && cursorInfo && cursorInfo.panel === "DP" && (
               <Box sx={{ position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}>
-                <Typography sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}>
+                <Typography sx={{ fontSize: 9, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}>
                   ({cursorInfo.row}, {cursorInfo.col}) {formatNumber(cursorInfo.value)}
                 </Typography>
               </Box>
@@ -10784,7 +10784,7 @@ function Show4DSTEM() {
               )}
               {panelChromeVisible && cursorInfo && cursorInfo.panel === "VI" && (
                 <Box sx={{ position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}>
-                  <Typography sx={{ fontSize: 9, fontFamily: "monospace", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}>
+                  <Typography sx={{ fontSize: 9, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}>
                     ({cursorInfo.row}, {cursorInfo.col}) {formatNumber(cursorInfo.value)}
                   </Typography>
                 </Box>

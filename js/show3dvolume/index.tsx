@@ -49,8 +49,6 @@ import {
 import {
   applyStandaloneWidgetViewState,
   downloadBlob,
-  extractBytes,
-  extractVolumeArray,
   preserveRestoredWidgetModelsOnSave,
   standaloneHtmlWithCurrentWidgetState,
   standaloneWidgetStaticHtmlFromDocument,
@@ -58,8 +56,8 @@ import {
 } from "../format";
 import { COLORMAPS, COLORMAP_NAMES } from "../display/colormaps";
 import { findDataRange, percentileHistogram, percentileWindow, signedLog1p } from "../display/stats";
-import { dequantizeUint8 } from "../display/quantization";
 import { encodeIndexedGif, quantizeRgbaForBrowserGif } from "../show3d/gif";
+import { extractVolume, switchInputSlot } from "../shared/volumeDecode";
 import { MetadataSection } from "../widgetInfo";
 import { InfoTooltip } from "../shared/InfoTooltip";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
@@ -189,10 +187,6 @@ const SHOW3DVOLUME_STANDALONE_KEYS = [
   "diff_panels", "diff_floor", "diff_iso_level",
 ] as const;
 
-function switchInputSlot(ariaLabel: string) {
-  return { input: { role: "switch", "aria-label": ariaLabel } };
-}
-
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
@@ -208,47 +202,6 @@ function formatPlainDecimal(val: number | null | undefined, maxDecimals = 4): st
   const fixed = val.toFixed(d);
   const cleaned = d > 0 ? fixed.replace(/\.?0+$/, "") : fixed;
   return cleaned === "-0" ? "0" : cleaned;
-}
-
-function extractVolume(
-  dataView: DataView | ArrayBuffer | Uint8Array,
-  dtype: string,
-  offline: boolean,
-  offlineMin: number,
-  offlineMax: number,
-  offlineMins: readonly number[] | undefined,
-  offlineMaxs: readonly number[] | undefined,
-  numCols: number,
-  numRows: number,
-  numSlices: number,
-  panelCount = 1,
-): VolumeArray | null {
-  const panels = Math.max(1, Math.floor(panelCount || 1));
-  const stride = Math.max(0, Math.floor(numCols) * Math.floor(numRows) * Math.floor(numSlices));
-  const count = stride * panels;
-  if (count === 0) return null;
-  if (!offline) return extractVolumeArray(dataView, dtype, count);
-  const bytes = extractBytes(dataView);
-  if (bytes.length === 0) return null;
-  const out = new Float32Array(count);
-  const fallbackLo = Number.isFinite(offlineMin) ? offlineMin : 0;
-  const fallbackHi = Number.isFinite(offlineMax) ? offlineMax : fallbackLo;
-  for (let p = 0; p < panels; p++) {
-    const start = p * stride;
-    if (start >= bytes.length) {
-      const lo = Number.isFinite(offlineMins?.[p]) ? (offlineMins?.[p] as number) : fallbackLo;
-      out.fill(lo, start, start + stride);
-      continue;
-    }
-    const end = Math.min(bytes.length, start + stride);
-    const rawLo = offlineMins?.[p];
-    const rawHi = offlineMaxs?.[p];
-    const lo = rawLo !== undefined && Number.isFinite(rawLo) ? rawLo : fallbackLo;
-    const hi = rawHi !== undefined && Number.isFinite(rawHi) ? rawHi : fallbackHi;
-    dequantizeUint8(bytes.subarray(start, end), lo, hi, out.subarray(start, end));
-    if (end < start + stride) out.fill(lo, end, start + stride);
-  }
-  return out;
 }
 
 function formatPhysicalLength(voxels: number, spacingA: number): string {
@@ -502,12 +455,12 @@ function Show3DVolume() {
       Boolean(offline),
       offlineMin ?? 0,
       offlineMax ?? 1,
-      offlineMins,
-      offlineMaxs,
       numCols,
       numRows,
       numSlices,
       safePanelCount,
+      offlineMins,
+      offlineMaxs,
     ),
     [volumeBytes, volumeDtype, offline, offlineMin, offlineMax, offlineMins, offlineMaxs, numCols, numRows, numSlices, safePanelCount],
   );

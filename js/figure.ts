@@ -4,6 +4,7 @@
  */
 
 import { formatNumber } from "./format";
+import { WIDGET_UI_FONT } from "./theme";
 import { LENGTH_LADDER, angstromsPerUnit, unitSymbol } from "./units";
 
 /** Round a physical value to a "nice" number (1, 2, 5, 10, 20, 50, ...) */
@@ -36,7 +37,7 @@ export function formatScaleLabel(value: number, unit: string): string {
   return `${Math.round(angstroms / pick.angstroms)} ${pick.symbol}`;
 }
 
-const FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+const FONT = WIDGET_UI_FONT;
 
 /** Format a zoom multiplier consistently across image and FFT overlays. */
 export function formatZoomLabel(zoom: number): string {

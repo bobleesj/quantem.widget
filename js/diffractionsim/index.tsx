@@ -21,11 +21,12 @@ import TextField from "@mui/material/TextField";
 import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Tooltip from "@mui/material/Tooltip";
-import { ThemeColors, useTheme } from "../theme";
+import { ThemeColors, WIDGET_UI_FONT, useTheme } from "../theme";
 import { COLORMAP_NAMES } from "../display/colormaps";
 import { downloadBlob, extractBytes, preserveRestoredWidgetModelsOnSave } from "../format";
-import { computeHistogramFromBytes, findDataRange, sliderRange } from "../display/stats";
-import { sliderStyles } from "../controlStyles";
+import { findDataRange, sliderRange } from "../display/stats";
+import { SPACING, compactButton as sharedCompactButton, sliderStyles } from "../controlStyles";
+import { Histogram } from "../shared/Histogram";
 import { useCanvasRepaintSignal } from "../canvasLifecycle";
 import { useHideStaticFallback } from "../staticFallback";
 import { Quat, Vec3, directionIndices, matTVec, parseDirection, qmult, qnormalize, quatFromAxisAngle, quatFromZoneAxis, quatToMatrix, threeToFour } from "./math";
@@ -54,8 +55,7 @@ const GAP = 8; // px between the cell and the Ewald panel
 const MIN_PANEL = 220;
 const PREVIEW_MAX_PX = 800; // longest side of the saved-notebook preview
 const PREVIEW_DELAY_MS = 1000; // capture the preview after the view settles
-const SPACING = { XS: 4, SM: 8 } as const;
-const compactButton = { fontSize: 11, height: 26, minWidth: 0, px: 1, textTransform: "none" as const };
+const compactButton = { ...sharedCompactButton, fontSize: 11, height: 26 };
 const downwardMenuProps = {
   anchorOrigin: { vertical: "bottom" as const, horizontal: "left" as const },
   transformOrigin: { vertical: "top" as const, horizontal: "left" as const },
@@ -63,55 +63,6 @@ const downwardMenuProps = {
 };
 
 // ---------------------------------------------------------------------------
-function Histogram({ data, vminPct, vmaxPct, onRangeChange, lo, hi, colors, width = 130, height = 40 }: {
-  data: Float32Array; vminPct: number; vmaxPct: number; onRangeChange: (a: number, b: number) => void;
-  lo: number; hi: number; colors: ThemeColors; width?: number; height?: number;
-}) {
-  const canvasRef = React.useRef<HTMLCanvasElement>(null);
-  const bins = React.useMemo(() => computeHistogramFromBytes(data), [data]);
-  React.useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = width * dpr; canvas.height = height * dpr;
-    ctx.scale(dpr, dpr);
-    ctx.fillStyle = colors.bgAlt; ctx.fillRect(0, 0, width, height);
-    const nb = 64, ratio = Math.floor(bins.length / nb);
-    const red: number[] = [];
-    for (let i = 0; i < nb; i++) { let s = 0; for (let j = 0; j < ratio; j++) s += bins[i * ratio + j] || 0; red.push(s); }
-    const mx = Math.max(...red.map((v) => Math.log1p(v)), 1e-3);
-    const bw = width / nb;
-    const b0 = Math.floor((vminPct / 100) * nb), b1 = Math.floor((vmaxPct / 100) * nb);
-    for (let i = 0; i < nb; i++) {
-      const h = (Math.log1p(red[i]) / mx) * (height - 2);
-      ctx.fillStyle = i >= b0 && i <= b1 ? colors.textMuted : colors.border;
-      ctx.fillRect(i * bw + 0.5, height - h, Math.max(1, bw - 1), h);
-    }
-  }, [bins, vminPct, vmaxPct, width, height, colors]);
-  const fmt = (pct: number) => {
-    const v = lo + (pct / 100) * (hi - lo);
-    return Math.abs(v) >= 1000 || (Math.abs(v) < 0.01 && v !== 0) ? v.toExponential(1) : v.toFixed(2);
-  };
-  return (
-    <Box sx={{ display: "flex", flexDirection: "column", gap: 0.25 }}>
-      <canvas ref={canvasRef} style={{ width, height, border: `1px solid ${colors.border}` }} />
-      <Slider
-        value={[vminPct, vmaxPct]}
-        onChange={(_, v) => { const [a, b] = v as number[]; onRangeChange(Math.min(a, b - 1), Math.max(b, a + 1)); }}
-        min={0} max={100} size="small" valueLabelDisplay="auto" valueLabelFormat={fmt}
-        aria-label="Contrast window"
-        sx={{ ...sliderStyles.small, width, color: colors.accent, "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px" } }}
-      />
-      <Box sx={{ display: "flex", justifyContent: "space-between", width }}>
-        <Typography sx={{ fontSize: 9, fontFamily: "monospace", color: colors.textMuted, lineHeight: 1 }}>{fmt(vminPct)}</Typography>
-        <Typography sx={{ fontSize: 9, fontFamily: "monospace", color: colors.textMuted, lineHeight: 1 }}>{fmt(vmaxPct)}</Typography>
-      </Box>
-    </Box>
-  );
-}
-
 function LabeledSlider({ label, value, onChange, min, max, step, fmt, colors, width = 180, disabled }: {
   label: string; value: number; onChange: (v: number) => void; min: number; max: number; step: number;
   fmt: (v: number) => string; colors: ThemeColors; width?: number; disabled?: boolean;
@@ -121,7 +72,7 @@ function LabeledSlider({ label, value, onChange, min, max, step, fmt, colors, wi
     <Box sx={{ width }}>
       <Box sx={{ display: "flex", justifyContent: "space-between", gap: 1 }}>
         <Typography sx={{ fontSize: 11, color }}>{label}</Typography>
-        <Typography sx={{ fontSize: 11, fontFamily: "monospace", color }}>{fmt(value)}</Typography>
+        <Typography sx={{ fontSize: 11, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color }}>{fmt(value)}</Typography>
       </Box>
       <Slider value={value} min={min} max={max} step={step} size="small" disabled={disabled} aria-label={label}
         onChange={(_, v) => onChange(v as number)}
@@ -800,7 +751,7 @@ function DiffSim() {
         </Menu>
         {exportEnabled && exportStatus && (
           <Typography title={exportStatus} sx={{
-            fontSize: 10, fontFamily: "monospace", maxWidth: 120, minWidth: 0, flexShrink: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
+            fontSize: 10, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", maxWidth: 120, minWidth: 0, flexShrink: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap",
             color: exportStatus.startsWith("Export failed") ? "#d32f2f" : colors.textMuted,
           }}>{exportStatus}</Typography>
         )}
@@ -846,9 +797,9 @@ function DiffSim() {
             </ToggleButtonGroup>
             <Slider value={spinSpeed || 6} min={1} max={30} step={1} size="small" onChange={(_, v) => setSpinSpeed(v as number)}
               aria-label="Rotation speed" sx={{ ...sliderStyles.small, width: 56, mx: 0.5, color: colors.accent }} />
-            <Typography sx={{ fontSize: 11, fontFamily: "monospace", color: colors.text }}>{Math.round(spinSpeed || 6)}°/s</Typography>
+            <Typography sx={{ fontSize: 11, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: colors.text }}>{Math.round(spinSpeed || 6)}°/s</Typography>
           </ControlPair>
-          <Typography sx={{ fontSize: 11, fontFamily: "monospace", ml: 1, color: colors.text }}>Zone axis {fmtIndices(zoneAxis, crystal.hexagonal)}</Typography>
+          <Typography sx={{ fontSize: 11, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", ml: 1, color: colors.text }}>Zone axis {fmtIndices(zoneAxis, crystal.hexagonal)}</Typography>
           <Typography sx={{ fontSize: 11, color: colors.textMuted }}>{crystal.name} · {crystal.spacegroup || crystal.pointgroup}</Typography>
         </Stack>
         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mt: 0.25 }}>
@@ -942,7 +893,7 @@ function DiffSim() {
           )}
           {display && (
             <Histogram data={display.data} vminPct={vminPct} vmaxPct={vmaxPct} onRangeChange={(a, b) => { setVminPct(a); setVmaxPct(b); }}
-              lo={display.lo} hi={display.hi} colors={colors} />
+              width={130} height={40} theme={themeInfo.theme} dataMin={display.lo} dataMax={display.hi} labelFontFamily={WIDGET_UI_FONT} />
           )}
         </Stack>
 

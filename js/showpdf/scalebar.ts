@@ -1,6 +1,5 @@
 import { formatScaleLabel, formatZoomLabel, roundToNiceValue } from "../figure";
-
-const FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+import { WIDGET_UI_FONT } from "../theme";
 
 // Scale bar and zoom of the navigation image, drawn on its HiDPI overlay canvas: white bar and text
 // with a solid black outline, so they read on any image (a bright virtual-BF one too), unlike the
@@ -46,7 +45,7 @@ export function drawNavScaleBar(
 
   // Labels: white text over a black outline; the length centred above the bar, the zoom at the
   // bottom left.
-  ctx.font = `${fontSize}px ${FONT}`;
+  ctx.font = `${fontSize}px ${WIDGET_UI_FONT}`;
   ctx.lineJoin = "round";
   ctx.lineWidth = 3.5;
   ctx.strokeStyle = "black";
