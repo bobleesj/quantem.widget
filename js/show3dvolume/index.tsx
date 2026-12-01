@@ -76,6 +76,7 @@ import {
   drawVolumeOverlay,
   renderCompositeExportCanvas,
 } from "./overlay";
+import { computeVolumeDiff, type VolumeDiffMode } from "./diff";
 
 const VOLUME_VIEW_PRESETS = [
   { value: "tilted" as const, label: "Tilt", description: "tilted view, slab tipped toward you" },
@@ -135,8 +136,11 @@ const controlPanel = {
 };
 
 type VolumeView = "tilted" | "top" | "side";
+const VIEWPORT_BG_CSS = "#0b0d12";
+const VIEWPORT_BG_RGB: [number, number, number] = [11 / 255, 13 / 255, 18 / 255];
+
 const VOLUME_VIEW_CAMERAS: Record<VolumeView, Pick<CameraState, "yaw" | "pitch" | "roll">> = {
-  tilted: { yaw: 0, pitch: (Math.PI * 70) / 180, roll: Math.PI },
+  tilted: { yaw: 0.56, pitch: 0.62, roll: 0 },
   top: { yaw: Math.PI, pitch: 0, roll: Math.PI },
   side: { yaw: 0, pitch: Math.PI * 0.49, roll: 0 },
 };
@@ -154,6 +158,7 @@ const RENDER_MODES: readonly { value: VolumeRenderMode; label: string; tip: stri
 ];
 
 const TURNTABLE_SPEEDS = [0.5, 1, 2] as const;
+const DIFF_COLORMAPS = ["RdBu_r", "RdBu", "seismic"] as const;
 
 const SHOW3DVOLUME_STANDALONE_KEYS = [
   "title", "show_title", "page_idx", "page_labels", "active_panel", "panel_titles",
@@ -163,6 +168,7 @@ const SHOW3DVOLUME_STANDALONE_KEYS = [
   "show_controls", "controls_collapsed", "clip_z", "clip_row", "clip_col",
   "voxel_size_A", "slice_stretch", "view", "size", "panel_width_px", "view_state",
   "turntable", "turntable_speed", "markers", "show_markers", "marker_size", "dim_labels",
+  "show_diff", "diff_mode", "diff_cmap", "diff_panels",
 ] as const;
 
 function switchInputSlot(ariaLabel: string) {
@@ -197,25 +203,6 @@ function extractVolume(
   dequantizeUint8(bytes.subarray(0, usable), lo, hi, out);
   if (usable < count) out.fill(lo, usable);
   return out;
-}
-
-function hexToRgb01(hex: string): [number, number, number] {
-  const clean = hex.replace("#", "").trim();
-  if (clean.length === 3) {
-    return [
-      parseInt(clean[0] + clean[0], 16) / 255,
-      parseInt(clean[1] + clean[1], 16) / 255,
-      parseInt(clean[2] + clean[2], 16) / 255,
-    ];
-  }
-  if (clean.length >= 6) {
-    return [
-      parseInt(clean.slice(0, 2), 16) / 255,
-      parseInt(clean.slice(2, 4), 16) / 255,
-      parseInt(clean.slice(4, 6), 16) / 255,
-    ];
-  }
-  return [0.06, 0.06, 0.08];
 }
 
 function formatPhysicalLength(voxels: number, spacingA: number): string {
@@ -328,6 +315,12 @@ function Show3DVolume() {
   const [showMarkers, setShowMarkers] = useModelState<boolean>("show_markers");
   const [markerSize] = useModelState<number>("marker_size");
 
+  // 3D diff comparison traits
+  const [showDiff, setShowDiff] = useModelState<boolean>("show_diff");
+  const [diffMode, setDiffMode] = useModelState<VolumeDiffMode>("diff_mode");
+  const [diffCmap, setDiffCmap] = useModelState<string>("diff_cmap");
+  const [diffPanels, setDiffPanels] = useModelState<number[]>("diff_panels");
+
   // Export handshake traits
   const [exportEnabled] = useModelState<boolean>("export_enabled");
   const [, setExportRequest] = useModelState<string>("export_request");
@@ -375,12 +368,41 @@ function Show3DVolume() {
     return Array.from({ length: safePanelCount }, (_, p) => rawVolumeAll.subarray(p * panelStride, (p + 1) * panelStride));
   }, [rawVolumeAll, safePanelCount, panelStride]);
 
+  const canDiff = visiblePanelIndices.length >= 2 && panelVolumes.length >= 2;
+  const [diffIdxA, diffIdxB] = React.useMemo<[number, number]>(() => {
+    if (visiblePanelIndices.length < 2) return [0, 0];
+    const visSet = new Set(visiblePanelIndices);
+    const rawA = Array.isArray(diffPanels) ? diffPanels[0] : undefined;
+    const rawB = Array.isArray(diffPanels) ? diffPanels[1] : undefined;
+    const a = typeof rawA === "number" && visSet.has(rawA) ? rawA : visiblePanelIndices[0];
+    let b = typeof rawB === "number" && visSet.has(rawB) ? rawB : visiblePanelIndices[1];
+    if (b === a) {
+      b = visiblePanelIndices.find((idx) => idx !== a) ?? visiblePanelIndices[1];
+    }
+    return [a, b];
+  }, [visiblePanelIndices, diffPanels]);
+
+  const resolvedDiffMode: VolumeDiffMode = diffMode === "abs" ? "abs" : "signed";
+  const diffActive = canDiff && Boolean(showDiff);
+  const effectiveDiffCmap = resolvedDiffMode === "signed"
+    ? (COLORMAPS[diffCmap] ? diffCmap : "RdBu_r")
+    : (COLORMAPS[cmap] ? cmap : "plasma");
+
+  const diffResult = React.useMemo(() => {
+    if (!diffActive) return null;
+    return computeVolumeDiff(panelVolumes[diffIdxA], panelVolumes[diffIdxB], resolvedDiffMode);
+  }, [diffActive, panelVolumes, diffIdxA, diffIdxB, resolvedDiffMode]);
+
   const activePanelVol = panelVolumes[clamp(activePanel, 0, Math.max(0, panelVolumes.length - 1))] ?? panelVolumes[0] ?? null;
 
   // Global stats across visible panels (active panel used for histogram preview to keep 60fps light)
   const dataStats = React.useMemo(() => {
     if (!activePanelVol || activePanelVol.length === 0) {
-      return { min: 0, max: 1, p2: 0, p98: 1, logMin: 0, logMax: 1, logP2: 0, logP98: 1, sampleF32: new Float32Array(0) };
+      return {
+        min: 0, max: 1, p005: 0, p2: 0, p50: 0, p98: 1, p995: 1,
+        logMin: 0, logMax: 1, logP005: 0, logP2: 0, logP50: 0, logP98: 1, logP995: 1,
+        sampleF32: new Float32Array(0),
+      };
     }
     // Downsample up to 65k voxels for histogram & global min/max (fast even for 256^3)
     const step = Math.max(1, Math.floor(activePanelVol.length / 65536));
@@ -390,21 +412,34 @@ function Show3DVolume() {
       sample[j] = activePanelVol[i];
     }
     const rawRange = findDataRange(activePanelVol);
-    const rawPct = percentileWindow(percentileHistogram(sample), 2, 98);
+    const rawHist = percentileHistogram(sample);
+    const rawPct = percentileWindow(rawHist, 2, 98);
+    const rawMidHi = percentileWindow(rawHist, 50, 99.5);
+    const rawLoMid = percentileWindow(rawHist, 0.5, 50);
+
     const logSample = new Float32Array(sample.length);
     for (let i = 0; i < sample.length; i++) logSample[i] = signedLog1p(sample[i]);
-    const logPct = percentileWindow(percentileHistogram(logSample), 2, 98);
+    const logHist = percentileHistogram(logSample);
+    const logPct = percentileWindow(logHist, 2, 98);
+    const logMidHi = percentileWindow(logHist, 50, 99.5);
+    const logLoMid = percentileWindow(logHist, 0.5, 50);
     const logMin = signedLog1p(rawRange.min);
     const logMax = signedLog1p(rawRange.max);
     return {
       min: rawRange.min,
       max: rawRange.max,
+      p005: rawLoMid.vmin,
       p2: rawPct.vmin,
+      p50: rawMidHi.vmin,
       p98: rawPct.vmax,
+      p995: rawMidHi.vmax,
       logMin,
       logMax,
+      logP005: logLoMid.vmin,
       logP2: logPct.vmin,
+      logP50: logMidHi.vmin,
       logP98: logPct.vmax,
+      logP995: logMidHi.vmax,
       sampleF32: sample,
     };
   }, [activePanelVol]);
@@ -418,6 +453,9 @@ function Show3DVolume() {
   const overlayRefs = React.useRef<Map<number, HTMLCanvasElement>>(new Map());
   const renderersRef = React.useRef<Map<number, VolumeRenderer>>(new Map());
   const projectedMarkersRef = React.useRef<Map<number, ProjectedMarker[]>>(new Map());
+  const diffCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const diffOverlayRef = React.useRef<HTMLCanvasElement | null>(null);
+  const diffRendererRef = React.useRef<VolumeRenderer | null>(null);
 
   const [volumeCanvasSize, setVolumeCanvasSize] = React.useState<number>(() => {
     const saved = (viewState as { volume_canvas_size?: unknown } | null)?.volume_canvas_size;
@@ -474,10 +512,10 @@ function Show3DVolume() {
   }, [viewState]);
 
   const liveParamsRef = React.useRef<LiveParamsState>({
-    thresholdFloor: thresholdFloor ?? 0.08,
-    opacity: volumeOpacity ?? 0.75,
+    thresholdFloor: thresholdFloor ?? 0.12,
+    opacity: volumeOpacity ?? 0.85,
     gamma: gamma ?? 1.0,
-    isoLevel: isoLevel ?? 0.5,
+    isoLevel: isoLevel ?? 0.35,
     clipMin: [clipZ?.[0] ?? 0, clipRow?.[0] ?? 0, clipCol?.[0] ?? 0],
     clipMax: [clipZ?.[1] ?? 1, clipRow?.[1] ?? 1, clipCol?.[1] ?? 1],
     sliceStretch: sliceStretch ?? 1.0,
@@ -487,10 +525,10 @@ function Show3DVolume() {
 
   React.useEffect(() => {
     liveParamsRef.current = {
-      thresholdFloor: thresholdFloor ?? 0.08,
-      opacity: volumeOpacity ?? 0.75,
+      thresholdFloor: thresholdFloor ?? 0.12,
+      opacity: volumeOpacity ?? 0.85,
       gamma: gamma ?? 1.0,
-      isoLevel: isoLevel ?? 0.5,
+      isoLevel: isoLevel ?? 0.35,
       clipMin: [clipZ?.[0] ?? 0, clipRow?.[0] ?? 0, clipCol?.[0] ?? 0],
       clipMax: [clipZ?.[1] ?? 1, clipRow?.[1] ?? 1, clipCol?.[1] ?? 1],
       sliceStretch: sliceStretch ?? 1.0,
@@ -553,6 +591,16 @@ function Show3DVolume() {
     }
 
     if (autoContrast && vminPct <= 0.01 && vmaxPct >= 99.99) {
+      const smartLo = flip
+        ? (logScale ? dataStats.logP005 : dataStats.p005)
+        : (logScale ? dataStats.logP50 : dataStats.p50);
+      const smartHi = flip
+        ? (logScale ? dataStats.logP50 : dataStats.p50)
+        : (logScale ? dataStats.logP995 : dataStats.p995);
+      const s0 = clamp((smartLo - baseMin) / baseSpan, 0, 1);
+      const s1 = clamp((smartHi - baseMin) / baseSpan, 0, 1);
+      if (s1 > s0 + 1e-4) return [s0, s1];
+
       const autoLo = logScale ? dataStats.logP2 : dataStats.p2;
       const autoHi = logScale ? dataStats.logP98 : dataStats.p98;
       const n0 = clamp((autoLo - baseMin) / baseSpan, 0, 1);
@@ -563,22 +611,100 @@ function Show3DVolume() {
     const n0 = clamp(vminPct / 100, 0, 1);
     const n1 = clamp(vmaxPct / 100, 0, 1);
     return [Math.min(n0, n1), Math.max(n0, n1)];
-  }, [logScale, traitVmin, traitVmax, autoContrast, dataStats]);
+  }, [logScale, flip, traitVmin, traitVmax, autoContrast, dataStats]);
 
-  const bgRgb = React.useMemo<[number, number, number]>(() => hexToRgb01(themeColors.bg), [themeColors.bg]);
+  const bgRgb = React.useMemo<[number, number, number]>(() => VIEWPORT_BG_RGB, []);
   const bgCss = themeInfo.theme === "dark" ? "#0e0f12" : "#f7f8fa";
+
+  const diffDisplayMax = diffResult
+    ? (autoContrast ? diffResult.robustMaxAbs : diffResult.maxAbs)
+    : 0;
 
   const renderStateRef = React.useRef({
     renderMode, cmap, logScale, flip, orthographic, showColorbar, showAxes, showClipBox, showMarkers, markerSize,
     markers, voxelSizeA, dimLabels, darkTheme: themeInfo.theme === "dark", bgRgb,
     dispMin: dataStats.min, dispMax: dataStats.max,
+    diffActive, resolvedDiffMode, effectiveDiffCmap, diffMaxAbs: diffResult?.maxAbs ?? 0, diffDisplayMax,
   });
   renderStateRef.current = {
     renderMode, cmap, logScale, flip, orthographic, showColorbar, showAxes, showClipBox, showMarkers, markerSize,
     markers, voxelSizeA, dimLabels, darkTheme: themeInfo.theme === "dark", bgRgb,
     dispMin: logScale ? dataStats.logMin : dataStats.min,
     dispMax: logScale ? dataStats.logMax : dataStats.max,
+    diffActive, resolvedDiffMode, effectiveDiffCmap, diffMaxAbs: diffResult?.maxAbs ?? 0, diffDisplayMax,
   };
+
+  const renderDiffPanelImmediate = React.useCallback((draft = false) => {
+    const renderer = diffRendererRef.current;
+    const canvas = diffCanvasRef.current;
+    const st = renderStateRef.current;
+    if (!st.diffActive || !renderer || !canvas) return;
+    const live = liveParamsRef.current;
+    const aspectRatio = computePhysicalAspect(numCols, numRows, numSlices, st.voxelSizeA, live.sliceStretch);
+    const isSigned = st.resolvedDiffMode === "signed";
+    const absVmax = !isSigned && st.diffMaxAbs > 0
+      ? Math.max(0.05, Math.min(1, st.diffDisplayMax / st.diffMaxAbs))
+      : 1;
+    const params: VolumeRenderParams = {
+      colIndex: Math.floor(numCols / 2),
+      rowIndex: Math.floor(numRows / 2),
+      sliceIndex: Math.floor(numSlices / 2),
+      numCols,
+      numRows,
+      numSlices,
+      opacity: live.opacity,
+      brightness: 1.0,
+      slicePlaneMask: 0,
+      slicePlaneOpacity: 0,
+      logScale: st.logScale,
+      flip: st.flip,
+      vmin: 0,
+      vmax: isSigned ? 1 : absVmax,
+      renderMode: st.renderMode,
+      thresholdFloor: live.thresholdFloor,
+      gamma: live.gamma,
+      isoLevel: live.isoLevel,
+      clipMin: live.clipMin,
+      clipMax: live.clipMax,
+      signedDiff: isSigned,
+    };
+    renderer.render(params, cameraRef.current, st.bgRgb, {
+      sliceStretch: live.sliceStretch,
+      orthographic: st.orthographic,
+      aspectOverride: aspectRatio,
+      draft: draft ? { dpr: 1, numSteps: 80 } : undefined,
+    });
+
+    const overlayCanvas = diffOverlayRef.current;
+    const wCss = canvas.clientWidth;
+    const hCss = canvas.clientHeight;
+    if (overlayCanvas && wCss > 0 && hCss > 0) {
+      const bound = st.diffDisplayMax;
+      const barLo = isSigned ? -bound : 0;
+      const barHi = bound;
+      drawVolumeOverlay(overlayCanvas, wCss, hCss, {
+        volumeShape: [numSlices, numRows, numCols],
+        aspectRatio,
+        camera: cameraRef.current,
+        orthographic: st.orthographic,
+        clipMin: live.clipMin,
+        clipMax: live.clipMax,
+        showClipBox: st.showClipBox,
+        showAxes: st.showAxes,
+        showMarkers: false,
+        markerSize: st.markerSize,
+        markers: [],
+        panelIndex: 0,
+        hoveredMarkerIndex: null,
+        darkTheme: true,
+        dimLabels: st.dimLabels,
+        showColorbar: st.showColorbar,
+        cmapName: st.effectiveDiffCmap,
+        colorbarMin: st.flip ? barHi : barLo,
+        colorbarMax: st.flip ? barLo : barHi,
+      });
+    }
+  }, [numCols, numRows, numSlices]);
 
   const renderPanelImmediate = React.useCallback((panelIdx: number, draft = false) => {
     const renderer = renderersRef.current.get(panelIdx);
@@ -639,7 +765,7 @@ function Show3DVolume() {
         markers: st.markers ?? [],
         panelIndex: panelIdx,
         hoveredMarkerIndex: hoveredIdx,
-        darkTheme: st.darkTheme,
+        darkTheme: true,
         dimLabels: st.dimLabels,
         showColorbar: st.showColorbar,
         cmapName: st.cmap,
@@ -654,7 +780,10 @@ function Show3DVolume() {
     for (const pIdx of visiblePanelIndices) {
       renderPanelImmediate(pIdx, draft);
     }
-  }, [visiblePanelIndices, renderPanelImmediate]);
+    if (renderStateRef.current.diffActive) {
+      renderDiffPanelImmediate(draft);
+    }
+  }, [visiblePanelIndices, renderPanelImmediate, renderDiffPanelImmediate]);
 
   const scheduleRender = React.useCallback((draft = false) => {
     if (rafPendingRef.current !== null) return;
@@ -731,7 +860,50 @@ function Show3DVolume() {
       renderer.dispose();
     }
     renderersRef.current.clear();
+    diffRendererRef.current?.dispose();
+    diffRendererRef.current = null;
   }, []);
+
+  // Initialize / dispose Diff WebGPU renderer and upload diff volume
+  React.useEffect(() => {
+    if (!diffActive || !diffResult) {
+      if (diffRendererRef.current) {
+        diffRendererRef.current.dispose();
+        diffRendererRef.current = null;
+      }
+      scheduleRender();
+      return;
+    }
+    if (!VolumeRenderer.isSupported()) return;
+    let cancelled = false;
+    const ensureAndUpload = async () => {
+      if (!diffRendererRef.current) {
+        const canvas = diffCanvasRef.current;
+        if (!canvas) return;
+        try {
+          const renderer = await VolumeRenderer.create(canvas);
+          if (cancelled) {
+            renderer.dispose();
+            return;
+          }
+          diffRendererRef.current = renderer;
+        } catch {
+          return;
+        }
+      }
+      if (cancelled || !diffRendererRef.current) return;
+      const uploadOpts = resolvedDiffMode === "signed" ? { symmetricMaxAbs: diffDisplayMax } : undefined;
+      diffRendererRef.current.uploadVolume(diffResult.data, numCols, numRows, numSlices, uploadOpts);
+      const lut = COLORMAPS[effectiveDiffCmap] ?? COLORMAPS.RdBu_r ?? COLORMAPS.plasma;
+      diffRendererRef.current.uploadColormap(lut);
+      setGpuReadyCount((c) => c + 1);
+      scheduleRender();
+    };
+    ensureAndUpload();
+    return () => {
+      cancelled = true;
+    };
+  }, [diffActive, diffResult, diffDisplayMax, resolvedDiffMode, effectiveDiffCmap, numCols, numRows, numSlices, scheduleRender]);
 
   // Re-upload volume data when backing bytes change cleanly
   React.useEffect(() => {
@@ -751,8 +923,12 @@ function Show3DVolume() {
     for (const pIdx of visiblePanelIndices) {
       renderersRef.current.get(pIdx)?.uploadColormap(lut);
     }
+    if (diffRendererRef.current) {
+      const diffLut = COLORMAPS[effectiveDiffCmap] ?? COLORMAPS.RdBu_r ?? COLORMAPS.plasma;
+      diffRendererRef.current.uploadColormap(diffLut);
+    }
     scheduleRender();
-  }, [cmap, showColorbar, visiblePanelIndices, gpuReadyCount, scheduleRender]);
+  }, [cmap, effectiveDiffCmap, showColorbar, visiblePanelIndices, gpuReadyCount, scheduleRender]);
 
   // Re-render when React state affecting shader / overlay updates
   React.useEffect(() => {
@@ -760,6 +936,7 @@ function Show3DVolume() {
   }, [
     renderMode, logScale, flip, autoContrast, traitVmin, traitVmax,
     orthographic, showAxes, showClipBox, showMarkers, markerSize, markers,
+    diffActive, resolvedDiffMode, effectiveDiffCmap,
     themeInfo.theme, gpuReadyCount, scheduleRender,
   ]);
 
@@ -773,8 +950,13 @@ function Show3DVolume() {
       obs.observe(canvas);
       observers.push(obs);
     }
+    if (diffActive && diffCanvasRef.current && typeof ResizeObserver !== "undefined") {
+      const obs = new ResizeObserver(() => scheduleRender());
+      obs.observe(diffCanvasRef.current);
+      observers.push(obs);
+    }
     return () => { observers.forEach((obs) => obs.disconnect()); };
-  }, [visiblePanelIndices.join(","), scheduleRender]);
+  }, [visiblePanelIndices.join(","), diffActive, scheduleRender]);
 
   // Turntable 60 fps animation loop
   React.useEffect(() => {
@@ -847,7 +1029,7 @@ function Show3DVolume() {
   const handlePointerDown = React.useCallback((panelIdx: number, event: React.PointerEvent<HTMLCanvasElement>) => {
     event.preventDefault();
     (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
-    if (safePanelCount > 1 && activePanel !== panelIdx) {
+    if (panelIdx >= 0 && safePanelCount > 1 && activePanel !== panelIdx) {
       setActivePanel(panelIdx);
     }
     const startX = event.clientX;
@@ -923,16 +1105,37 @@ function Show3DVolume() {
     }
   }, [showMarkers, scheduleRender]);
 
-  const handleWheel = React.useCallback((event: React.WheelEvent<HTMLCanvasElement>) => {
-    event.preventDefault();
-    const factor = Math.exp(event.deltaY * 0.0014);
-    cameraRef.current = {
-      ...cameraRef.current,
-      distance: clamp(cameraRef.current.distance * factor, 0.45, 7.5),
+  React.useEffect(() => {
+    const surfaces: HTMLCanvasElement[] = [];
+    for (const pIdx of visiblePanelIndices) {
+      const c = canvasRefs.current.get(pIdx);
+      if (c) surfaces.push(c);
+    }
+    if (diffActive && diffCanvasRef.current) {
+      surfaces.push(diffCanvasRef.current);
+    }
+    if (surfaces.length === 0) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const clampedDelta = clamp(event.deltaY, -120, 120);
+      const factor = Math.exp(clampedDelta * 0.0016);
+      cameraRef.current = {
+        ...cameraRef.current,
+        distance: clamp(cameraRef.current.distance * factor, 0.35, 7.5),
+      };
+      scheduleRender(false);
+      commitCameraToModel();
     };
-    scheduleRender(false);
-    commitCameraToModel();
-  }, [scheduleRender, commitCameraToModel]);
+    for (const surface of surfaces) {
+      surface.addEventListener("wheel", onWheel, { passive: false });
+    }
+    return () => {
+      for (const surface of surfaces) {
+        surface.removeEventListener("wheel", onWheel);
+      }
+    };
+  }, [visiblePanelIndices.join(","), diffActive, gpuReadyCount, scheduleRender, commitCameraToModel]);
 
   const applyViewPreset = React.useCallback((preset: VolumeView) => {
     setTurntable(false);
@@ -1114,7 +1317,7 @@ function Show3DVolume() {
         markers: markers ?? [],
         panelIndex: pIdx,
         hoveredMarkerIndex: null,
-        darkTheme: themeInfo.theme === "dark",
+        darkTheme: true,
         dimLabels,
         showColorbar,
         cmapName: cmap,
@@ -1127,12 +1330,81 @@ function Show3DVolume() {
         overlayOpts,
       });
     }
+    if (diffActive && diffRendererRef.current && diffResult) {
+      const isSigned = resolvedDiffMode === "signed";
+      const absVmax = !isSigned && diffResult.maxAbs > 0
+        ? Math.max(0.05, Math.min(1, diffDisplayMax / diffResult.maxAbs))
+        : 1;
+      const diffParams: VolumeRenderParams = {
+        colIndex: Math.floor(numCols / 2),
+        rowIndex: Math.floor(numRows / 2),
+        sliceIndex: Math.floor(numSlices / 2),
+        numCols,
+        numRows,
+        numSlices,
+        opacity: live.opacity,
+        brightness: 1.0,
+        slicePlaneMask: 0,
+        slicePlaneOpacity: 0,
+        logScale,
+        flip,
+        vmin: 0,
+        vmax: isSigned ? 1 : absVmax,
+        renderMode,
+        thresholdFloor: live.thresholdFloor,
+        gamma: live.gamma,
+        isoLevel: live.isoLevel,
+        clipMin: live.clipMin,
+        clipMax: live.clipMax,
+        signedDiff: isSigned,
+      };
+      const diffRgba = await diffRendererRef.current.captureRgba(
+        diffParams,
+        cam,
+        bgRgb,
+        { sliceStretch: live.sliceStretch, orthographic, aspectOverride: aspectRatio },
+        widthPx,
+        heightPx,
+      );
+      if (diffRgba) {
+        const barLo = isSigned ? -diffDisplayMax : 0;
+        const barHi = diffDisplayMax;
+        const labelA = panelTitles?.[diffIdxA] || `P${diffIdxA + 1}`;
+        const labelB = panelTitles?.[diffIdxB] || `P${diffIdxB + 1}`;
+        captures.push({
+          title: isSigned ? `Diff (${labelB} − ${labelA})` : `|${labelB} − ${labelA}|`,
+          rgba: diffRgba,
+          overlayOpts: {
+            volumeShape: [numSlices, numRows, numCols],
+            aspectRatio,
+            camera: cam,
+            orthographic,
+            clipMin: live.clipMin,
+            clipMax: live.clipMax,
+            showClipBox,
+            showAxes,
+            showMarkers: false,
+            markerSize,
+            markers: [],
+            panelIndex: 0,
+            hoveredMarkerIndex: null,
+            darkTheme: true,
+            dimLabels,
+            showColorbar,
+            cmapName: effectiveDiffCmap,
+            colorbarMin: flip ? barHi : barLo,
+            colorbarMax: flip ? barLo : barHi,
+          },
+        });
+      }
+    }
     if (captures.length === 0) return null;
     return renderCompositeExportCanvas(captures, bgCss, themeColors.text);
   }, [
     numCols, numRows, numSlices, voxelSizeA, visiblePanelIndices, computeNormalizedWindow,
     logScale, flip, renderMode, bgRgb, orthographic, showClipBox, showAxes, showMarkers,
     markerSize, markers, themeInfo.theme, dimLabels, panelTitles, bgCss, themeColors.text,
+    diffActive, diffResult, resolvedDiffMode, diffIdxA, diffIdxB, effectiveDiffCmap, showColorbar, cmap,
   ]);
 
   const handleExportPng = React.useCallback(async () => {
@@ -1171,7 +1443,7 @@ function Show3DVolume() {
       const frames: Uint8Array[] = [];
       let gifW = 0;
       let gifH = 0;
-      const targetSize = visiblePanelIndices.length > 1 ? 340 : 420;
+      const targetSize = visiblePanelIndices.length + (diffActive ? 1 : 0) > 1 ? 340 : 420;
       for (let i = 0; i < nFrames; i++) {
         setLocalExportStatus(`Encoding GIF ${i + 1}/${nFrames}...`);
         const cam = { ...baseCam, yaw: baseCam.yaw + (i / nFrames) * Math.PI * 2 };
@@ -1199,7 +1471,7 @@ function Show3DVolume() {
     } finally {
       setExportBusy(false);
     }
-  }, [visiblePanelIndices.length, captureCompositeAtCamera, title]);
+  }, [visiblePanelIndices.length, diffActive, captureCompositeAtCamera, title]);
 
   const handleExportVideo = React.useCallback(async () => {
     setExportMenuAnchor(null);
@@ -1212,7 +1484,7 @@ function Show3DVolume() {
     const nFrames = 60;
     const baseCam = { ...cameraRef.current };
     try {
-      const targetSize = visiblePanelIndices.length > 1 ? 420 : 512;
+      const targetSize = visiblePanelIndices.length + (diffActive ? 1 : 0) > 1 ? 420 : 512;
       const streamCanvas = document.createElement("canvas");
       const first = await captureCompositeAtCamera(baseCam, targetSize, targetSize);
       if (!first) {
@@ -1257,7 +1529,7 @@ function Show3DVolume() {
     } finally {
       setExportBusy(false);
     }
-  }, [visiblePanelIndices.length, captureCompositeAtCamera, title]);
+  }, [visiblePanelIndices.length, diffActive, captureCompositeAtCamera, title]);
 
   const handleExportHtml = React.useCallback(async (encoding: "full" | "uint8") => {
     setExportMenuAnchor(null);
@@ -1380,10 +1652,17 @@ function Show3DVolume() {
     "&:hover": { opacity: 1 },
   };
   const multiPanel = visiblePanelIndices.length > 1;
-  const effectivePanelW = multiPanel ? Math.min(volumeCanvasSize, 420) : volumeCanvasSize;
-  const stageTotalW = multiPanel
-    ? visiblePanelIndices.length * effectivePanelW + (visiblePanelIndices.length - 1) * SPACING.SM
+  const totalVisibleSlots = visiblePanelIndices.length + (diffActive ? 1 : 0);
+  const effectivePanelW = totalVisibleSlots >= 3
+    ? Math.min(volumeCanvasSize, 360)
+    : multiPanel
+      ? Math.min(volumeCanvasSize, 420)
+      : volumeCanvasSize;
+  const stageTotalW = totalVisibleSlots > 1
+    ? totalVisibleSlots * effectivePanelW + (totalVisibleSlots - 1) * SPACING.SM
     : effectivePanelW;
+  const diffLabelA = panelTitles?.[diffIdxA] || `P${diffIdxA + 1}`;
+  const diffLabelB = panelTitles?.[diffIdxB] || `P${diffIdxB + 1}`;
   const histogramW = 110;
   const histogramH = controlRowHeight * 2 + SPACING.XS;
 
@@ -1507,195 +1786,6 @@ function Show3DVolume() {
               {controlsCollapsed ? "Controls" : "Hide"}
             </Button>
           )}
-          <Button
-            size="small"
-            onClick={(e) => setAtomsAnchor(e.currentTarget)}
-            aria-label="Atom detection and markers menu"
-            aria-haspopup="dialog"
-            sx={{
-              ...compactButton,
-              color: totalMarkersCount > 0 ? themeColors.accent : themeColors.text,
-              fontWeight: totalMarkersCount > 0 ? 600 : 400,
-            }}
-          >
-            {autoCount > 0 ? `Atoms · ${autoCount} ▾` : totalMarkersCount > 0 ? `Markers · ${totalMarkersCount} ▾` : "Atoms ▾"}
-          </Button>
-
-          <Popover
-            open={Boolean(atomsAnchor)}
-            anchorEl={atomsAnchor}
-            onClose={() => setAtomsAnchor(null)}
-            anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
-            transformOrigin={{ vertical: "top", horizontal: "right" }}
-            slotProps={{
-              paper: {
-                sx: {
-                  borderRadius: 0,
-                  p: 1.25,
-                  width: 260,
-                  maxWidth: "92vw",
-                  bgcolor: themeColors.controlBg,
-                  color: themeColors.text,
-                  border: `1px solid ${themeColors.border}`,
-                },
-              },
-            }}
-          >
-            <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
-              <Typography sx={{ fontSize: 10.5, fontWeight: "bold", color: themeColors.accent }}>
-                3D Atom & Peak Detection
-              </Typography>
-              <Box sx={{ display: "flex", gap: 0.5 }}>
-                <Button
-                  size="small"
-                  onClick={runAutoAtomDetect}
-                  aria-label="Run auto atom detection"
-                  sx={{
-                    ...compactButton,
-                    flex: 1,
-                    bgcolor: themeColors.accent,
-                    color: themeInfo.theme === "dark" ? "#000" : "#fff",
-                    "&:hover": { bgcolor: themeColors.accent },
-                  }}
-                >
-                  Auto Detect Atoms
-                </Button>
-                <Button
-                  size="small"
-                  onClick={runAutoVacuumFloor}
-                  aria-label="Auto tune vacuum floor"
-                  sx={{ ...compactButton, border: `1px solid ${themeColors.border}`, color: themeColors.text }}
-                >
-                  Auto Floor
-                </Button>
-              </Box>
-              {detectStatus && (
-                <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
-                  {detectStatus}
-                </Typography>
-              )}
-
-              <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
-                <Typography sx={controlLabel}>Method</Typography>
-                <Select
-                  size="small"
-                  value={detectMode}
-                  onChange={(e) => setDetectMode(e.target.value as AtomDetectMode)}
-                  aria-label="Atom detection method"
-                  MenuProps={themedMenuProps}
-                  sx={denseSelect}
-                >
-                  <MenuItem value="contrast">Contrast + DoG</MenuItem>
-                  <MenuItem value="quantile">Quantile (seed_peaks)</MenuItem>
-                </Select>
-              </Box>
-
-              <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
-                <Typography sx={controlLabel}>Polarity</Typography>
-                <Select
-                  size="small"
-                  value={detectPolarity}
-                  onChange={(e) => setDetectPolarity(e.target.value as "auto" | AtomDetectPolarity)}
-                  aria-label="Atom polarity"
-                  MenuProps={themedMenuProps}
-                  sx={denseSelect}
-                >
-                  <MenuItem value="auto">Auto ({flip ? "Dark" : "Bright"})</MenuItem>
-                  <MenuItem value="bright">Bright peaks</MenuItem>
-                  <MenuItem value="dark">Dark troughs</MenuItem>
-                </Select>
-              </Box>
-
-              <Box>
-                <Box sx={{ display: "flex", justifyContent: "space-between" }}>
-                  <Typography sx={controlLabel}>Sensitivity</Typography>
-                  <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{Math.round(detectSensitivity * 100)}%</Typography>
-                </Box>
-                <Slider
-                  size="small"
-                  value={detectSensitivity}
-                  min={0.1}
-                  max={0.95}
-                  step={0.05}
-                  sx={sliderStyles.small}
-                  onChange={(_, v) => setDetectSensitivity(v as number)}
-                  aria-label="Atom detection sensitivity"
-                />
-              </Box>
-
-              <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <Typography sx={controlLabel}>Auto NN spacing</Typography>
-                <Switch
-                  size="small"
-                  checked={detectAutoSpacing}
-                  onChange={(e) => setDetectAutoSpacing(e.target.checked)}
-                  sx={switchStyles.small}
-                  slotProps={switchInputSlot("Toggle automatic minimum spacing")}
-                />
-              </Box>
-              {!detectAutoSpacing && (
-                <Box>
-                  <Box sx={{ display: "flex", justifyContent: "space-between" }}>
-                    <Typography sx={controlLabel}>Min spacing (vx)</Typography>
-                    <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{detectMinSpacing.toFixed(1)}</Typography>
-                  </Box>
-                  <Slider
-                    size="small"
-                    value={detectMinSpacing}
-                    min={1.5}
-                    max={15}
-                    step={0.5}
-                    sx={sliderStyles.small}
-                    onChange={(_, v) => setDetectMinSpacing(v as number)}
-                    aria-label="Minimum atom spacing in voxels"
-                  />
-                </Box>
-              )}
-
-              <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <Typography sx={controlLabel}>Classify species color</Typography>
-                <Switch
-                  size="small"
-                  checked={detectClassifySpecies}
-                  onChange={(e) => setDetectClassifySpecies(e.target.checked)}
-                  sx={switchStyles.small}
-                  slotProps={switchInputSlot("Color detected atoms by intensity species")}
-                />
-              </Box>
-
-              <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <Typography sx={controlLabel}>Show 3D markers</Typography>
-                <Switch
-                  size="small"
-                  checked={Boolean(showMarkers)}
-                  onChange={(e) => setShowMarkers(e.target.checked)}
-                  sx={switchStyles.small}
-                  slotProps={switchInputSlot("Toggle 3D markers visibility")}
-                />
-              </Box>
-
-              <Box sx={{ display: "flex", gap: 0.5, pt: 0.25 }}>
-                <Button
-                  size="small"
-                  disabled={autoCount === 0}
-                  onClick={handleClearAutoMarkers}
-                  aria-label="Clear auto detected atoms"
-                  sx={{ ...compactButton, flex: 1, border: `1px solid ${themeColors.border}`, color: themeColors.text }}
-                >
-                  Clear Auto
-                </Button>
-                <Button
-                  size="small"
-                  disabled={totalMarkersCount === 0}
-                  onClick={handleExportCsvMarkers}
-                  aria-label="Export 3D atom coordinates CSV"
-                  sx={{ ...compactButton, flex: 1, border: `1px solid ${themeColors.border}`, color: themeColors.text }}
-                >
-                  CSV
-                </Button>
-              </Box>
-            </Box>
-          </Popover>
 
           <Button
             size="small"
@@ -1871,7 +1961,7 @@ function Show3DVolume() {
                     maxWidth: "100%",
                     aspectRatio: "1 / 1",
                     border: `1px solid ${multiPanel && isActive ? themeColors.accent : themeColors.border}`,
-                    bgcolor: themeColors.bg,
+                    bgcolor: VIEWPORT_BG_CSS,
                     position: "relative",
                     overflow: "hidden",
                     boxSizing: "border-box",
@@ -1891,7 +1981,6 @@ function Show3DVolume() {
                         scheduleRender(false);
                       }
                     }}
-                    onWheel={handleWheel}
                     onDoubleClick={handleResetView}
                     onContextMenu={(e) => e.preventDefault()}
                     aria-label={pTitle ? `${pTitle} 3D WebGPU volume canvas` : "3D WebGPU volume canvas"}
@@ -1915,9 +2004,9 @@ function Show3DVolume() {
                         right: 4,
                         minWidth: 0,
                         px: 0.75,
-                        bgcolor: themeInfo.theme === "dark" ? "rgba(30,30,30,0.8)" : "rgba(255,255,255,0.75)",
-                        color: themeColors.text,
-                        "&:hover": { bgcolor: themeInfo.theme === "dark" ? "rgba(45,45,45,0.95)" : "rgba(255,255,255,0.92)" },
+                        bgcolor: "rgba(18, 20, 26, 0.78)",
+                        color: "#e6edf3",
+                        "&:hover": { bgcolor: "rgba(30, 34, 42, 0.94)" },
                       }}
                       onClick={(event) => {
                         event.stopPropagation();
@@ -1955,6 +2044,69 @@ function Show3DVolume() {
               </Box>
             );
           })}
+          {diffActive && (
+            <Box data-panel-diff="true" sx={{ display: "flex", flexDirection: "column", maxWidth: "100%" }}>
+              <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 1, mb: "2px", maxWidth: effectivePanelW }}>
+                <Typography sx={{ fontSize: 11, fontWeight: "bold", color: themeColors.accent, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                  {resolvedDiffMode === "signed" ? `Diff (${diffLabelB} − ${diffLabelA})` : `|${diffLabelB} − ${diffLabelA}|`}
+                </Typography>
+                {diffResult && (
+                  <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted, whiteSpace: "nowrap", flexShrink: 0 }}>
+                    RMSE {formatNumber(diffResult.rmse, 3)} · r={diffResult.pearsonR.toFixed(3)}
+                  </Typography>
+                )}
+              </Box>
+              <Box
+                sx={{
+                  width: effectivePanelW,
+                  maxWidth: "100%",
+                  aspectRatio: "1 / 1",
+                  border: `1px solid ${themeColors.border}`,
+                  bgcolor: VIEWPORT_BG_CSS,
+                  position: "relative",
+                  overflow: "hidden",
+                  boxSizing: "border-box",
+                }}
+              >
+                <canvas
+                  ref={(el) => { diffCanvasRef.current = el; }}
+                  onPointerDown={(e) => handlePointerDown(-1, e)}
+                  onDoubleClick={handleResetView}
+                  onContextMenu={(e) => e.preventDefault()}
+                  aria-label="3D WebGPU diff volume canvas"
+                  style={{ width: "100%", height: "100%", cursor: "grab", touchAction: "none" }}
+                />
+                <canvas
+                  ref={(el) => { diffOverlayRef.current = el; }}
+                  style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
+                />
+                {cameraChanged && (
+                  <Button
+                    size="small"
+                    sx={{
+                      ...compactButton,
+                      position: "absolute",
+                      top: 4,
+                      right: 4,
+                      minWidth: 0,
+                      px: 0.75,
+                      bgcolor: "rgba(18, 20, 26, 0.78)",
+                      color: "#e6edf3",
+                      "&:hover": { bgcolor: "rgba(30, 34, 42, 0.94)" },
+                    }}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      handleResetView();
+                    }}
+                    aria-label="Reset camera view"
+                  >
+                    Reset View
+                  </Button>
+                )}
+                <Box onPointerDown={handleVolumeResizeStart} sx={resizeHandleSx} />
+              </Box>
+            </Box>
+          )}
         </Box>
       ) : (
         <Box sx={{ p: 2, border: `1px solid ${themeColors.border}`, color: themeColors.textMuted, fontSize: 12 }}>
@@ -2115,6 +2267,20 @@ function Show3DVolume() {
                   />
                 </Box>
               )}
+              {canDiff && (
+                <Box sx={controlPair}>
+                  <Typography sx={{ ...controlLabel, cursor: "pointer" }} onClick={() => setShowDiff(!showDiff)}>
+                    Diff
+                  </Typography>
+                  <Switch
+                    size="small"
+                    checked={Boolean(showDiff)}
+                    onChange={(e) => setShowDiff(e.target.checked)}
+                    sx={switchStyles.small}
+                    slotProps={switchInputSlot("Toggle 3D diff panel")}
+                  />
+                </Box>
+              )}
             </Box>
 
             {/* Row 2: Z stretch, Flip, Log, Auto, Clip */}
@@ -2191,6 +2357,193 @@ function Show3DVolume() {
               >
                 Clip
               </Button>
+              <Button
+                size="small"
+                onClick={(e) => setAtomsAnchor(e.currentTarget)}
+                aria-label="Atom detection and markers menu"
+                aria-haspopup="dialog"
+                sx={{
+                  ...compactButton,
+                  color: totalMarkersCount > 0 && showMarkers ? themeColors.accent : themeColors.textMuted,
+                }}
+              >
+                {autoCount > 0 ? `Atoms (${autoCount})` : totalMarkersCount > 0 ? `Markers (${totalMarkersCount})` : "Atoms"}
+              </Button>
+              <Popover
+                open={Boolean(atomsAnchor)}
+                anchorEl={atomsAnchor}
+                onClose={() => setAtomsAnchor(null)}
+                anchorOrigin={{ vertical: "top", horizontal: "left" }}
+                transformOrigin={{ vertical: "bottom", horizontal: "left" }}
+                slotProps={{
+                  paper: {
+                    sx: {
+                      borderRadius: 0,
+                      p: 1.25,
+                      width: 260,
+                      maxWidth: "92vw",
+                      bgcolor: themeColors.controlBg,
+                      color: themeColors.text,
+                      border: `1px solid ${themeColors.border}`,
+                    },
+                  },
+                }}
+              >
+                <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
+                  <Typography sx={{ fontSize: 10.5, fontWeight: "bold", color: themeColors.accent }}>
+                    3D Atom & Peak Detection
+                  </Typography>
+                  <Box sx={{ display: "flex", gap: 0.5 }}>
+                    <Button
+                      size="small"
+                      onClick={runAutoAtomDetect}
+                      aria-label="Run auto atom detection"
+                      sx={{
+                        ...compactButton,
+                        flex: 1,
+                        bgcolor: themeColors.accent,
+                        color: themeInfo.theme === "dark" ? "#000" : "#fff",
+                        "&:hover": { bgcolor: themeColors.accent },
+                      }}
+                    >
+                      Auto Detect Atoms
+                    </Button>
+                    <Button
+                      size="small"
+                      onClick={runAutoVacuumFloor}
+                      aria-label="Auto tune vacuum floor"
+                      sx={{ ...compactButton, border: `1px solid ${themeColors.border}`, color: themeColors.text }}
+                    >
+                      Auto Floor
+                    </Button>
+                  </Box>
+                  {detectStatus && (
+                    <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
+                      {detectStatus}
+                    </Typography>
+                  )}
+
+                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+                    <Typography sx={controlLabel}>Method</Typography>
+                    <Select
+                      size="small"
+                      value={detectMode}
+                      onChange={(e) => setDetectMode(e.target.value as AtomDetectMode)}
+                      aria-label="Atom detection method"
+                      MenuProps={themedMenuProps}
+                      sx={denseSelect}
+                    >
+                      <MenuItem value="contrast">Contrast + DoG</MenuItem>
+                      <MenuItem value="quantile">Quantile (seed_peaks)</MenuItem>
+                    </Select>
+                  </Box>
+
+                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+                    <Typography sx={controlLabel}>Polarity</Typography>
+                    <Select
+                      size="small"
+                      value={detectPolarity}
+                      onChange={(e) => setDetectPolarity(e.target.value as "auto" | AtomDetectPolarity)}
+                      aria-label="Atom polarity"
+                      MenuProps={themedMenuProps}
+                      sx={denseSelect}
+                    >
+                      <MenuItem value="auto">Auto ({flip ? "Dark" : "Bright"})</MenuItem>
+                      <MenuItem value="bright">Bright peaks</MenuItem>
+                      <MenuItem value="dark">Dark troughs</MenuItem>
+                    </Select>
+                  </Box>
+
+                  <Box>
+                    <Box sx={{ display: "flex", justifyContent: "space-between" }}>
+                      <Typography sx={controlLabel}>Sensitivity</Typography>
+                      <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{Math.round(detectSensitivity * 100)}%</Typography>
+                    </Box>
+                    <Slider
+                      size="small"
+                      value={detectSensitivity}
+                      min={0.1}
+                      max={0.95}
+                      step={0.05}
+                      sx={sliderStyles.small}
+                      onChange={(_, v) => setDetectSensitivity(v as number)}
+                      aria-label="Atom detection sensitivity"
+                    />
+                  </Box>
+
+                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <Typography sx={controlLabel}>Auto NN spacing</Typography>
+                    <Switch
+                      size="small"
+                      checked={detectAutoSpacing}
+                      onChange={(e) => setDetectAutoSpacing(e.target.checked)}
+                      sx={switchStyles.small}
+                      slotProps={switchInputSlot("Toggle automatic minimum spacing")}
+                    />
+                  </Box>
+                  {!detectAutoSpacing && (
+                    <Box>
+                      <Box sx={{ display: "flex", justifyContent: "space-between" }}>
+                        <Typography sx={controlLabel}>Min spacing (vx)</Typography>
+                        <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{detectMinSpacing.toFixed(1)}</Typography>
+                      </Box>
+                      <Slider
+                        size="small"
+                        value={detectMinSpacing}
+                        min={1.5}
+                        max={15}
+                        step={0.5}
+                        sx={sliderStyles.small}
+                        onChange={(_, v) => setDetectMinSpacing(v as number)}
+                        aria-label="Minimum atom spacing in voxels"
+                      />
+                    </Box>
+                  )}
+
+                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <Typography sx={controlLabel}>Classify species color</Typography>
+                    <Switch
+                      size="small"
+                      checked={detectClassifySpecies}
+                      onChange={(e) => setDetectClassifySpecies(e.target.checked)}
+                      sx={switchStyles.small}
+                      slotProps={switchInputSlot("Color detected atoms by intensity species")}
+                    />
+                  </Box>
+
+                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <Typography sx={controlLabel}>Show 3D markers</Typography>
+                    <Switch
+                      size="small"
+                      checked={Boolean(showMarkers)}
+                      onChange={(e) => setShowMarkers(e.target.checked)}
+                      sx={switchStyles.small}
+                      slotProps={switchInputSlot("Toggle 3D markers visibility")}
+                    />
+                  </Box>
+
+                  <Box sx={{ display: "flex", gap: 0.5, pt: 0.25 }}>
+                    <Button
+                      size="small"
+                      disabled={autoCount === 0}
+                      onClick={handleClearAutoMarkers}
+                      aria-label="Clear auto detected atoms"
+                      sx={{ ...compactButton, flex: 1, border: `1px solid ${themeColors.border}`, color: themeColors.text }}
+                    >
+                      Clear Auto
+                    </Button>
+                    <Button
+                      size="small"
+                      disabled={totalMarkersCount === 0}
+                      onClick={handleExportCsvMarkers}
+                      aria-label="Export 3D atom coordinates CSV"
+                      sx={{ ...compactButton, flex: 1, border: `1px solid ${themeColors.border}`, color: themeColors.text }}
+                    >
+                      CSV
+                    </Button>
+                  </Box>
+                </Box>
+              </Popover>
             </Box>
           </Box>
 
@@ -2225,6 +2578,87 @@ function Show3DVolume() {
               scheduleRender(false);
             }}
           />
+        </Box>
+      )}
+
+      {/* Diff strip — shown only when 3D Diff is enabled */}
+      {controlsVisible && diffActive && diffResult && (
+        <Box sx={{ ...panelControlRow, mt: `${SPACING.XS}px`, flexWrap: "wrap", maxWidth: "100%" }}>
+          <Box sx={controlPair}>
+            <Typography sx={controlLabel}>Diff</Typography>
+            <ToggleButtonGroup
+              size="small"
+              exclusive
+              value={resolvedDiffMode}
+              onChange={(_, next) => { if (next) setDiffMode(next as VolumeDiffMode); }}
+              aria-label="3D diff mode"
+              sx={{ height: 18, "& .MuiToggleButtonGroup-grouped": { m: 0 } }}
+            >
+              <ToggleButton value="signed" aria-label="Signed difference B minus A" sx={planeToggleButtonSx}>
+                Signed
+              </ToggleButton>
+              <ToggleButton value="abs" aria-label="Absolute difference magnitude" sx={planeToggleButtonSx}>
+                |B−A|
+              </ToggleButton>
+            </ToggleButtonGroup>
+          </Box>
+          {resolvedDiffMode === "signed" && (
+            <Box sx={controlPair}>
+              <Typography sx={controlLabel}>Diff cmap</Typography>
+              <Select
+                size="small"
+                value={effectiveDiffCmap}
+                onChange={(e) => setDiffCmap(e.target.value)}
+                MenuProps={themedMenuProps}
+                sx={{ ...denseSelect, minWidth: 74 }}
+                inputProps={{ "aria-label": "Diff colormap" }}
+              >
+                {DIFF_COLORMAPS.map((name) => (
+                  <MenuItem key={name} value={name}>{name}</MenuItem>
+                ))}
+                {!DIFF_COLORMAPS.includes(effectiveDiffCmap as typeof DIFF_COLORMAPS[number]) && (
+                  <MenuItem value={effectiveDiffCmap}>{effectiveDiffCmap}</MenuItem>
+                )}
+              </Select>
+            </Box>
+          )}
+          {visiblePanelIndices.length > 2 && (
+            <>
+              <Box sx={controlPair}>
+                <Typography sx={controlLabel}>A</Typography>
+                <Select
+                  size="small"
+                  value={diffIdxA}
+                  onChange={(e) => setDiffPanels([Number(e.target.value), diffIdxB])}
+                  MenuProps={themedMenuProps}
+                  sx={{ ...denseSelect, minWidth: 70 }}
+                  inputProps={{ "aria-label": "Diff reference panel A" }}
+                >
+                  {visiblePanelIndices.map((idx) => (
+                    <MenuItem key={idx} value={idx}>{panelTitles?.[idx] || `Panel ${idx + 1}`}</MenuItem>
+                  ))}
+                </Select>
+              </Box>
+              <Box sx={controlPair}>
+                <Typography sx={controlLabel}>B</Typography>
+                <Select
+                  size="small"
+                  value={diffIdxB}
+                  onChange={(e) => setDiffPanels([diffIdxA, Number(e.target.value)])}
+                  MenuProps={themedMenuProps}
+                  sx={{ ...denseSelect, minWidth: 70 }}
+                  inputProps={{ "aria-label": "Diff comparison panel B" }}
+                >
+                  {visiblePanelIndices.map((idx) => (
+                    <MenuItem key={idx} value={idx}>{panelTitles?.[idx] || `Panel ${idx + 1}`}</MenuItem>
+                  ))}
+                </Select>
+              </Box>
+            </>
+          )}
+          <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
+            RMSE {formatNumber(diffResult.rmse, 4)} · MAE {formatNumber(diffResult.mae, 4)} · r={diffResult.pearsonR.toFixed(4)}
+          </Typography>
         </Box>
       )}
 

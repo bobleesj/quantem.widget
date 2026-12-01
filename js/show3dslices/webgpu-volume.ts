@@ -38,6 +38,12 @@ export interface VolumeRenderParams {
   isoLevel?: number;       // 0..1 threshold for shaded isosurface mode
   clipMin?: [number, number, number]; // [slice, row, col] normalized 0..1
   clipMax?: [number, number, number]; // [slice, row, col] normalized 0..1
+  signedDiff?: boolean;  // true when texture stores signed symmetric diff centered at 128/255
+}
+
+export interface VolumeUploadOptions {
+  /** When provided (> 0), encode symmetrically over [-symmetricMaxAbs, +symmetricMaxAbs] with 0 at texel 128. */
+  symmetricMaxAbs?: number;
 }
 
 export interface RenderOptions {
@@ -349,6 +355,10 @@ struct Uniforms {
   clipMaxX: f32,
   clipMaxY: f32,
   clipMaxZ: f32,
+  signedDiff: u32,
+  _pad5: u32,
+  _pad6: u32,
+  _pad7: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -482,6 +492,27 @@ fn evalIntensity(texCoord: vec3<f32>) -> f32 {
   return clamp(applyWindow(sampleVolume(texCoord)) * u.brightness, 0.0, 1.0);
 }
 
+fn evalSignedDiff(texCoord: vec3<f32>) -> f32 {
+  let zeroLevel = 128.0 / 255.0;
+  let invHalfSpan = 255.0 / 127.0;
+  var s = clamp((sampleVolume(texCoord) - zeroLevel) * invHalfSpan, -1.0, 1.0);
+  if (u.logScale == 1u && u.dataMax > 0.0) {
+    let denom = max(1e-6, signedLog1p(u.dataMax));
+    s = clamp(signedLog1p(s * u.dataMax) / denom, -1.0, 1.0);
+  }
+  if (u.flip == 1u) {
+    s = -s;
+  }
+  return clamp(s * u.brightness, -1.0, 1.0);
+}
+
+fn evalIsoScalar(texCoord: vec3<f32>) -> f32 {
+  if (u.signedDiff == 1u) {
+    return abs(evalSignedDiff(texCoord));
+  }
+  return evalIntensity(texCoord);
+}
+
 fn transferOpacity(rawIntensity: f32) -> f32 {
   if (rawIntensity <= u.thresholdFloor) {
     return 0.0;
@@ -544,6 +575,29 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 
   // Mode 1: Maximum Intensity Projection (MIP)
   if (u.renderMode == 1u) {
+    if (u.signedDiff == 1u) {
+      var bestSigned: f32 = 0.0;
+      var bestMag: f32 = 0.0;
+      for (var i: u32 = 0u; i < 512u; i = i + 1u) {
+        if (i >= u.numSteps) { break; }
+        let t = tStart + (f32(i) + 0.5) * stepSize;
+        let pos = rayOrigin + t * rayDir;
+        let texCoord = worldToTex(pos, bmin, bmax);
+        let s = evalSignedDiff(texCoord);
+        let m = abs(s);
+        if (m > bestMag) {
+          bestMag = m;
+          bestSigned = s;
+        }
+      }
+      let mipAlpha = clamp(transferOpacity(bestMag) * min(1.0, u.opacity * 1.6), 0.0, 1.0);
+      if (mipAlpha <= 1e-4) {
+        return u.bgColor;
+      }
+      let lutPos = clamp(bestSigned * 0.5 + 0.5, 0.0, 1.0);
+      let mipColor = textureSampleLevel(colormap, colormapSampler, vec2<f32>(lutPos, 0.5), 0.0).rgb;
+      return vec4<f32>(mix(u.bgColor.rgb, mipColor, mipAlpha), 1.0);
+    }
     var maxI: f32 = 0.0;
     for (var i: u32 = 0u; i < 512u; i = i + 1u) {
       if (i >= u.numSteps) { break; }
@@ -573,7 +627,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
       let t = tStart + (f32(i) + 0.5) * stepSize;
       let pos = rayOrigin + t * rayDir;
       let texCoord = worldToTex(pos, bmin, bmax);
-      let val = evalIntensity(texCoord);
+      let val = evalIsoScalar(texCoord);
       if (val >= isoThresh) {
         if (i == 0u) {
           hitT = t;
@@ -586,7 +640,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             let mid = 0.5 * (lo + hi);
             let mPos = rayOrigin + mid * rayDir;
             let mTex = worldToTex(mPos, bmin, bmax);
-            if (evalIntensity(mTex) >= isoThresh) {
+            if (evalIsoScalar(mTex) >= isoThresh) {
               hi = mid;
             } else {
               lo = mid;
@@ -594,7 +648,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
           }
           hitT = 0.5 * (lo + hi);
           let fPos = rayOrigin + hitT * rayDir;
-          hitVal = evalIntensity(worldToTex(fPos, bmin, bmax));
+          hitVal = evalIsoScalar(worldToTex(fPos, bmin, bmax));
         }
         break;
       }
@@ -605,19 +659,20 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     }
     let hitPos = rayOrigin + hitT * rayDir;
     let hitTex = worldToTex(hitPos, bmin, bmax);
+    let dims = vec3<f32>(textureDimensions(volume));
+    let texStep = 1.0 / max(dims, vec3<f32>(2.0));
     var normal: vec3<f32>;
     if (hitBoundary) {
       normal = clipFaceNormal(rayOrigin + tStart * rayDir, clipBmin, clipBmax);
     } else {
-      let dims = vec3<f32>(textureDimensions(volume));
-      let texStep = 1.0 / max(dims, vec3<f32>(2.0));
+      let gradStep = texStep * 1.5;
       let aspectSafe = max(u.aspectRatio, vec3<f32>(1e-4));
-      let gx = (evalIntensity(clamp(hitTex + vec3<f32>(texStep.x, 0.0, 0.0), cmin, cmax))
-              - evalIntensity(clamp(hitTex - vec3<f32>(texStep.x, 0.0, 0.0), cmin, cmax))) / aspectSafe.x;
-      let gy = (evalIntensity(clamp(hitTex + vec3<f32>(0.0, texStep.y, 0.0), cmin, cmax))
-              - evalIntensity(clamp(hitTex - vec3<f32>(0.0, texStep.y, 0.0), cmin, cmax))) / aspectSafe.y;
-      let gz = (evalIntensity(clamp(hitTex + vec3<f32>(0.0, 0.0, texStep.z), cmin, cmax))
-              - evalIntensity(clamp(hitTex - vec3<f32>(0.0, 0.0, texStep.z), cmin, cmax))) / aspectSafe.z;
+      let gx = (evalIsoScalar(clamp(hitTex + vec3<f32>(gradStep.x, 0.0, 0.0), cmin, cmax))
+              - evalIsoScalar(clamp(hitTex - vec3<f32>(gradStep.x, 0.0, 0.0), cmin, cmax))) / aspectSafe.x;
+      let gy = (evalIsoScalar(clamp(hitTex + vec3<f32>(0.0, gradStep.y, 0.0), cmin, cmax))
+              - evalIsoScalar(clamp(hitTex - vec3<f32>(0.0, gradStep.y, 0.0), cmin, cmax))) / aspectSafe.y;
+      let gz = (evalIsoScalar(clamp(hitTex + vec3<f32>(0.0, 0.0, gradStep.z), cmin, cmax))
+              - evalIsoScalar(clamp(hitTex - vec3<f32>(0.0, 0.0, gradStep.z), cmin, cmax))) / aspectSafe.z;
       let grad = vec3<f32>(gx, gy, gz);
       let gLen = length(grad);
       if (gLen > 1e-6) {
@@ -630,16 +685,56 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     if (dot(normal, viewDir) < 0.0) {
       normal = -normal;
     }
-    let keyDir = normalize(viewDir + vec3<f32>(0.35, 0.55, 0.25));
-    let fillDir = normalize(vec3<f32>(-0.5, -0.3, 0.6));
+
+    // Subsurface core modulation so atomic cores read richer than a constant iso-shell
+    let innerTex = clamp(hitTex - normal * texStep * 2.2, cmin, cmax);
+    var hitColorPos: f32;
+    if (u.signedDiff == 1u) {
+      let sHit = evalSignedDiff(hitTex);
+      let sInner = evalSignedDiff(innerTex);
+      let takeInner = abs(sInner) > abs(sHit) && (sInner * sHit >= 0.0);
+      let sColor = select(sHit, sInner, takeInner);
+      hitColorPos = clamp(sColor * 0.5 + 0.5, 0.0, 1.0);
+    } else {
+      let coreVal = max(hitVal, evalIsoScalar(innerTex));
+      hitColorPos = clamp(mix(hitVal, coreVal, 0.78), 0.0, 1.0);
+    }
+    let baseColor = textureSampleLevel(colormap, colormapSampler, vec2<f32>(hitColorPos, 0.5), 0.0).rgb;
+
+    // 3-tap volumetric ambient occlusion along outward normal
+    let aoThresh = isoThresh * 0.65;
+    let aoSpan = max(0.15, 1.0 - aoThresh);
+    var occ: f32 = 0.0;
+    let sAo1 = evalIsoScalar(clamp(hitTex + normal * texStep * 2.0, cmin, cmax));
+    let sAo2 = evalIsoScalar(clamp(hitTex + normal * texStep * 4.5, cmin, cmax));
+    let sAo3 = evalIsoScalar(clamp(hitTex + normal * texStep * 8.0, cmin, cmax));
+    occ = occ + clamp((sAo1 - aoThresh) / aoSpan, 0.0, 1.0) * 0.50;
+    occ = occ + clamp((sAo2 - aoThresh) / aoSpan, 0.0, 1.0) * 0.32;
+    occ = occ + clamp((sAo3 - aoThresh) / aoSpan, 0.0, 1.0) * 0.18;
+    let ao = clamp(1.0 - occ * 0.66, 0.34, 1.0);
+
+    // Camera-anchored 3-point studio lighting + Fresnel rim + subtle depth cue
+    let refUp = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(viewDir.y) > 0.98);
+    let camRight = normalize(cross(viewDir, refUp));
+    let camUp = cross(camRight, viewDir);
+    let keyDir = normalize(viewDir * 0.68 + camRight * 0.48 + camUp * 0.55);
+    let fillDir = normalize(viewDir * 0.35 - camRight * 0.72 - camUp * 0.35);
     let diffKey = max(dot(normal, keyDir), 0.0);
     let diffFill = max(dot(normal, fillDir), 0.0);
     let halfVec = normalize(keyDir + viewDir);
-    let spec = pow(max(dot(normal, halfVec), 0.0), 28.0);
-    let baseColor = textureSampleLevel(colormap, colormapSampler, vec2<f32>(hitVal, 0.5), 0.0).rgb;
-    let litColor = clamp(baseColor * (0.28 + 0.68 * diffKey + 0.18 * diffFill) + vec3<f32>(0.22 * spec), vec3<f32>(0.0), vec3<f32>(1.0));
-    let isoAlpha = clamp(max(u.opacity * 1.15, 0.2), 0.0, 1.0);
-    return vec4<f32>(mix(u.bgColor.rgb, litColor, isoAlpha), 1.0);
+    let spec = pow(max(dot(normal, halfVec), 0.0), 40.0);
+    let rim = pow(1.0 - max(dot(normal, viewDir), 0.0), 2.8);
+    let litColor = clamp(
+      baseColor * (0.24 * ao + 0.74 * diffKey * ao + 0.22 * diffFill * ao)
+      + vec3<f32>(0.36 * spec * ao)
+      + mix(baseColor, vec3<f32>(1.0), 0.55) * (0.24 * rim * ao),
+      vec3<f32>(0.0),
+      vec3<f32>(1.0),
+    );
+    let depthT = clamp((hitT - tStart) / max(1e-4, tFar - tStart), 0.0, 1.0);
+    let shaded = mix(litColor, u.bgColor.rgb, depthT * 0.14);
+    let isoAlpha = clamp(u.opacity * 1.3, 0.0, 1.0);
+    return vec4<f32>(mix(u.bgColor.rgb, shaded, isoAlpha), 1.0);
   }
 
   // Compute slice plane intersections (bit0=XY, bit1=oblique vertical)
@@ -690,11 +785,18 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
       tSliceOblique = -1.0;
     }
 
-    // Sample volume, remap from [vmin, vmax] to [0, 1]
-    var intensity = evalIntensity(texCoord);
-
-    // Colormap lookup
-    let color = textureSampleLevel(colormap, colormapSampler, vec2<f32>(intensity, 0.5), 0.0).rgb;
+    // Sample volume, remap from [vmin, vmax] to [0, 1] (or symmetric signed diff)
+    var intensity: f32 = 0.0;
+    var color: vec3<f32>;
+    if (u.signedDiff == 1u) {
+      let s = evalSignedDiff(texCoord);
+      intensity = abs(s);
+      let lutPos = clamp(s * 0.5 + 0.5, 0.0, 1.0);
+      color = textureSampleLevel(colormap, colormapSampler, vec2<f32>(lutPos, 0.5), 0.0).rgb;
+    } else {
+      intensity = evalIntensity(texCoord);
+      color = textureSampleLevel(colormap, colormapSampler, vec2<f32>(intensity, 0.5), 0.0).rgb;
+    }
 
     // Transfer function: threshold floor + gamma shaping
     if (u.thresholdFloor > 0.0 || abs(u.gamma - 1.0) >= 1e-4) {
@@ -758,9 +860,11 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 // 228     clipMaxX           f32                 4
 // 232     clipMaxY           f32                 4
 // 236     clipMaxZ           f32                 4
-// total: 240 bytes (multiple of 16)
+// 240     signedDiff         u32                 4
+// 244     _pad5.._pad7       3 x u32            12
+// total: 256 bytes (multiple of 16)
 
-const UNIFORM_BUFFER_SIZE = 240;
+const UNIFORM_BUFFER_SIZE = 256;
 
 // ============================================================================
 // VolumeRenderer class
@@ -916,7 +1020,13 @@ export class VolumeRenderer {
     });
   }
 
-  uploadVolume(data: VolumeArray, numCols: number, numRows: number, numSlices: number): void {
+  uploadVolume(
+    data: VolumeArray,
+    numCols: number,
+    numRows: number,
+    numSlices: number,
+    options?: VolumeUploadOptions,
+  ): void {
     if (this.deviceLost || this.disposed) return;
     if (numCols <= 0 || numRows <= 0 || numSlices <= 0) return;
 
@@ -937,18 +1047,32 @@ export class VolumeRenderer {
       );
     }
 
+    const symmetricMode = options?.symmetricMaxAbs !== undefined && Number.isFinite(options.symmetricMaxAbs);
+    const symmetricMaxAbs = symmetricMode ? Math.max(0, options!.symmetricMaxAbs!) : 0;
+
     // The 3D view samples 8-bit levels over the volume's range: r8unorm always supports linear filtering.
     let min = Infinity, max = -Infinity;
-    for (let i = 0; i < data.length; i++) {
-      const value = data[i];
-      if (!Number.isFinite(value)) continue;
-      if (value < min) min = value;
-      if (value > max) max = value;
+    if (!symmetricMode) {
+      for (let i = 0; i < data.length; i++) {
+        const value = data[i];
+        if (!Number.isFinite(value)) continue;
+        if (value < min) min = value;
+        if (value > max) max = value;
+      }
     }
-    const flat = !Number.isFinite(min) || !Number.isFinite(max) || min === max;
-    const invRange = flat ? 0 : 255 / (max - min);
-    this.volumeMin = Number.isFinite(min) ? min : 0;
-    this.volumeMax = flat ? this.volumeMin : max;
+    const flat = symmetricMode
+      ? symmetricMaxAbs <= 0
+      : !Number.isFinite(min) || !Number.isFinite(max) || min === max;
+    const invRange = symmetricMode
+      ? (flat ? 0 : 127 / symmetricMaxAbs)
+      : (flat ? 0 : 255 / (max - min));
+    if (symmetricMode) {
+      this.volumeMin = flat ? 0 : -symmetricMaxAbs;
+      this.volumeMax = flat ? 0 : symmetricMaxAbs;
+    } else {
+      this.volumeMin = Number.isFinite(min) ? min : 0;
+      this.volumeMax = flat ? this.volumeMin : max;
+    }
 
     // Compute aspect ratio (longest axis = 1.0)
     const maxDim = Math.max(numCols, numRows, numSlices);
@@ -973,6 +1097,28 @@ export class VolumeRenderer {
       const count = layers * sliceCount;
       if (flat) {
         chunk.fill(128, 0, count);
+      } else if (symmetricMode) {
+        if (!strided) {
+          const offset = slice * sliceCount;
+          for (let i = 0; i < count; i++) {
+            const raw = data[offset + i];
+            const value = Number.isFinite(raw) ? raw : 0;
+            chunk[i] = Math.max(1, Math.min(255, Math.round(128 + value * invRange)));
+          }
+        } else {
+          let dst = 0;
+          for (let s = 0; s < layers; s++) {
+            const srcSliceBase = (slice + s) * strideS * numRows;
+            for (let r = 0; r < texRows; r++) {
+              const srcRowBase = (srcSliceBase + r * strideR) * numCols;
+              for (let c = 0; c < texCols; c++) {
+                const raw = data[srcRowBase + c * strideC];
+                const value = Number.isFinite(raw) ? raw : 0;
+                chunk[dst++] = Math.max(1, Math.min(255, Math.round(128 + value * invRange)));
+              }
+            }
+          }
+        }
       } else if (!strided) {
         const offset = slice * sliceCount;
         for (let i = 0; i < count; i++) {
@@ -1172,6 +1318,10 @@ export class VolumeRenderer {
     f32[57] = Math.max(f32[54], Math.min(1, clipMax[2]));
     f32[58] = Math.max(f32[55], Math.min(1, clipMax[1]));
     f32[59] = Math.max(f32[56], Math.min(1, clipMax[0]));
+    u32[60] = params.signedDiff ? 1 : 0;
+    u32[61] = 0;
+    u32[62] = 0;
+    u32[63] = 0;
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, uniformData);
   }

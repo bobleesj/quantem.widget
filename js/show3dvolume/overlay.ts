@@ -290,18 +290,19 @@ export function drawVolumeOverlay(
   for (const pm of projected) {
     const hovered = opts.hoveredMarkerIndex === pm.markerIndex;
     const r = hovered ? pm.radius + 2.2 : pm.radius;
-    const fill = pm.marker.color || "#ffd166";
+    const stroke = pm.marker.color || "#ffd166";
     ctx.beginPath();
     ctx.arc(pm.x, pm.y, r, 0, Math.PI * 2);
-    ctx.fillStyle = fill;
-    ctx.globalAlpha = hovered ? 1.0 : 0.88;
+    ctx.fillStyle = stroke;
+    ctx.globalAlpha = hovered ? 0.55 : 0.32;
     ctx.fill();
-    ctx.globalAlpha = 1.0;
-    ctx.lineWidth = hovered ? 2.0 : 1.15;
-    ctx.strokeStyle = hovered ? "#ffffff" : "rgba(0, 0, 0, 0.82)";
+    ctx.globalAlpha = hovered ? 1.0 : 0.85;
+    ctx.lineWidth = hovered ? 2.0 : 1.2;
+    ctx.strokeStyle = hovered ? "#ffffff" : stroke;
     ctx.stroke();
 
     if (pm.marker.label) {
+      ctx.globalAlpha = 1.0;
       ctx.fillStyle = "rgba(0, 0, 0, 0.72)";
       ctx.fillText(pm.marker.label, pm.x + r + 4, pm.y + 1);
       ctx.fillStyle = "#ffffff";

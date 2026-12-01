@@ -2,6 +2,7 @@ import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const uniformWrites = vi.hoisted(() => [] as Uint8Array[]);
+const textureWrites = vi.hoisted(() => [] as Uint8Array[]);
 
 const gpuDeviceState = vi.hoisted(() => ({
   mockDevice: {
@@ -14,7 +15,12 @@ const gpuDeviceState = vi.hoisted(() => ({
           : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
         uniformWrites.push(Uint8Array.from(bytes));
       },
-      writeTexture: vi.fn(),
+      writeTexture: vi.fn((_dst: unknown, data: ArrayBuffer | ArrayBufferView) => {
+        const bytes = data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        textureWrites.push(Uint8Array.from(bytes));
+      }),
       submit: vi.fn(),
       onSubmittedWorkDone: vi.fn(() => Promise.resolve()),
     },
@@ -57,6 +63,7 @@ const {
   projectVolumePoint,
 } = await import("../show3dslices/webgpu-volume");
 const { detectAtoms3D, estimateAutoVacuumFloor } = await import("./atomDetect");
+const { computeVolumeDiff } = await import("./diff");
 const { default: show3dvolume } = await import("./index");
 
 function makeAtomicLatticeVolume(
@@ -129,14 +136,14 @@ class MockModel {
       vmax: null,
       image_vmin_pct: 0,
       image_vmax_pct: 100,
-      render_mode: "alpha",
-      threshold_floor: 0.08,
-      volume_opacity: 0.75,
+      render_mode: "isosurface",
+      threshold_floor: 0.12,
+      volume_opacity: 0.85,
       gamma: 1.0,
-      iso_level: 0.5,
-      orthographic: false,
-      show_colorbar: true,
-      show_axes: true,
+      iso_level: 0.35,
+      orthographic: true,
+      show_colorbar: false,
+      show_axes: false,
       show_clip_box: true,
       slice_stretch: 1.0,
       clip_z: [0, 1],
@@ -148,8 +155,12 @@ class MockModel {
       turntable: false,
       turntable_speed: 1.0,
       markers: [],
-      show_markers: true,
+      show_markers: false,
       marker_size: 4.5,
+      show_diff: false,
+      diff_mode: "signed",
+      diff_cmap: "RdBu_r",
+      diff_panels: [0, 1],
       export_enabled: false,
       export_request: "",
       export_status: "",
@@ -193,6 +204,7 @@ async function flushMicrotasks() {
 
 beforeEach(() => {
   uniformWrites.length = 0;
+  textureWrites.length = 0;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.stubGlobal("GPUBufferUsage", { UNIFORM: 1, COPY_DST: 8, COPY_SRC: 4, MAP_READ: 1 });
@@ -387,7 +399,14 @@ it("renders Show3DVolume multi-panel studio, switches render mode, detects atoms
   expect(container.textContent).toContain("Ground Truth");
   expect(container.textContent).toContain("Reconstruction");
 
-  // Switch render mode to Isosurface
+  // Switch render mode to MIP and back to Isosurface
+  const mipBtn = container.querySelector('button[aria-label="MIP render mode"]') as HTMLButtonElement;
+  expect(mipBtn).toBeTruthy();
+  await act(async () => {
+    mipBtn.click();
+  });
+  expect(model.get("render_mode")).toBe("mip");
+
   const isoBtn = container.querySelector('button[aria-label="Iso render mode"]') as HTMLButtonElement;
   expect(isoBtn).toBeTruthy();
   await act(async () => {
@@ -395,9 +414,23 @@ it("renders Show3DVolume multi-panel studio, switches render mode, detects atoms
   });
   expect(model.get("render_mode")).toBe("isosurface");
 
-  // Drag panel 0 canvas and verify view_state camera commits (shared across panels)
+  // Wheel event prevents browser scroll and changes ONLY camera distance (zoom)
   const panel0Canvas = container.querySelector('canvas[aria-label="Ground Truth 3D WebGPU volume canvas"]') as HTMLCanvasElement;
   expect(panel0Canvas).toBeTruthy();
+  const initialWheelEvt = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -120 });
+  await act(async () => {
+    panel0Canvas.dispatchEvent(initialWheelEvt);
+  });
+  expect(initialWheelEvt.defaultPrevented).toBe(true);
+  const camAfterWheel = (model.get("view_state") as { camera?: { distance?: number; yaw?: number; pitch?: number } }).camera;
+  expect(typeof camAfterWheel?.distance).toBe("number");
+  expect(camAfterWheel!.distance!).toBeLessThan(1.45);
+  const yawBeforeDrag = camAfterWheel!.yaw!;
+  const pitchBeforeDrag = camAfterWheel!.pitch!;
+  expect(yawBeforeDrag).toBeCloseTo(0.56, 4);
+  expect(pitchBeforeDrag).toBeCloseTo(0.62, 4);
+
+  // Drag panel 0 canvas and verify view_state camera commits (shared across panels)
   uniformWrites.length = 0;
   await act(async () => {
     panel0Canvas.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 100, clientY: 100, button: 0 }));
@@ -423,4 +456,125 @@ it("renders Show3DVolume multi-panel studio, switches render mode, detects atoms
   expect(markers.length).toBeGreaterThanOrEqual(4);
   expect(markers.some((m) => m.panel === 0)).toBe(true);
   expect(markers.some((m) => m.panel === 1)).toBe(true);
+});
+
+it("computes exact 3D diff statistics and symmetric signed WebGPU texel/uniform encoding", async () => {
+  const a = new Float32Array([0, 2, -2, 4]);
+  const b = new Float32Array([0, 4, -4, 0]);
+  const signed = computeVolumeDiff(a, b, "signed");
+  expect(Array.from(signed.data)).toEqual([0, 2, -2, -4]);
+  expect(signed.maxAbs).toBeCloseTo(4, 6);
+  expect(signed.mae).toBeCloseTo((0 + 2 + 2 + 4) / 4, 6);
+  expect(signed.rmse).toBeCloseTo(Math.sqrt((0 + 4 + 4 + 16) / 4), 6);
+
+  const absDiff = computeVolumeDiff(a, b, "abs");
+  expect(Array.from(absDiff.data)).toEqual([0, 2, 2, 4]);
+
+  const identical = computeVolumeDiff(a, a, "signed");
+  expect(identical.rmse).toBe(0);
+  expect(identical.pearsonR).toBeCloseTo(1, 6);
+
+  const inverted = computeVolumeDiff(a, Float32Array.from(a, (v) => -v), "signed");
+  expect(inverted.pearsonR).toBeCloseTo(-1, 6);
+
+  const withNaN = computeVolumeDiff(new Float32Array([1, Number.NaN, 3]), new Float32Array([2, 5, 1]), "signed");
+  expect(withNaN.count).toBe(2);
+  expect(withNaN.data[1]).toBe(0);
+
+  // Symmetric upload centers 0 at exact texel 128, -maxAbs at 1, +maxAbs at 255
+  expect(VOLUME_SHADER).toContain("evalSignedDiff");
+  expect(VOLUME_SHADER).toContain("u.signedDiff == 1u");
+  const canvas = Object.assign(document.createElement("canvas"), { width: 64, height: 64 });
+  const renderer = await VolumeRenderer.create(canvas);
+  textureWrites.length = 0;
+  renderer.uploadVolume(new Float32Array([0, 2, -2, -4, 4, 0, 1, -1]), 2, 2, 2, { symmetricMaxAbs: 4 });
+  expect(renderer.getVolumeRange()).toEqual([-4, 4]);
+  const uploaded = textureWrites[textureWrites.length - 1];
+  expect(uploaded[0]).toBe(128);
+  expect(uploaded[3]).toBe(1);
+  expect(uploaded[4]).toBe(255);
+
+  uniformWrites.length = 0;
+  renderer.render(
+    {
+      colIndex: 0,
+      rowIndex: 0,
+      sliceIndex: 0,
+      numCols: 2,
+      numRows: 2,
+      numSlices: 2,
+      opacity: 0.75,
+      brightness: 1.0,
+      slicePlaneMask: 0,
+      slicePlaneOpacity: 0,
+      vmin: 0,
+      vmax: 1,
+      signedDiff: true,
+    },
+    DEFAULT_CAMERA,
+    [0, 0, 0],
+    { sliceStretch: 1, orthographic: false },
+  );
+  const buf = uniformWrites[uniformWrites.length - 1];
+  const u32 = new Uint32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
+  expect(buf.byteLength).toBe(256);
+  expect(u32[60]).toBe(1);
+  renderer.dispose();
+});
+
+it("toggles 3D Diff panel in Show3DVolume, displays RMSE/r, switches Signed vs |B-A|, and orbits all panels in lockstep", async () => {
+  const sites = [
+    { slice: 4, row: 7, col: 7, amp: 1.0 },
+    { slice: 8, row: 15, col: 15, amp: 0.9 },
+  ];
+  const volA = makeAtomicLatticeVolume(12, 24, 24, sites);
+  const volB = Float32Array.from(volA, (v, i) => v * (i % 2 === 0 ? 1.15 : 0.85) + 0.02);
+  const stacked = new Float32Array(volA.length * 2);
+  stacked.set(volA, 0);
+  stacked.set(volB, volA.length);
+  const model = new MockModel({ volume_bytes: new DataView(stacked.buffer) });
+
+  act(() => {
+    cleanup = show3dvolume.render({ model, el: container } as never) as (() => void) | undefined;
+  });
+  await flushMicrotasks();
+
+  expect(container.querySelector('[data-panel-diff="true"]')).toBeNull();
+  const diffSwitch = container.querySelector('input[aria-label="Toggle 3D diff panel"]') as HTMLInputElement;
+  expect(diffSwitch).toBeTruthy();
+
+  await act(async () => {
+    diffSwitch.click();
+  });
+  await flushMicrotasks();
+
+  expect(model.get("show_diff")).toBe(true);
+  const diffPanel = container.querySelector('[data-panel-diff="true"]') as HTMLElement;
+  expect(diffPanel).toBeTruthy();
+  expect(diffPanel.textContent).toContain("Diff (Reconstruction − Ground Truth)");
+  expect(diffPanel.textContent).toContain("RMSE");
+  expect(diffPanel.textContent).toContain("r=");
+
+  // Switch between Signed and |B-A|
+  const absBtn = container.querySelector('button[aria-label="Absolute difference magnitude"]') as HTMLButtonElement;
+  expect(absBtn).toBeTruthy();
+  await act(async () => {
+    absBtn.click();
+  });
+  await flushMicrotasks();
+  expect(model.get("diff_mode")).toBe("abs");
+  expect(diffPanel.textContent).toContain("|Reconstruction − Ground Truth|");
+
+  // Drag directly on the Diff canvas -> updates shared camera without breaking active_panel
+  const diffCanvas = container.querySelector('canvas[aria-label="3D WebGPU diff volume canvas"]') as HTMLCanvasElement;
+  expect(diffCanvas).toBeTruthy();
+  const prevActive = model.get("active_panel");
+  await act(async () => {
+    diffCanvas.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 80, clientY: 80, button: 0 }));
+    window.dispatchEvent(new MouseEvent("pointermove", { clientX: 120, clientY: 96 }));
+    window.dispatchEvent(new MouseEvent("pointerup", { clientX: 120, clientY: 96 }));
+  });
+  await flushMicrotasks();
+  expect(model.get("active_panel")).toBe(prevActive);
+  expect(typeof (model.get("view_state") as { camera?: { yaw?: number } }).camera?.yaw).toBe("number");
 });

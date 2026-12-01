@@ -35,6 +35,7 @@ from quantem.widget.utils.ui import PANEL_WIDTHS, resolve_panel_width, validate_
 
 _RENDER_MODES = frozenset({"alpha", "mip", "isosurface"})
 _VIEWS = frozenset({"tilted", "top", "side"})
+_DIFF_MODES = frozenset({"signed", "abs"})
 
 
 def _normalize_clip_bounds(values: Sequence[object]) -> list[float]:
@@ -280,14 +281,14 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     image_vmin_pct = traitlets.Float(0.0).tag(sync=True)
     image_vmax_pct = traitlets.Float(100.0).tag(sync=True)
 
-    render_mode = traitlets.Unicode("alpha").tag(sync=True)
-    threshold_floor = traitlets.Float(0.08).tag(sync=True)
-    volume_opacity = traitlets.Float(0.75).tag(sync=True)
+    render_mode = traitlets.Unicode("isosurface").tag(sync=True)
+    threshold_floor = traitlets.Float(0.12).tag(sync=True)
+    volume_opacity = traitlets.Float(0.85).tag(sync=True)
     gamma = traitlets.Float(1.0).tag(sync=True)
-    iso_level = traitlets.Float(0.5).tag(sync=True)
-    orthographic = traitlets.Bool(False).tag(sync=True)
-    show_colorbar = traitlets.Bool(True).tag(sync=True)
-    show_axes = traitlets.Bool(True).tag(sync=True)
+    iso_level = traitlets.Float(0.35).tag(sync=True)
+    orthographic = traitlets.Bool(True).tag(sync=True)
+    show_colorbar = traitlets.Bool(False).tag(sync=True)
+    show_axes = traitlets.Bool(False).tag(sync=True)
     show_clip_box = traitlets.Bool(True).tag(sync=True)
     show_controls = traitlets.Bool(True).tag(sync=True)
     controls_collapsed = traitlets.Bool(False).tag(sync=True)
@@ -306,9 +307,14 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     turntable_speed = traitlets.Float(1.0).tag(sync=True)
 
     markers = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
-    show_markers = traitlets.Bool(True).tag(sync=True)
+    show_markers = traitlets.Bool(False).tag(sync=True)
     marker_size = traitlets.Float(4.5).tag(sync=True)
     dim_labels = traitlets.List(traitlets.Unicode(), default_value=["slice", "row", "col"]).tag(sync=True)
+
+    show_diff = traitlets.Bool(False).tag(sync=True)
+    diff_mode = traitlets.Unicode("signed").tag(sync=True)
+    diff_cmap = traitlets.Unicode("RdBu_r").tag(sync=True)
+    diff_panels = traitlets.List(traitlets.Int(), default_value=[0, 1]).tag(sync=True)
 
     _STATE_KEYS = (
         "title", "show_title", "page_idx", "page_labels", "active_panel", "panel_titles",
@@ -318,6 +324,7 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         "show_controls", "controls_collapsed", "clip_z", "clip_row", "clip_col",
         "voxel_size_A", "slice_stretch", "view", "size", "panel_width_px", "view_state",
         "turntable", "turntable_speed", "markers", "show_markers", "marker_size", "dim_labels",
+        "show_diff", "diff_mode", "diff_cmap", "diff_panels",
     )
 
     @traitlets.validate("cmap")
@@ -422,6 +429,35 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
             return _normalize_markers(proposal["value"])
         except (TypeError, ValueError) as exc:
             raise traitlets.TraitError(str(exc)) from exc
+
+    @traitlets.validate("diff_mode")
+    def _validate_diff_mode(self, proposal: dict) -> str:
+        value = str(proposal["value"] or "signed").strip().lower()
+        if value not in _DIFF_MODES:
+            raise traitlets.TraitError(f"diff_mode must be one of {sorted(_DIFF_MODES)}, got {proposal['value']!r}")
+        return value
+
+    @traitlets.validate("diff_cmap")
+    def _validate_diff_cmap(self, proposal: dict) -> str:
+        value = str(proposal["value"])
+        if value not in VALID_CMAPS:
+            raise traitlets.TraitError(f"Unknown diff_cmap {value!r}. Valid: {sorted(VALID_CMAPS)}")
+        return value
+
+    @traitlets.validate("diff_panels")
+    def _validate_diff_panels(self, proposal: dict) -> list[int]:
+        raw = list(proposal["value"])
+        if len(raw) != 2:
+            raise traitlets.TraitError(f"diff_panels must have 2 panel indices [a, b], got {len(raw)}")
+        out: list[int] = []
+        for idx in raw:
+            if isinstance(idx, bool):
+                raise traitlets.TraitError(f"diff_panels entries must be ints, got {idx!r}")
+            val = int(idx)
+            if val < 0:
+                raise traitlets.TraitError(f"diff_panels indices must be >= 0, got {val}")
+            out.append(val)
+        return out
 
     _validate_vmin_vmax = traitlets.validate("vmin", "vmax")(validate_display_limits)
 

@@ -31,7 +31,12 @@ def test_show3dvolume_shapes_and_units():
     assert w.voxel_size_A == [2.0, 0.5, 0.5]
     assert w.panel_width_px == 600
     assert w.slice_stretch == 1.0
-    assert w.render_mode == "alpha"
+    assert w.render_mode == "isosurface"
+    assert w.orthographic is True
+    assert w.show_colorbar is False
+    assert w.show_axes is False
+    assert w.show_markers is False
+    assert pytest.approx(w.iso_level) == 0.35
 
     panels = np.stack([single, single * 0.5], axis=0)
     w2 = Show3DVolume(panels, panel_titles=["Ref", "Recon"], size=420, view="top")
@@ -110,3 +115,36 @@ def test_show3dvolume_state_export_and_free(tmp_path: pathlib.Path):
     assert w.volume_bytes == b""
     assert w.turntable is False
     w.free()  # idempotent
+
+
+def test_show3dvolume_diff_traits_and_state_roundtrip():
+    a = np.ones((4, 8, 8), dtype=np.float32)
+    b = a * 2.0
+    w = Show3DVolume(np.stack([a, b], axis=0), panel_titles=["A", "B"])
+    assert w.show_diff is False
+    assert w.diff_mode == "signed"
+    assert w.diff_cmap == "RdBu_r"
+    assert w.diff_panels == [0, 1]
+
+    w.show_diff = True
+    w.diff_mode = "ABS"
+    assert w.diff_mode == "abs"
+    w.diff_cmap = "seismic"
+    w.diff_panels = [1, 0]
+
+    with pytest.raises(Exception):
+        w.diff_mode = "invalid_diff"
+    with pytest.raises(Exception):
+        w.diff_cmap = "not_a_colormap"
+    with pytest.raises(Exception):
+        w.diff_panels = [0]
+    with pytest.raises(Exception):
+        w.diff_panels = [-1, 1]
+
+    snap = w.state_dict()
+    w2 = Show3DVolume(np.stack([a, b * 0.5], axis=0))
+    w2.load_state_dict(snap)
+    assert w2.show_diff is True
+    assert w2.diff_mode == "abs"
+    assert w2.diff_cmap == "seismic"
+    assert w2.diff_panels == [1, 0]
