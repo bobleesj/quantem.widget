@@ -2,7 +2,29 @@
 /** WebGPU volume renderer: ray casting with slice-plane indicators. */
 
 import type { VolumeArray } from "../format";
-import { getGPUDevice, guardGPUMemory } from "../display/device";
+import { getGPUDevice, guardGPUMemory, webGPULostReason } from "../display/device";
+
+const _f32Scratch = new Float32Array(1);
+const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
+
+/** Convert a finite float32 scalar to IEEE-754 float16 (clamped to finite fp16 range). */
+export function float32ToFloat16(value: number): number {
+  if (!Number.isFinite(value) || value === 0) return 0;
+  _f32Scratch[0] = value;
+  const x = _u32Scratch[0];
+  const sign = (x >>> 16) & 0x8000;
+  const exp = (x >>> 23) & 0xff;
+  const mant = x & 0x7fffff;
+  if (exp === 0xff) return sign | 0x7c00 | (mant ? 1 : 0);
+  const halfExp = exp - 127 + 15;
+  if (halfExp >= 31) return sign | 0x7bff;
+  if (halfExp <= 0) {
+    if (halfExp < -10) return sign;
+    const m = mant | 0x800000;
+    return sign | (m >>> (14 - halfExp));
+  }
+  return sign | (halfExp << 10) | (mant >>> 13);
+}
 
 // ============================================================================
 // Types
@@ -228,32 +250,88 @@ export function computePhysicalAspect(
   return [extentX / maxDim, extentY / maxDim, extentZ / maxDim];
 }
 
+function computeRolledCameraBasis(camera: CameraState): {
+  eyeDir: [number, number, number];
+  side: [number, number, number];
+  up: [number, number, number];
+  forward: [number, number, number];
+} {
+  const cy = Math.cos(camera.yaw), sy = Math.sin(camera.yaw);
+  const cp = Math.cos(camera.pitch), sp = Math.sin(camera.pitch);
+  const dirX = cp * sy;
+  const dirY = sp;
+  const dirZ = cp * cy;
+  const fx = -dirX, fy = -dirY, fz = -dirZ;
+  let sx = fy * 0 - fz * 1, sy0 = fz * 0 - fx * 0, sz = fx * 1 - fy * 0;
+  const sLen = Math.sqrt(sx * sx + sy0 * sy0 + sz * sz) || 1;
+  sx /= sLen; sy0 /= sLen; sz /= sLen;
+  const ux = sy0 * fz - sz * fy, uy = sz * fx - sx * fz, uz = sx * fy - sy0 * fx;
+  const roll = camera.roll ?? 0;
+  const cr = Math.cos(roll), sr = Math.sin(roll);
+  // Rolled screen-space up & right around forward: s' = side*cr - u*sr, u' = u*cr + side*sr
+  return {
+    eyeDir: [dirX, dirY, dirZ],
+    forward: [fx, fy, fz],
+    side: [sx * cr - ux * sr, sy0 * cr - uy * sr, sz * cr - uz * sr],
+    up: [ux * cr + sx * sr, uy * cr + sy0 * sr, uz * cr + sz * sr],
+  };
+}
+
+/**
+ * Compute camera distance so the physical 3D bounding box fills ~`fillFraction`
+ * of the viewport in either orthographic or perspective projection.
+ */
+export function fitCameraDistance(
+  aspectRatio: readonly [number, number, number],
+  camera: Pick<CameraState, "yaw" | "pitch" | "roll">,
+  viewportAspect = 1,
+  orthographicView = true,
+  fillFraction = 0.78,
+): number {
+  const safeAspect = Number.isFinite(viewportAspect) && viewportAspect > 0 ? viewportAspect : 1;
+  const safeFill = Math.max(0.2, Math.min(0.95, fillFraction));
+  const tanHalfFov = Math.tan(Math.PI / 8); // fov = 45°
+  const hx = Math.max(1e-4, aspectRatio[0] * 0.5);
+  const hy = Math.max(1e-4, aspectRatio[1] * 0.5);
+  const hz = Math.max(1e-4, aspectRatio[2] * 0.5);
+  const { side, up, eyeDir } = computeRolledCameraBasis({ ...DEFAULT_CAMERA, ...camera });
+
+  if (orthographicView) {
+    const maxX = hx * Math.abs(side[0]) + hy * Math.abs(side[1]) + hz * Math.abs(side[2]);
+    const maxY = hx * Math.abs(up[0]) + hy * Math.abs(up[1]) + hz * Math.abs(up[2]);
+    const halfSpan = Math.max(maxY, maxX / safeAspect);
+    return Math.max(0.45, Math.min(5.0, halfSpan / (safeFill * tanHalfFov)));
+  }
+
+  let required = 0.45;
+  for (const sx of [-hx, hx]) {
+    for (const sy of [-hy, hy]) {
+      for (const sz of [-hz, hz]) {
+        const xCam = sx * side[0] + sy * side[1] + sz * side[2];
+        const yCam = sx * up[0] + sy * up[1] + sz * up[2];
+        const zTowardsCam = sx * eyeDir[0] + sy * eyeDir[1] + sz * eyeDir[2];
+        const d = zTowardsCam + Math.max(Math.abs(xCam) / (safeAspect * tanHalfFov), Math.abs(yCam) / tanHalfFov) / safeFill;
+        if (d > required) required = d;
+      }
+    }
+  }
+  return Math.max(0.45, Math.min(5.0, required));
+}
+
 /** Shared camera view-projection transform matching VolumeRenderer's WGSL camera exactly. */
 export function computeVolumeViewProj(
   camera: CameraState,
   aspect: number,
   orthographicView: boolean,
 ): { viewMatrix: Float32Array; viewProj: Float32Array; invViewProj: Float32Array; eye: [number, number, number] } {
-  const cy = Math.cos(camera.yaw), sy = Math.sin(camera.yaw);
-  const cp = Math.cos(camera.pitch), sp = Math.sin(camera.pitch);
-  const eyeX = camera.distance * cp * sy + camera.panX;
-  const eyeY = camera.distance * sp + camera.panY;
-  const eyeZ = camera.distance * cp * cy;
-
-  const targetX = camera.panX, targetY = camera.panY, targetZ = 0;
-  let fx = targetX - eyeX, fy = targetY - eyeY, fz = targetZ - eyeZ;
-  const fLen = Math.sqrt(fx * fx + fy * fy + fz * fz) || 1;
-  fx /= fLen; fy /= fLen; fz /= fLen;
-  let sideX = fy * 0 - fz * 1, sideY = fz * 0 - fx * 0, sideZ = fx * 1 - fy * 0;
-  const sLen = Math.sqrt(sideX * sideX + sideY * sideY + sideZ * sideZ) || 1;
-  sideX /= sLen; sideY /= sLen; sideZ /= sLen;
-  const ux = sideY * fz - sideZ * fy, uy = sideZ * fx - sideX * fz, uz = sideX * fy - sideY * fx;
-  const roll = camera.roll ?? 0;
-  const cr = Math.cos(roll), sr = Math.sin(roll);
-  const upX = ux * cr + sideX * sr;
-  const upY = uy * cr + sideY * sr;
-  const upZ = uz * cr + sideZ * sr;
-  const viewMatrix = lookAt(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, upX, upY, upZ);
+  const { eyeDir, side, up } = computeRolledCameraBasis(camera);
+  const targetX = camera.panX * side[0] + camera.panY * up[0];
+  const targetY = camera.panX * side[1] + camera.panY * up[1];
+  const targetZ = camera.panX * side[2] + camera.panY * up[2];
+  const eyeX = camera.distance * eyeDir[0] + targetX;
+  const eyeY = camera.distance * eyeDir[1] + targetY;
+  const eyeZ = camera.distance * eyeDir[2] + targetZ;
+  const viewMatrix = lookAt(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, up[0], up[1], up[2]);
   const fov = Math.PI / 4;
   const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
   const projMatrix = orthographicView
@@ -383,7 +461,12 @@ fn vs_main(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
 }
 
 fn intersectBox(origin: vec3<f32>, dir: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
-  let invDir = 1.0 / dir;
+  let safeDir = select(
+    dir,
+    select(vec3<f32>(-1e-8), vec3<f32>(1e-8), dir >= vec3<f32>(0.0)),
+    abs(dir) < vec3<f32>(1e-8),
+  );
+  let invDir = 1.0 / safeDir;
   let t1 = (bmin - origin) * invDir;
   let t2 = (bmax - origin) * invDir;
   let tmin = min(t1, t2);
@@ -493,12 +576,10 @@ fn evalIntensity(texCoord: vec3<f32>) -> f32 {
 }
 
 fn evalSignedDiff(texCoord: vec3<f32>) -> f32 {
-  let zeroLevel = 128.0 / 255.0;
-  let invHalfSpan = 255.0 / 127.0;
-  var s = clamp((sampleVolume(texCoord) - zeroLevel) * invHalfSpan, -1.0, 1.0);
-  if (u.logScale == 1u && u.dataMax > 0.0) {
-    let denom = max(1e-6, signedLog1p(u.dataMax));
-    s = clamp(signedLog1p(s * u.dataMax) / denom, -1.0, 1.0);
+  var s = clamp(sampleVolume(texCoord), -1.0, 1.0);
+  if (u.logScale == 1u) {
+    let k = 16.0;
+    s = clamp(signedLog1p(s * k) / log(1.0 + k), -1.0, 1.0);
   }
   if (u.flip == 1u) {
     s = -s;
@@ -539,7 +620,7 @@ fn clipFaceNormal(pos: vec3<f32>, clipBmin: vec3<f32>, clipBmax: vec3<f32>) -> v
 }
 
 @fragment
-fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+fn fs_main(@builtin(position) fragPos: vec4<f32>, @location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
   // Reconstruct ray from clip space: OpenGL convention z in [-1, 1]
   let ndc = uv * 2.0 - 1.0;
   var worldNear = u.invViewProj * vec4<f32>(ndc, -1.0, 1.0);
@@ -572,15 +653,19 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 
   let tStart = max(tNear, 0.0);
   let stepSize = (tFar - tStart) / f32(max(1u, u.numSteps));
+  // Interleaved gradient noise dithers ray entry to suppress wood-grain slicing bands
+  let jitter = fract(52.9829189 * fract(dot(fragPos.xy, vec2<f32>(0.06711056, 0.00583715))));
+  let halfDiag = max(1e-4, 0.5 * length(u.aspectRatio));
 
-  // Mode 1: Maximum Intensity Projection (MIP)
+  // Mode 1: Depth-Attenuated Maximum Intensity Projection (DMIP)
   if (u.renderMode == 1u) {
     if (u.signedDiff == 1u) {
       var bestSigned: f32 = 0.0;
       var bestMag: f32 = 0.0;
+      var bestT: f32 = tStart;
       for (var i: u32 = 0u; i < 512u; i = i + 1u) {
         if (i >= u.numSteps) { break; }
-        let t = tStart + (f32(i) + 0.5) * stepSize;
+        let t = tStart + (f32(i) + jitter) * stepSize;
         let pos = rayOrigin + t * rayDir;
         let texCoord = worldToTex(pos, bmin, bmax);
         let s = evalSignedDiff(texCoord);
@@ -588,6 +673,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         if (m > bestMag) {
           bestMag = m;
           bestSigned = s;
+          bestT = t;
         }
       }
       let mipAlpha = clamp(transferOpacity(bestMag) * min(1.0, u.opacity * 1.6), 0.0, 1.0);
@@ -595,48 +681,75 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         return u.bgColor;
       }
       let lutPos = clamp(bestSigned * 0.5 + 0.5, 0.0, 1.0);
-      let mipColor = textureSampleLevel(colormap, colormapSampler, vec2<f32>(lutPos, 0.5), 0.0).rgb;
+      var mipColor = textureSampleLevel(colormap, colormapSampler, vec2<f32>(lutPos, 0.5), 0.0).rgb;
+      let hitPos = rayOrigin + bestT * rayDir;
+      let depthT = clamp((dot(hitPos, rayDir) + halfDiag) / (2.0 * halfDiag), 0.0, 1.0);
+      mipColor = mix(mipColor, u.bgColor.rgb, depthT * 0.24);
       return vec4<f32>(mix(u.bgColor.rgb, mipColor, mipAlpha), 1.0);
     }
     var maxI: f32 = 0.0;
+    var bestT: f32 = tStart;
     for (var i: u32 = 0u; i < 512u; i = i + 1u) {
       if (i >= u.numSteps) { break; }
-      let t = tStart + (f32(i) + 0.5) * stepSize;
+      let t = tStart + (f32(i) + jitter) * stepSize;
       let pos = rayOrigin + t * rayDir;
       let texCoord = worldToTex(pos, bmin, bmax);
       let val = evalIntensity(texCoord);
-      if (val > maxI) { maxI = val; }
+      if (val > maxI) {
+        maxI = val;
+        bestT = t;
+      }
     }
     let mipAlpha = clamp(transferOpacity(maxI) * min(1.0, u.opacity * 1.6), 0.0, 1.0);
     if (mipAlpha <= 1e-4) {
       return u.bgColor;
     }
-    let mipColor = textureSampleLevel(colormap, colormapSampler, vec2<f32>(maxI, 0.5), 0.0).rgb;
+    var mipColor = textureSampleLevel(colormap, colormapSampler, vec2<f32>(maxI, 0.5), 0.0).rgb;
+    let hitPos = rayOrigin + bestT * rayDir;
+    let depthT = clamp((dot(hitPos, rayDir) + halfDiag) / (2.0 * halfDiag), 0.0, 1.0);
+    mipColor = mix(mipColor, u.bgColor.rgb, depthT * 0.24);
     return vec4<f32>(mix(u.bgColor.rgb, mipColor, mipAlpha), 1.0);
   }
 
-  // Mode 2: Gradient-shaded Isosurface with binary refinement
+  // Mode 2: Studio-lit Isosurface + Crisp 2D Cutaway Caps + World-Space Hemisphere AO
   if (u.renderMode == 2u) {
-    let isoThresh = max(u.isoLevel, u.thresholdFloor);
-    var tPrev = tStart;
+    let isoThresh = u.isoLevel;
     var hitT: f32 = -1.0;
     var hitBoundary = false;
+    var hitClipCut = false;
     var hitVal: f32 = 0.0;
-    for (var i: u32 = 0u; i < 512u; i = i + 1u) {
-      if (i >= u.numSteps) { break; }
-      let t = tStart + (f32(i) + 0.5) * stepSize;
-      let pos = rayOrigin + t * rayDir;
-      let texCoord = worldToTex(pos, bmin, bmax);
-      let val = evalIsoScalar(texCoord);
-      if (val >= isoThresh) {
-        if (i == 0u) {
-          hitT = t;
-          hitVal = val;
-          hitBoundary = true;
-        } else {
+
+    // Exact entry evaluation so clip cuts sit flush at tStart (zero half-step offset or false hits)
+    let entryPos = rayOrigin + tStart * rayDir;
+    let entryTex = worldToTex(entryPos, bmin, bmax);
+    let entryVal = evalIsoScalar(entryTex);
+    let cutEps = 1.5e-3;
+    let isClipCut =
+      (cmin.x > 1e-3 && abs(entryTex.x - cmin.x) < cutEps) ||
+      (cmax.x < 0.999 && abs(entryTex.x - cmax.x) < cutEps) ||
+      (cmin.y > 1e-3 && abs(entryTex.y - cmin.y) < cutEps) ||
+      (cmax.y < 0.999 && abs(entryTex.y - cmax.y) < cutEps) ||
+      (cmin.z > 1e-3 && abs(entryTex.z - cmin.z) < cutEps) ||
+      (cmax.z < 0.999 && abs(entryTex.z - cmax.z) < cutEps);
+
+    if (entryVal >= isoThresh || (isClipCut && entryVal >= u.thresholdFloor && u.thresholdFloor > 0.01)) {
+      hitT = tStart;
+      hitVal = entryVal;
+      hitBoundary = true;
+      hitClipCut = isClipCut;
+    } else {
+      var tPrev = tStart;
+      for (var i: u32 = 0u; i < 512u; i = i + 1u) {
+        if (i >= u.numSteps) { break; }
+        let t = tStart + (f32(i) + jitter) * stepSize;
+        if (t <= tStart) { continue; }
+        let pos = rayOrigin + t * rayDir;
+        let texCoord = worldToTex(pos, bmin, bmax);
+        let val = evalIsoScalar(texCoord);
+        if (val >= isoThresh) {
           var lo = tPrev;
           var hi = t;
-          for (var b: u32 = 0u; b < 4u; b = b + 1u) {
+          for (var b: u32 = 0u; b < 5u; b = b + 1u) {
             let mid = 0.5 * (lo + hi);
             let mPos = rayOrigin + mid * rayDir;
             let mTex = worldToTex(mPos, bmin, bmax);
@@ -649,45 +762,80 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
           hitT = 0.5 * (lo + hi);
           let fPos = rayOrigin + hitT * rayDir;
           hitVal = evalIsoScalar(worldToTex(fPos, bmin, bmax));
+          break;
         }
-        break;
+        tPrev = t;
       }
-      tPrev = t;
     }
+
     if (hitT < 0.0) {
       return u.bgColor;
     }
     let hitPos = rayOrigin + hitT * rayDir;
     let hitTex = worldToTex(hitPos, bmin, bmax);
+    let viewDir = -rayDir;
+
+    if (hitBoundary) {
+      var capColPos = hitVal;
+      if (u.signedDiff == 1u) {
+        capColPos = clamp(evalSignedDiff(hitTex) * 0.5 + 0.5, 0.0, 1.0);
+      }
+      let baseSrgb = textureSampleLevel(colormap, colormapSampler, vec2<f32>(capColPos, 0.5), 0.0).rgb;
+      let faceN = clipFaceNormal(entryPos, clipBmin, clipBmax);
+      let diffuse = 0.80 + 0.20 * max(dot(faceN, viewDir), 0.0);
+      var capColor = clamp(baseSrgb * diffuse, vec3<f32>(0.0), vec3<f32>(1.0));
+      if (hitClipCut && abs(hitVal - isoThresh) < 0.035) {
+        // Crisp contour ring where the 2D cut plane slices through the 3D iso-shell
+        capColor = mix(capColor, vec3<f32>(0.85, 0.96, 1.0), 0.35);
+      }
+      let isoAlpha = clamp(u.opacity * 1.3, 0.0, 1.0);
+      return vec4<f32>(mix(u.bgColor.rgb, capColor, isoAlpha), 1.0);
+    }
+
     let dims = vec3<f32>(textureDimensions(volume));
     let texStep = 1.0 / max(dims, vec3<f32>(2.0));
-    var normal: vec3<f32>;
-    if (hitBoundary) {
-      normal = clipFaceNormal(rayOrigin + tStart * rayDir, clipBmin, clipBmax);
+    let aspectSafe = max(u.aspectRatio, vec3<f32>(1e-4));
+    let gradStep = texStep * 0.85;
+    let invTwoH = 1.0 / (2.0 * gradStep * aspectSafe);
+
+    var grad: vec3<f32>;
+    if (u.signedDiff == 1u) {
+      // Differentiate smooth signed field * sign(center) so adjacent +/- lobes have zero cusp artifacts
+      let sCenter = select(-1.0, 1.0, evalSignedDiff(hitTex) >= 0.0);
+      let gx = (evalSignedDiff(clamp(hitTex + vec3<f32>(gradStep.x, 0.0, 0.0), cmin, cmax))
+              - evalSignedDiff(clamp(hitTex - vec3<f32>(gradStep.x, 0.0, 0.0), cmin, cmax))) * invTwoH.x * sCenter;
+      let gy = (evalSignedDiff(clamp(hitTex + vec3<f32>(0.0, gradStep.y, 0.0), cmin, cmax))
+              - evalSignedDiff(clamp(hitTex - vec3<f32>(0.0, gradStep.y, 0.0), cmin, cmax))) * invTwoH.y * sCenter;
+      let gz = (evalSignedDiff(clamp(hitTex + vec3<f32>(0.0, 0.0, gradStep.z), cmin, cmax))
+              - evalSignedDiff(clamp(hitTex - vec3<f32>(0.0, 0.0, gradStep.z), cmin, cmax))) * invTwoH.z * sCenter;
+      grad = vec3<f32>(gx, gy, gz);
     } else {
-      let gradStep = texStep * 1.5;
-      let aspectSafe = max(u.aspectRatio, vec3<f32>(1e-4));
-      let gx = (evalIsoScalar(clamp(hitTex + vec3<f32>(gradStep.x, 0.0, 0.0), cmin, cmax))
-              - evalIsoScalar(clamp(hitTex - vec3<f32>(gradStep.x, 0.0, 0.0), cmin, cmax))) / aspectSafe.x;
-      let gy = (evalIsoScalar(clamp(hitTex + vec3<f32>(0.0, gradStep.y, 0.0), cmin, cmax))
-              - evalIsoScalar(clamp(hitTex - vec3<f32>(0.0, gradStep.y, 0.0), cmin, cmax))) / aspectSafe.y;
-      let gz = (evalIsoScalar(clamp(hitTex + vec3<f32>(0.0, 0.0, gradStep.z), cmin, cmax))
-              - evalIsoScalar(clamp(hitTex - vec3<f32>(0.0, 0.0, gradStep.z), cmin, cmax))) / aspectSafe.z;
-      let grad = vec3<f32>(gx, gy, gz);
-      let gLen = length(grad);
-      if (gLen > 1e-6) {
-        normal = -grad / gLen;
-      } else {
-        normal = -rayDir;
-      }
+      let gx = (evalIntensity(clamp(hitTex + vec3<f32>(gradStep.x, 0.0, 0.0), cmin, cmax))
+              - evalIntensity(clamp(hitTex - vec3<f32>(gradStep.x, 0.0, 0.0), cmin, cmax))) * invTwoH.x;
+      let gy = (evalIntensity(clamp(hitTex + vec3<f32>(0.0, gradStep.y, 0.0), cmin, cmax))
+              - evalIntensity(clamp(hitTex - vec3<f32>(0.0, gradStep.y, 0.0), cmin, cmax))) * invTwoH.y;
+      let gz = (evalIntensity(clamp(hitTex + vec3<f32>(0.0, 0.0, gradStep.z), cmin, cmax))
+              - evalIntensity(clamp(hitTex - vec3<f32>(0.0, 0.0, gradStep.z), cmin, cmax))) * invTwoH.z;
+      grad = vec3<f32>(gx, gy, gz);
     }
-    let viewDir = -rayDir;
+
+    var normal: vec3<f32>;
+    let gLen = length(grad);
+    if (gLen > 1e-6) {
+      normal = -grad / gLen;
+    } else {
+      normal = viewDir;
+    }
     if (dot(normal, viewDir) < 0.0) {
       normal = -normal;
     }
 
-    // Subsurface core modulation so atomic cores read richer than a constant iso-shell
-    let innerTex = clamp(hitTex - normal * texStep * 2.2, cmin, cmax);
+    // World-space isotropic step for both subsurface core color and 5-tap hemisphere AO
+    let voxelWorld = aspectSafe / max(dims, vec3<f32>(2.0));
+    let isoStepW = max(min(voxelWorld.x, min(voxelWorld.y, voxelWorld.z)), 1e-4);
+    let coreTexOffset = (normal * (isoStepW * 2.0)) / aspectSafe;
+    let innerTex = clamp(hitTex - coreTexOffset, cmin, cmax);
+
     var hitColorPos: f32;
     if (u.signedDiff == 1u) {
       let sHit = evalSignedDiff(hitTex);
@@ -696,43 +844,61 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
       let sColor = select(sHit, sInner, takeInner);
       hitColorPos = clamp(sColor * 0.5 + 0.5, 0.0, 1.0);
     } else {
-      let coreVal = max(hitVal, evalIsoScalar(innerTex));
-      hitColorPos = clamp(mix(hitVal, coreVal, 0.78), 0.0, 1.0);
+      let coreVal = max(hitVal, evalIntensity(innerTex));
+      hitColorPos = clamp(mix(hitVal, coreVal, 0.72), 0.0, 1.0);
     }
-    let baseColor = textureSampleLevel(colormap, colormapSampler, vec2<f32>(hitColorPos, 0.5), 0.0).rgb;
+    let baseSrgb = textureSampleLevel(colormap, colormapSampler, vec2<f32>(hitColorPos, 0.5), 0.0).rgb;
+    let baseLinear = pow(max(baseSrgb, vec3<f32>(0.0)), vec3<f32>(2.2));
 
-    // 3-tap volumetric ambient occlusion along outward normal
+    // 5-tap world-space hemisphere AO (captures pore cavities without wall self-occlusion)
+    let upRef = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(normal.y) > 0.9);
+    let tan1 = normalize(cross(normal, upRef));
+    let tan2 = cross(normal, tan1);
+    let aoDirs = array<vec3<f32>, 5>(
+      normal,
+      normalize(normal * 0.72 + tan1 * 0.69),
+      normalize(normal * 0.72 - tan1 * 0.69),
+      normalize(normal * 0.72 + tan2 * 0.69),
+      normalize(normal * 0.72 - tan2 * 0.69),
+    );
+    let aoDists = array<f32, 5>(isoStepW * 2.2, isoStepW * 3.0, isoStepW * 3.0, isoStepW * 5.2, isoStepW * 5.2);
+    let aoWeights = array<f32, 5>(0.34, 0.19, 0.19, 0.14, 0.14);
     let aoThresh = isoThresh * 0.65;
     let aoSpan = max(0.15, 1.0 - aoThresh);
     var occ: f32 = 0.0;
-    let sAo1 = evalIsoScalar(clamp(hitTex + normal * texStep * 2.0, cmin, cmax));
-    let sAo2 = evalIsoScalar(clamp(hitTex + normal * texStep * 4.5, cmin, cmax));
-    let sAo3 = evalIsoScalar(clamp(hitTex + normal * texStep * 8.0, cmin, cmax));
-    occ = occ + clamp((sAo1 - aoThresh) / aoSpan, 0.0, 1.0) * 0.50;
-    occ = occ + clamp((sAo2 - aoThresh) / aoSpan, 0.0, 1.0) * 0.32;
-    occ = occ + clamp((sAo3 - aoThresh) / aoSpan, 0.0, 1.0) * 0.18;
-    let ao = clamp(1.0 - occ * 0.66, 0.34, 1.0);
+    for (var k: u32 = 0u; k < 5u; k = k + 1u) {
+      let tapTex = hitTex + (aoDirs[k] * aoDists[k]) / aspectSafe;
+      if (all(tapTex >= cmin) && all(tapTex <= cmax)) {
+        let sTap = evalIsoScalar(tapTex);
+        occ = occ + clamp((sTap - aoThresh) / aoSpan, 0.0, 1.0) * aoWeights[k];
+      }
+    }
+    let ao = clamp(1.0 - occ * 0.72, 0.28, 1.0);
 
-    // Camera-anchored 3-point studio lighting + Fresnel rim + subtle depth cue
-    let refUp = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(viewDir.y) > 0.98);
-    let camRight = normalize(cross(viewDir, refUp));
+    // Camera-anchored 3-point linear-light studio shading with soft highlight shoulder
+    let camRefUp = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(viewDir.y) > 0.98);
+    let camRight = normalize(cross(viewDir, camRefUp));
     let camUp = cross(camRight, viewDir);
     let keyDir = normalize(viewDir * 0.68 + camRight * 0.48 + camUp * 0.55);
     let fillDir = normalize(viewDir * 0.35 - camRight * 0.72 - camUp * 0.35);
     let diffKey = max(dot(normal, keyDir), 0.0);
     let diffFill = max(dot(normal, fillDir), 0.0);
     let halfVec = normalize(keyDir + viewDir);
-    let spec = pow(max(dot(normal, halfVec), 0.0), 40.0);
-    let rim = pow(1.0 - max(dot(normal, viewDir), 0.0), 2.8);
-    let litColor = clamp(
-      baseColor * (0.24 * ao + 0.74 * diffKey * ao + 0.22 * diffFill * ao)
-      + vec3<f32>(0.36 * spec * ao)
-      + mix(baseColor, vec3<f32>(1.0), 0.55) * (0.24 * rim * ao),
-      vec3<f32>(0.0),
-      vec3<f32>(1.0),
-    );
-    let depthT = clamp((hitT - tStart) / max(1e-4, tFar - tStart), 0.0, 1.0);
-    let shaded = mix(litColor, u.bgColor.rgb, depthT * 0.14);
+    let spec = pow(max(dot(normal, halfVec), 0.0), 42.0);
+    let rim = pow(1.0 - max(dot(normal, viewDir), 0.0), 3.0);
+
+    let linKey = vec3<f32>(1.04, 1.0, 0.96);
+    let linFill = vec3<f32>(0.78, 0.88, 1.06);
+    var litLinear = baseLinear * (0.20 * ao + 0.82 * diffKey * ao * linKey + 0.24 * diffFill * ao * linFill)
+      + vec3<f32>(0.24 * spec * ao) * linKey
+      + mix(baseLinear, vec3<f32>(0.9), 0.45) * (0.22 * rim * ao);
+    // Soft highlight shoulder prevents bright colormap cores from washing out to white
+    litLinear = litLinear / (litLinear + vec3<f32>(0.28)) * 1.28;
+    let litSrgb = pow(clamp(litLinear, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+
+    let depthT = clamp((dot(hitPos, rayDir) + halfDiag) / (2.0 * halfDiag), 0.0, 1.0);
+    let depthTint = u.bgColor.rgb * vec3<f32>(0.85, 0.95, 1.15);
+    let shaded = mix(litSrgb, depthTint, depthT * 0.18);
     let isoAlpha = clamp(u.opacity * 1.3, 0.0, 1.0);
     return vec4<f32>(mix(u.bgColor.rgb, shaded, isoAlpha), 1.0);
   }
@@ -751,17 +917,19 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 
   // Mode 0: Front-to-back emission-absorption alpha raymarching
   var accum = vec4<f32>(0.0);
+  var tPrev = tStart;
+  let effStep = max(stepSize, 0.25 / f32(max(1u, u.numSteps)));
 
   for (var i: u32 = 0u; i < 512u; i = i + 1u) {
     if (i >= u.numSteps) { break; }
 
-    let t = tStart + (f32(i) + 0.5) * stepSize;
+    let t = tStart + (f32(i) + jitter) * stepSize;
     let pos = rayOrigin + t * rayDir;
     let texCoord = worldToTex(pos, bmin, bmax);
 
-    // Composite slice planes at their depth (before volume at this step)
+    // Composite slice planes at their exact depth crossing (crack-free under jitter)
     // XY plane (blue)
-    if (showXY && tSliceXY > 0.0 && abs(t - tSliceXY) < stepSize * 0.6) {
+    if (showXY && tSliceXY > 0.0 && ((tPrev <= tSliceXY && t >= tSliceXY) || abs(t - tSliceXY) < stepSize * 0.6)) {
       let slicePos = rayOrigin + tSliceXY * rayDir;
       let sliceTex = worldToTex(slicePos, bmin, bmax);
       var sliceValXY = sampleVolume(sliceTex);
@@ -773,7 +941,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
       tSliceXY = -1.0;
     }
     // Oblique vertical plane (green)
-    if (showOblique && tSliceOblique > 0.0 && abs(t - tSliceOblique) < stepSize * 0.6) {
+    if (showOblique && tSliceOblique > 0.0 && ((tPrev <= tSliceOblique && t >= tSliceOblique) || abs(t - tSliceOblique) < stepSize * 0.6)) {
       let slicePos = rayOrigin + tSliceOblique * rayDir;
       let sliceTex = worldToTex(slicePos, bmin, bmax);
       var sliceValOblique = sampleVolume(sliceTex);
@@ -784,6 +952,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
       accum = vec4<f32>(accum.rgb + sliceCol * sliceAlpha, accum.a + sliceAlpha);
       tSliceOblique = -1.0;
     }
+    tPrev = t;
 
     // Sample volume, remap from [vmin, vmax] to [0, 1] (or symmetric signed diff)
     var intensity: f32 = 0.0;
@@ -802,7 +971,12 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     if (u.thresholdFloor > 0.0 || abs(u.gamma - 1.0) >= 1e-4) {
       intensity = transferOpacity(intensity);
     }
-    let alpha = min(1.0, intensity * u.opacity * stepSize * 10.0);
+    var alpha: f32 = 0.0;
+    if (u.slicePlaneMask != 0u) {
+      alpha = min(1.0, intensity * u.opacity * stepSize * 10.0);
+    } else {
+      alpha = 1.0 - exp(-intensity * u.opacity * effStep * 10.0);
+    }
 
     // Front-to-back compositing (emission-absorption)
     accum = vec4<f32>(
@@ -810,7 +984,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
       accum.a + (1.0 - accum.a) * alpha
     );
 
-    if (accum.a > 0.95) { break; }
+    if (accum.a > 0.992) { break; }
   }
 
   // Blend with background
@@ -878,6 +1052,7 @@ const DRAFT_STEPS = 64;
 
 // Bytes normalized and uploaded per queue.writeTexture call (the browser copies each call's bytes).
 const UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024;
+const canvasOwners = new WeakMap<HTMLCanvasElement, VolumeRenderer>();
 
 export class VolumeRenderer {
   private device: GPUDevice;
@@ -921,13 +1096,17 @@ export class VolumeRenderer {
 
   static async create(canvas: HTMLCanvasElement): Promise<VolumeRenderer> {
     const device = await getGPUDevice();
-    if (!device) throw new Error("WebGPU not available");
+    if (!device) {
+      const reason = webGPULostReason();
+      throw new Error(reason ? `WebGPU unavailable: ${reason}` : "WebGPU not available");
+    }
     return new VolumeRenderer(device, canvas);
   }
 
   private constructor(device: GPUDevice, canvas: HTMLCanvasElement) {
     this.device = device;
     this.canvas = canvas;
+    canvasOwners.set(canvas, this);
 
     // Mark renderer dead on device loss so render() early-returns instead of
     // crashing on a dead handle.
@@ -964,7 +1143,7 @@ export class VolumeRenderer {
     this.volumeTexture = device.createTexture({
       dimension: "3d",
       size: [1, 1, 1],
-      format: "r8unorm",
+      format: "r16float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
     this.colormapTexture = device.createTexture({
@@ -1050,7 +1229,7 @@ export class VolumeRenderer {
     const symmetricMode = options?.symmetricMaxAbs !== undefined && Number.isFinite(options.symmetricMaxAbs);
     const symmetricMaxAbs = symmetricMode ? Math.max(0, options!.symmetricMaxAbs!) : 0;
 
-    // The 3D view samples 8-bit levels over the volume's range: r8unorm always supports linear filtering.
+    // 16-bit float 3D volume texture: linear filtering in core WebGPU 1.0, ~2048 levels/octave & exact 0.0
     let min = Infinity, max = -Infinity;
     if (!symmetricMode) {
       for (let i = 0; i < data.length; i++) {
@@ -1064,8 +1243,8 @@ export class VolumeRenderer {
       ? symmetricMaxAbs <= 0
       : !Number.isFinite(min) || !Number.isFinite(max) || min === max;
     const invRange = symmetricMode
-      ? (flat ? 0 : 127 / symmetricMaxAbs)
-      : (flat ? 0 : 255 / (max - min));
+      ? (flat ? 0 : 1 / symmetricMaxAbs)
+      : (flat ? 0 : 1 / (max - min));
     if (symmetricMode) {
       this.volumeMin = flat ? 0 : -symmetricMaxAbs;
       this.volumeMax = flat ? 0 : symmetricMaxAbs;
@@ -1082,28 +1261,28 @@ export class VolumeRenderer {
     this.volumeTexture = guardGPUMemory(this.device, `the 3D view of a ${texSlices} x ${texRows} x ${texCols} volume`, () => this.device.createTexture({
       dimension: "3d",
       size: [texCols, texRows, texSlices],
-      format: "r8unorm",
+      format: "r16float",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     }));
 
-    // Normalize and upload a few slices at a time: the working copy is one chunk, never a second
-    // volume. queue.writeTexture takes rows of any length, so the rows need no padding.
+    // Normalize and upload a few slices at a time into Uint16Array fp16 texels (2 bytes/voxel).
     const sliceCount = texCols * texRows;
-    const slicesPerChunk = Math.max(1, Math.floor(UPLOAD_CHUNK_BYTES / Math.max(1, sliceCount)));
-    const chunk = new Uint8Array(Math.min(texSlices, slicesPerChunk) * sliceCount);
+    const slicesPerChunk = Math.max(1, Math.floor(UPLOAD_CHUNK_BYTES / Math.max(1, sliceCount * 2)));
+    const chunk = new Uint16Array(Math.min(texSlices, slicesPerChunk) * sliceCount);
     const strided = strideC > 1 || strideR > 1 || strideS > 1;
     for (let slice = 0; slice < texSlices; slice += slicesPerChunk) {
       const layers = Math.min(slicesPerChunk, texSlices - slice);
       const count = layers * sliceCount;
       if (flat) {
-        chunk.fill(128, 0, count);
+        chunk.fill(0, 0, count);
       } else if (symmetricMode) {
         if (!strided) {
           const offset = slice * sliceCount;
           for (let i = 0; i < count; i++) {
             const raw = data[offset + i];
             const value = Number.isFinite(raw) ? raw : 0;
-            chunk[i] = Math.max(1, Math.min(255, Math.round(128 + value * invRange)));
+            const norm = Math.max(-1, Math.min(1, value * invRange));
+            chunk[i] = float32ToFloat16(norm);
           }
         } else {
           let dst = 0;
@@ -1114,7 +1293,8 @@ export class VolumeRenderer {
               for (let c = 0; c < texCols; c++) {
                 const raw = data[srcRowBase + c * strideC];
                 const value = Number.isFinite(raw) ? raw : 0;
-                chunk[dst++] = Math.max(1, Math.min(255, Math.round(128 + value * invRange)));
+                const norm = Math.max(-1, Math.min(1, value * invRange));
+                chunk[dst++] = float32ToFloat16(norm);
               }
             }
           }
@@ -1124,7 +1304,8 @@ export class VolumeRenderer {
         for (let i = 0; i < count; i++) {
           const raw = data[offset + i];
           const value = Number.isFinite(raw) ? raw : min;
-          chunk[i] = Math.max(0, Math.min(255, Math.round((value - min) * invRange)));
+          const norm = Math.max(0, Math.min(1, (value - min) * invRange));
+          chunk[i] = float32ToFloat16(norm);
         }
       } else {
         let dst = 0;
@@ -1135,15 +1316,16 @@ export class VolumeRenderer {
             for (let c = 0; c < texCols; c++) {
               const raw = data[srcRowBase + c * strideC];
               const value = Number.isFinite(raw) ? raw : min;
-              chunk[dst++] = Math.max(0, Math.min(255, Math.round((value - min) * invRange)));
+              const norm = Math.max(0, Math.min(1, (value - min) * invRange));
+              chunk[dst++] = float32ToFloat16(norm);
             }
           }
         }
       }
       this.device.queue.writeTexture(
         { texture: this.volumeTexture, origin: { x: 0, y: 0, z: slice } },
-        chunk,
-        { bytesPerRow: texCols, rowsPerImage: texRows },
+        chunk.subarray(0, count),
+        { bytesPerRow: texCols * 2, rowsPerImage: texRows },
         { width: texCols, height: texRows, depthOrArrayLayers: layers },
       );
     }
@@ -1213,7 +1395,12 @@ export class VolumeRenderer {
     if (this.deviceLost || this.disposed) return;
     this.inFlight = true;
     const started = performance.now();
-    this.draw(params, camera, bgColor, options);
+    try {
+      this.draw(params, camera, bgColor, options);
+    } catch (err) {
+      this.inFlight = false;
+      throw err;
+    }
     const finish = () => {
       this.inFlight = false;
       if (this.deviceLost || this.disposed) return;
@@ -1393,8 +1580,20 @@ export class VolumeRenderer {
     heightPx?: number,
   ): Promise<{ width: number; height: number; data: Uint8ClampedArray } | null> {
     if (this.deviceLost || this.disposed) return null;
-    const w = Math.max(1, Math.round(widthPx ?? (this.canvas.width || this.canvas.clientWidth || 512)));
-    const h = Math.max(1, Math.round(heightPx ?? (this.canvas.height || this.canvas.clientHeight || 512)));
+    window.clearTimeout(this.settleTimer);
+    if (this.inFlight) {
+      try {
+        await this.device.queue.onSubmittedWorkDone();
+      } catch {
+        // Proceed if queue done rejects on device loss
+      }
+      if (this.deviceLost || this.disposed) return null;
+    }
+    const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    const fallbackW = this.canvas.clientWidth > 0 ? Math.round(this.canvas.clientWidth * dpr) : (this.canvas.width || 512);
+    const fallbackH = this.canvas.clientHeight > 0 ? Math.round(this.canvas.clientHeight * dpr) : (this.canvas.height || 512);
+    const w = Math.max(1, Math.round(widthPx ?? fallbackW));
+    const h = Math.max(1, Math.round(heightPx ?? fallbackH));
 
     if (!this.capturePipeline) {
       this.capturePipeline = this.canvasFormat === "rgba8unorm"
@@ -1472,10 +1671,13 @@ export class VolumeRenderer {
     this.disposed = true;
     window.clearTimeout(this.settleTimer);
     this.waiting = null;
-    try {
-      this.context.unconfigure?.();
-    } catch {
-      // Canvas context may already be unconfigured or lost.
+    if (canvasOwners.get(this.canvas) === this) {
+      canvasOwners.delete(this.canvas);
+      try {
+        this.context.unconfigure?.();
+      } catch {
+        // Canvas context may already be unconfigured or lost.
+      }
     }
     if (this.deviceLost) return;
     this.captureTexture?.destroy();

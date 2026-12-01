@@ -97,39 +97,55 @@ export function blur3DSeparable(
   const kZ = makeGaussianKernel1D(sigmaZ);
   const rZ = (kZ.length - 1) >> 1;
 
-  // 1) Col pass: src -> dst
-  for (let s = 0; s < numSlices; s++) {
-    const sOff = s * sliceSize;
-    for (let r = 0; r < numRows; r++) {
-      const rOff = sOff + r * numCols;
-      for (let c = 0; c < numCols; c++) {
-        let acc = 0;
-        for (let k = -rRC; k <= rRC; k++) {
-          let cc = c + k;
-          if (cc < 0) cc = 0;
-          else if (cc >= numCols) cc = numCols - 1;
-          const v = Number(src[rOff + cc]);
-          acc += (Number.isFinite(v) ? v : 0) * kRC[k + rRC];
+  if (rRC === 0) {
+    if (rZ === 0 || numSlices <= 1) {
+      for (let i = 0; i < total; i++) {
+        const v = Number(src[i]);
+        dst[i] = Number.isFinite(v) ? v : 0;
+      }
+      return dst;
+    }
+    for (let i = 0; i < total; i++) {
+      const v = Number(src[i]);
+      bufA[i] = Number.isFinite(v) ? v : 0;
+    }
+  } else {
+    // 1) Col pass: src -> dst
+    for (let s = 0; s < numSlices; s++) {
+      const sOff = s * sliceSize;
+      for (let r = 0; r < numRows; r++) {
+        const rOff = sOff + r * numCols;
+        for (let c = 0; c < numCols; c++) {
+          let acc = 0;
+          for (let k = -rRC; k <= rRC; k++) {
+            let cc = c + k;
+            if (cc < 0) cc = 0;
+            else if (cc >= numCols) cc = numCols - 1;
+            const v = Number(src[rOff + cc]);
+            acc += (Number.isFinite(v) ? v : 0) * kRC[k + rRC];
+          }
+          dst[rOff + c] = acc;
         }
-        dst[rOff + c] = acc;
       }
     }
-  }
 
-  // 2) Row pass: dst -> bufA
-  for (let s = 0; s < numSlices; s++) {
-    const sOff = s * sliceSize;
-    for (let r = 0; r < numRows; r++) {
-      const rOff = sOff + r * numCols;
-      for (let c = 0; c < numCols; c++) {
-        let acc = 0;
+    // 2) Row pass: dst -> bufA (unit-stride c innermost)
+    for (let s = 0; s < numSlices; s++) {
+      const sOff = s * sliceSize;
+      for (let r = 0; r < numRows; r++) {
+        const outOff = sOff + r * numCols;
         for (let k = -rRC; k <= rRC; k++) {
           let rr = r + k;
           if (rr < 0) rr = 0;
           else if (rr >= numRows) rr = numRows - 1;
-          acc += dst[sOff + rr * numCols + c] * kRC[k + rRC];
+          const w = kRC[k + rRC];
+          const inOff = sOff + rr * numCols;
+          if (k === -rRC) {
+            for (let c = 0; c < numCols; c++) bufA[outOff + c] = dst[inOff + c] * w;
+          } else {
+            for (let c = 0; c < numCols; c++) bufA[outOff + c] += dst[inOff + c] * w;
+          }
         }
-        bufA[rOff + c] = acc;
       }
     }
   }
@@ -247,9 +263,11 @@ export function estimateAutoVacuumFloor(
 function estimateMedianNearestNeighbor(
   candidates: { slice: number; row: number; col: number }[],
   sampleLimit = 150,
+  axisScale: readonly [number, number, number] = [1, 1, 1],
 ): number | null {
   const m = Math.min(candidates.length, sampleLimit);
   if (m < 3) return null;
+  const [sz, sr, sc] = axisScale;
   const dists: number[] = [];
   for (let i = 0; i < m; i++) {
     const a = candidates[i];
@@ -257,9 +275,9 @@ function estimateMedianNearestNeighbor(
     for (let j = 0; j < m; j++) {
       if (i === j) continue;
       const b = candidates[j];
-      const ds = a.slice - b.slice;
-      const dr = a.row - b.row;
-      const dc = a.col - b.col;
+      const ds = (a.slice - b.slice) * sz;
+      const dr = (a.row - b.row) * sr;
+      const dc = (a.col - b.col) * sc;
       const dSq = ds * ds + dr * dr + dc * dc;
       if (dSq > 1e-6 && dSq < bestSq) bestSq = dSq;
     }
@@ -362,21 +380,44 @@ export function detectAtoms3D(
   let dataMax = options.dataMax ?? -Infinity;
   const subSlice = subR * subC;
   const subTotal = subS * subSlice;
-  const subVol = new Float32Array(subTotal);
+  const unclippedF32 = (
+    s0 === 0 && r0 === 0 && c0 === 0 &&
+    subS === numSlices && subR === numRows && subC === numCols &&
+    volume instanceof Float32Array
+  );
   const needMinMax = !Number.isFinite(dataMin) || !Number.isFinite(dataMax);
-  for (let ds = 0; ds < subS; ds++) {
-    const srcSOff = (s0 + ds) * numRows * numCols;
-    const dstSOff = ds * subSlice;
-    for (let dr = 0; dr < subR; dr++) {
-      const srcROff = srcSOff + (r0 + dr) * numCols + c0;
-      const dstROff = dstSOff + dr * subC;
-      for (let dc = 0; dc < subC; dc++) {
-        const v = Number(volume[srcROff + dc]);
-        const safeV = Number.isFinite(v) ? v : 0;
-        subVol[dstROff + dc] = safeV;
-        if (needMinMax) {
-          if (safeV < dataMin) dataMin = safeV;
-          if (safeV > dataMax) dataMax = safeV;
+  let subVol: Float32Array;
+  if (unclippedF32) {
+    subVol = volume.subarray(0, subTotal);
+    if (needMinMax) {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (let i = 0; i < subTotal; i++) {
+        const v = subVol[i];
+        if (Number.isFinite(v)) {
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+      }
+      dataMin = lo;
+      dataMax = hi;
+    }
+  } else {
+    subVol = new Float32Array(subTotal);
+    for (let ds = 0; ds < subS; ds++) {
+      const srcSOff = (s0 + ds) * numRows * numCols;
+      const dstSOff = ds * subSlice;
+      for (let dr = 0; dr < subR; dr++) {
+        const srcROff = srcSOff + (r0 + dr) * numCols + c0;
+        const dstROff = dstSOff + dr * subC;
+        for (let dc = 0; dc < subC; dc++) {
+          const v = Number(volume[srcROff + dc]);
+          const safeV = Number.isFinite(v) ? v : 0;
+          subVol[dstROff + dc] = safeV;
+          if (needMinMax) {
+            if (safeV < dataMin) dataMin = safeV;
+            if (safeV > dataMax) dataMax = safeV;
+          }
         }
       }
     }
@@ -386,13 +427,29 @@ export function detectAtoms3D(
     dataMax = 1;
   }
 
+  const vz = Number(options.voxelSizeA?.[0]) || 0;
+  const vr = Number(options.voxelSizeA?.[1]) || 0;
+  const vc = Number(options.voxelSizeA?.[2]) || 0;
+  const calibrated = vz > 0 && vr > 0 && vc > 0;
   const sigmaRC = options.sigmaRC ?? 1.05;
-  const sigmaZ = options.sigmaZ ?? (subS <= 3 ? 0 : Math.min(1.05, Math.max(0.55, subS * 0.14)));
+  let sigmaZ = options.sigmaZ;
+  if (sigmaZ === undefined) {
+    if (subS <= 2) {
+      sigmaZ = 0;
+    } else if (calibrated) {
+      const meanLat = 0.5 * (vr + vc);
+      sigmaZ = Math.max(0.35, Math.min(2.5, sigmaRC * (meanLat / vz)));
+    } else {
+      sigmaZ = Math.min(1.05, Math.max(0.55, subS * 0.14));
+    }
+  }
   const sign = polarity === "dark" ? -1 : 1;
 
-  const blurLo = blur3DSeparable(subVol, subS, subR, subC, sigmaZ, sigmaRC);
-  const blurHi = blur3DSeparable(subVol, subS, subR, subC, sigmaZ * 2.1, sigmaRC * 2.2);
-  const dog = new Float32Array(subTotal);
+  const scratch = new Float32Array(subTotal);
+  const blurLo = blur3DSeparable(subVol, subS, subR, subC, sigmaZ, sigmaRC, undefined, scratch);
+  const blurHi = blur3DSeparable(subVol, subS, subR, subC, sigmaZ * 2.1, sigmaRC * 2.2, undefined, scratch);
+  // Compute DoG in-place into blurLo to avoid an extra full-volume allocation
+  const dog = blurLo;
   for (let i = 0; i < subTotal; i++) {
     dog[i] = sign * (blurLo[i] - blurHi[i]);
   }
@@ -414,9 +471,6 @@ export function detectAtoms3D(
   }
 
   const minDisplayContrast = mode === "contrast" ? Math.max(thresholdFloor, 0.04) : 0;
-  const allowBorderZ = subS <= 3;
-  const zStart = allowBorderZ ? 0 : 1;
-  const zEnd = allowBorderZ ? subS : subS - 1;
 
   interface Candidate {
     slice: number;
@@ -426,31 +480,35 @@ export function detectAtoms3D(
     intensity: number;
   }
   const candidates: Candidate[] = [];
+  const zStart = (subS <= 3 || s0 === 0) ? 0 : 1;
+  const zEnd = (subS <= 3 || s1 === numSlices) ? subS : subS - 1;
 
   for (let ds = zStart; ds < zEnd; ds++) {
+    const ksMin = ds > 0 ? -1 : 0;
+    const ksMax = ds < subS - 1 ? 1 : 0;
     for (let dr = 1; dr < subR - 1; dr++) {
       for (let dc = 1; dc < subC - 1; dc++) {
         const idx = ds * subSlice + dr * subC + dc;
         const centerVal = dog[idx];
         if (!(centerVal > thresholdUsed)) continue;
 
-        const rawVal = subVol[idx];
+        const rawVal = Number(subVol[idx]);
         if (mode === "contrast") {
           const disp = toDisplayIntensity(rawVal, dataMin, dataMax, vminNorm, vmaxNorm, logScale, displayFlip);
           if (disp < minDisplayContrast) continue;
         }
 
-        // Strict 3x3x3 neighborhood maximum
+        // 3x3x3 neighborhood maximum with deterministic linear-index plateau tie-break
         let isMax = true;
-        const ksMin = ds > 0 ? -1 : 0;
-        const ksMax = ds < subS - 1 ? 1 : 0;
         for (let ks = ksMin; ks <= ksMax && isMax; ks++) {
           const sBase = (ds + ks) * subSlice;
           for (let kr = -1; kr <= 1 && isMax; kr++) {
             const rBase = sBase + (dr + kr) * subC;
             for (let kc = -1; kc <= 1; kc++) {
               if (ks === 0 && kr === 0 && kc === 0) continue;
-              if (dog[rBase + dc + kc] >= centerVal) {
+              const nIdx = rBase + dc + kc;
+              const nVal = dog[nIdx];
+              if (nIdx < idx ? nVal >= centerVal : nVal > centerVal) {
                 isMax = false;
                 break;
               }
@@ -484,7 +542,7 @@ export function detectAtoms3D(
           row: r0 + dr + offR,
           col: c0 + dc + offC,
           score: centerVal,
-          intensity: rawVal,
+          intensity: Number.isFinite(rawVal) ? rawVal : 0,
         });
       }
     }
@@ -493,36 +551,53 @@ export function detectAtoms3D(
   // Brightest/strongest first
   candidates.sort((a, b) => b.score - a.score);
 
+  const nmsScale: readonly [number, number, number] = calibrated ? [vz, vr, vc] : [1, 1, 1];
+  const meanStep = calibrated ? (vz + vr + vc) / 3 : 1;
   let spacingVox: number;
+  let nmsRadius: number;
   if (typeof options.minSpacingVox === "number" && Number.isFinite(options.minSpacingVox)) {
     spacingVox = Math.max(0, options.minSpacingVox);
+    nmsRadius = spacingVox * meanStep;
   } else {
-    const estNN = estimateMedianNearestNeighbor(candidates);
-    spacingVox = estNN !== null ? Math.max(2.0, Math.min(20.0, estNN * 0.7)) : 2.5;
+    const estNN = estimateMedianNearestNeighbor(candidates, 150, nmsScale);
+    if (calibrated) {
+      const estVox = estNN !== null ? estNN / Math.max(1e-4, meanStep) : 2.5;
+      spacingVox = estNN !== null ? Math.max(2.0, Math.min(20.0, estVox * 0.7)) : 2.5;
+      nmsRadius = estNN !== null ? Math.max(2.0 * meanStep, Math.min(20.0 * meanStep, estNN * 0.7)) : 2.5 * meanStep;
+    } else {
+      spacingVox = estNN !== null ? Math.max(2.0, Math.min(20.0, estNN * 0.7)) : 2.5;
+      nmsRadius = spacingVox;
+    }
   }
 
-  // O(M) 3D spatial-hash greedy NMS
+  // O(M) 3D spatial-hash greedy NMS with integer keys
   const markers: VolumeMarker[] = [];
-  if (spacingVox > 0 && candidates.length > 0) {
-    const cellSize = spacingVox;
-    const rSq = spacingVox * spacingVox;
-    const grid = new Map<string, number[]>();
+  if (nmsRadius > 0 && candidates.length > 0) {
+    const maxCoord = Math.max(numSlices * nmsScale[0], numRows * nmsScale[1], numCols * nmsScale[2], 1);
+    const cellSize = Math.max(nmsRadius, maxCoord / 2000);
+    const invCell = 1 / cellSize;
+    const rSq = nmsRadius * nmsRadius;
+    const [sz, sr, sc] = nmsScale;
+    const grid = new Map<number, number[]>();
+    const packKey = (gs: number, gr: number, gc: number): number =>
+      (gs + 4096) * 67108864 + (gr + 4096) * 8192 + (gc + 4096);
+
     for (let i = 0; i < candidates.length && markers.length < maxAtoms; i++) {
       const cand = candidates[i];
-      const gs = Math.floor(cand.slice / cellSize);
-      const gr = Math.floor(cand.row / cellSize);
-      const gc = Math.floor(cand.col / cellSize);
+      const gs = Math.floor(cand.slice * sz * invCell);
+      const gr = Math.floor(cand.row * sr * invCell);
+      const gc = Math.floor(cand.col * sc * invCell);
       let tooClose = false;
       for (let ds = -1; ds <= 1 && !tooClose; ds++) {
         for (let dr = -1; dr <= 1 && !tooClose; dr++) {
           for (let dc = -1; dc <= 1; dc++) {
-            const bucket = grid.get(`${gs + ds},${gr + dr},${gc + dc}`);
+            const bucket = grid.get(packKey(gs + ds, gr + dr, gc + dc));
             if (!bucket) continue;
             for (const keptIdx of bucket) {
               const kept = markers[keptIdx];
-              const dds = cand.slice - kept.slice;
-              const ddr = cand.row - kept.row;
-              const ddc = cand.col - kept.col;
+              const dds = (cand.slice - kept.slice) * sz;
+              const ddr = (cand.row - kept.row) * sr;
+              const ddc = (cand.col - kept.col) * sc;
               if (dds * dds + ddr * ddr + ddc * ddc < rSq) {
                 tooClose = true;
                 break;
@@ -543,7 +618,7 @@ export function detectAtoms3D(
         panel: options.panel,
         source: "auto",
       });
-      const key = `${gs},${gr},${gc}`;
+      const key = packKey(gs, gr, gc);
       const bucket = grid.get(key);
       if (bucket) bucket.push(keptIdx);
       else grid.set(key, [keptIdx]);
@@ -569,11 +644,12 @@ export function detectAtoms3D(
 
   const medianNNVox = estimateMedianNearestNeighbor(markers, 200);
   let spacingA: number | null = null;
-  if (medianNNVox !== null && options.voxelSizeA && options.voxelSizeA.length >= 3) {
-    const positive = [Number(options.voxelSizeA[0]) || 0, Number(options.voxelSizeA[1]) || 0, Number(options.voxelSizeA[2]) || 0].filter((v) => v > 0);
+  if (calibrated) {
+    spacingA = estimateMedianNearestNeighbor(markers, 200, [vz, vr, vc]);
+  } else if (medianNNVox !== null && options.voxelSizeA && options.voxelSizeA.length >= 3) {
+    const positive = [vz, vr, vc].filter((v) => v > 0);
     if (positive.length > 0) {
-      const meanStep = positive.reduce((a, b) => a + b, 0) / positive.length;
-      spacingA = medianNNVox * meanStep;
+      spacingA = medianNNVox * (positive.reduce((a, b) => a + b, 0) / positive.length);
     }
   }
 

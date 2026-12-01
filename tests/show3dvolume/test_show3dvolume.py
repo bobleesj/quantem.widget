@@ -148,3 +148,62 @@ def test_show3dvolume_diff_traits_and_state_roundtrip():
     assert w2.diff_mode == "abs"
     assert w2.diff_cmap == "seismic"
     assert w2.diff_panels == [1, 0]
+
+
+def test_show3dvolume_public_export_offline_panels_dataset_and_roi():
+    import quantem.widget as qw
+
+    assert "Show3DVolume" in qw.__all__
+    assert qw.Show3DVolume is Show3DVolume
+
+    # Per-panel offline uint8 quantization preserves distinct dynamic ranges
+    low_panel = np.linspace(0.0, 1.0, 4 * 8 * 8, dtype=np.float32).reshape(4, 8, 8)
+    high_panel = np.linspace(100.0, 500.0, 4 * 8 * 8, dtype=np.float32).reshape(4, 8, 8)
+    w_off = Show3DVolume(np.stack([low_panel, high_panel], axis=0), offline=True)
+    assert len(w_off._offline_mins) == 2
+    assert pytest.approx(w_off._offline_mins[0], abs=1e-4) == 0.0
+    assert pytest.approx(w_off._offline_maxs[0], abs=1e-4) == 1.0
+    assert pytest.approx(w_off._offline_mins[1], abs=1e-3) == 100.0
+    assert pytest.approx(w_off._offline_maxs[1], abs=1e-3) == 500.0
+
+    # Markers at construction turn show_markers=True automatically
+    w_mk = Show3DVolume(low_panel, markers=[[1.0, 2.0, 3.0]])
+    assert w_mk.show_markers is True
+
+    # Dataset3d adapter integration
+    from quantem.widget.adapters.core import make_dataset
+
+    ds = make_dataset(low_panel, name="Adapter Volume", sampling=[1.5, 0.5, 0.5], units=["A", "A", "A"])
+    w_ds = Show3DVolume(ds)
+    assert w_ds.title == "Adapter Volume"
+    assert w_ds.voxel_size_A == pytest.approx([1.5, 0.5, 0.5])
+
+    # Deep copy in state_dict
+    snap = w_ds.state_dict()
+    snap["clip_z"][0] = 0.42
+    assert w_ds.clip_z[0] == 0.0
+
+    # New traits: diff_align, diff_floor, diff_iso_level, show_scale_bar, diff_cmap='icefire'
+    w_multi = Show3DVolume(np.stack([low_panel, low_panel * 2.0], axis=0))
+    w_multi.diff_align = "gain-offset"
+    w_multi.diff_floor = 0.2
+    w_multi.diff_iso_level = 0.3
+    w_multi.show_scale_bar = False
+    w_multi.diff_cmap = "icefire"
+    s2 = w_multi.state_dict()
+    w_multi2 = Show3DVolume(np.stack([low_panel, low_panel * 3.0], axis=0))
+    w_multi2.load_state_dict(s2)
+    assert w_multi2.diff_align == "gain-offset"
+    assert pytest.approx(w_multi2.diff_floor) == 0.2
+    assert pytest.approx(w_multi2.diff_iso_level) == 0.3
+    assert w_multi2.show_scale_bar is False
+    assert w_multi2.diff_cmap == "icefire"
+
+    # Anisotropic clip-ROI detect_atoms turns show_markers=True
+    vol_roi, _ = _synthetic_lattice_volume((14, 24, 24))
+    w_roi = Show3DVolume(vol_roi, sampling=(2.0, 0.5, 0.5), units="A")
+    w_roi.clip_z = [0.5, 1.0]
+    peaks = w_roi.detect_atoms(threshold_fraction=0.985, min_distance=1.5, apply=True)
+    assert peaks.shape[0] >= 1
+    assert np.all(peaks[:, 0] >= 6.5)
+    assert w_roi.show_markers is True

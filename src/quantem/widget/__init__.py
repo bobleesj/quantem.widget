@@ -139,6 +139,7 @@ __all__ = [
     "Show2D",
     "Show3D",
     "Show3DSlices",
+    "Show3DVolume",
     "Show4DSTEM",
     "ShowPDF",
     "ShowPtycho",
