@@ -15,12 +15,23 @@ renamed or a module it cannot import fails here, loudly, instead of reading as
 import math
 import time
 from collections.abc import Callable
-from pathlib import Path
 
 import numpy as np
 import torch
 
 from quantem.widget.device import device_name, gpu_path_hint, module_installed, no_gpu_path, print_once
+
+
+def gpu_moved(image: torch.Tensor, shift_px) -> torch.Tensor:
+    """Pure-PyTorch 2D Fourier subpixel shift safe on CUDA, MPS (float32), and CPU."""
+    rows, cols = image.shape
+    fft_dtype = torch.float32 if image.device.type == "mps" else torch.float64
+    q_row = torch.fft.fftfreq(rows, device=image.device, dtype=fft_dtype)
+    q_col = torch.fft.fftfreq(cols, device=image.device, dtype=fft_dtype)
+    exp_r = torch.exp(-2j * torch.pi * q_row * float(shift_px[0]))
+    exp_c = torch.exp(-2j * torch.pi * q_col * float(shift_px[1]))
+    return torch.fft.ifft2(torch.fft.fft2(image.to(fft_dtype)) * (exp_r[:, None] * exp_c[None, :])).real.float()
+
 
 if module_installed("quantem.gpu"):
     from quantem.gpu import DirectPtycho
@@ -32,18 +43,10 @@ if module_installed("quantem.gpu"):
     from quantem.gpu.device import release_cached_memory as gpu_release_cached_memory
     from quantem.gpu.device import runtime_notice as gpu_runtime_notice
     from quantem.gpu.dpc import run as gpu_dpc_run
-    def gpu_moved(image, shift_px):
-        rows, cols = image.shape
-        q_row = torch.fft.fftfreq(rows, device=image.device, dtype=torch.float64)
-        q_col = torch.fft.fftfreq(cols, device=image.device, dtype=torch.float64)
-        exp_r = torch.exp(-2j * torch.pi * q_row * float(shift_px[0]))
-        exp_c = torch.exp(-2j * torch.pi * q_col * float(shift_px[1]))
-        return torch.fft.ifft2(torch.fft.fft2(image.double()) * (exp_r[:, None] * exp_c[None, :])).real.float()
     from quantem.gpu.io import Dataset4dstem
 else:
     DirectPtycho = gpu_io = prepare = gpu_disk_edge_radius = gpu_bright_field_disk = gpu_release_cached_memory = None
     gpu_runtime_notice = gpu_dpc_run = Dataset4dstem = BRIGHT_FIELD_DISK_KEY = BRIGHT_FIELD_DISK_SCHEMA = None
-    gpu_moved = None
 
 
 def available() -> bool:

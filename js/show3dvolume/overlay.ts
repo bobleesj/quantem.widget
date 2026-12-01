@@ -169,25 +169,6 @@ function projectMarkersWithMatrix(
   return projected;
 }
 
-/** Return visible panel markers projected into CSS pixels and sorted far-to-near. */
-export function projectPanelMarkers(
-  markers: readonly VolumeMarker[],
-  panelIndex: number,
-  volumeShape: readonly [number, number, number],
-  aspectRatio: readonly [number, number, number],
-  camera: CameraState,
-  widthCss: number,
-  heightCss: number,
-  orthographic: boolean,
-  clipMin: readonly [number, number, number],
-  clipMax: readonly [number, number, number],
-  baseRadius: number,
-): ProjectedMarker[] {
-  if (widthCss <= 0 || heightCss <= 0) return [];
-  const { viewProj } = computeVolumeViewProj(camera, widthCss / heightCss, orthographic);
-  return projectMarkersWithMatrix(viewProj, markers, panelIndex, volumeShape, aspectRatio, widthCss, heightCss, clipMin, clipMax, baseRadius);
-}
-
 const BOX_EDGES: readonly [number, number][] = [
   [0, 1], [1, 3], [3, 2], [2, 0],
   [4, 5], [5, 7], [7, 6], [6, 4],
@@ -661,32 +642,6 @@ export function drawVolumeOverlay(
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, widthCss, heightCss);
   return drawOverlayLayer(ctx, widthCss, heightCss, opts);
-}
-
-/** Paint a horizontal colormap bar onto a small canvas for Show3DVolume panel legends. */
-export function paintColorbarCanvas(canvas: HTMLCanvasElement | null, cmapName: string): void {
-  if (!canvas) return;
-  const lut = getDiffColormapLut(cmapName);
-  const w = canvas.width;
-  const h = canvas.height;
-  if (w <= 0 || h <= 0) return;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const img = ctx.createImageData(w, h);
-  for (let x = 0; x < w; x++) {
-    const idx = Math.min(255, Math.max(0, Math.round((x / Math.max(1, w - 1)) * 255)));
-    const r = lut[idx * 3 + 0];
-    const g = lut[idx * 3 + 1];
-    const b = lut[idx * 3 + 2];
-    for (let y = 0; y < h; y++) {
-      const off = (y * w + x) * 4;
-      img.data[off + 0] = r;
-      img.data[off + 1] = g;
-      img.data[off + 2] = b;
-      img.data[off + 3] = 255;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
 }
 
 export interface CompositePanelCapture {

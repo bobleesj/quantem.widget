@@ -4,7 +4,8 @@
  * in canvas coordinates with q_x to the right and q_y up.
  */
 
-import { COLORMAPS, applyColormap } from "../display/colormaps";
+import { COLORMAPS, reverseLut } from "../display/luts";
+import { applyColormap } from "../display/displayMath";
 import { formatScaleLabel, roundToNiceValue } from "../figure";
 import type { Reflection } from "./physics";
 import type { KosselLine } from "./physics";
@@ -25,12 +26,6 @@ export function scaleOf(f: Frame): number {
 export function toPx(f: Frame, x: number, y: number): [number, number] {
   const s = scaleOf(f);
   return [f.size / 2 + f.viewX * x * s, f.size / 2 - y * s];
-}
-
-/** Canvas px to lab (x, y) in pattern units. */
-export function fromPx(f: Frame, px: number, py: number): [number, number] {
-  const s = scaleOf(f);
-  return [(f.viewX * (px - f.size / 2)) / s, -(py - f.size / 2) / s];
 }
 
 export function setupCanvas(canvas: HTMLCanvasElement, size: number): CanvasRenderingContext2D | null {
@@ -349,9 +344,6 @@ export function cbedImage(f: Frame, beams: Reflection[], grid: TiltGrid, intensi
   return img;
 }
 
-/** Colormaps whose lookup table comes from quantem through Python (`cmap_lut`). */
-export const QUANTEM_COLORMAP_NAMES = ["turbo_black", "turbo_black_r"];
-
 /**
  * 256-entry RGB lookup table of a shared colormap. A 768-entry `custom` table
  * (sent from Python for colormaps imported from quantem) takes precedence. A
@@ -362,10 +354,7 @@ export function colormapLut(name: string, custom?: ArrayLike<number>): Uint8Arra
   if (custom && custom.length === 768) return Uint8Array.from(custom);
   if (COLORMAPS[name]) return COLORMAPS[name];
   const base = name.endsWith("_r") ? COLORMAPS[name.slice(0, -2)] : undefined;
-  if (!base) return COLORMAPS[Object.keys(COLORMAPS)[0]];
-  const out = new Uint8Array(base.length);
-  for (let i = 0; i < 256; i++) out.set(base.subarray(3 * (255 - i), 3 * (255 - i) + 3), 3 * i);
-  return out;
+  return base ? reverseLut(base) : COLORMAPS[Object.keys(COLORMAPS)[0]];
 }
 
 /**

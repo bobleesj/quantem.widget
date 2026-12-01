@@ -152,24 +152,6 @@ def master_contract(master) -> dict:
     return required
 
 
-def readiness_is_waiting(report) -> bool:
-    """Whether a not-ready master is still being written (wait) rather than broken (error)."""
-    if report.actual_frames is not None and report.expected_frames is not None:
-        return int(report.actual_frames) < int(report.expected_frames)
-    reason = str(report.reason or "").casefold()
-    action = str(report.action or "").strip().casefold()
-    permanent = ("inconsistent detector", "inconsistent dtype", "inconsistent scan_shape", "incompatible",
-                 "does not match", "conflicting", "expected at least (frame, det_row, det_col)")
-    if any(marker in reason for marker in permanent) or action.startswith(("fix ", "repair ", "use ", "pass ")):
-        return False
-    if action.startswith("wait "):
-        return True
-    transient = ("missing", "empty", "zero stored frames", "not readable hdf5", "cannot be inspected",
-                 "changed during readiness inspection", "headers are incomplete", "header to finish writing",
-                 "no entry/data", "has no entry/data/data")
-    return any(marker in reason for marker in transient)
-
-
 class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.AnyWidget):
     """Interactive 4D-STEM viewer.
 
@@ -344,7 +326,6 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
     direct_request = traitlets.Unicode("").tag(sync=True)
     direct_status = traitlets.Unicode("").tag(sync=True)
     direct_busy = traitlets.Bool(False).tag(sync=True)
-    direct_folder = traitlets.Unicode("").tag(sync=True)
     direct_enabled = traitlets.Bool(True).tag(sync=True)
     show_direct = traitlets.Bool(True).tag(sync=True)
     direct_trials = traitlets.Int(200).tag(sync=True)

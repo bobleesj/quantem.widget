@@ -24,8 +24,14 @@ WIDGETS = {
     "show2d": lambda: qw.Show2D(IMAGE),
     "show3d": lambda: qw.Show3D(RNG.random((3, 16, 16)).astype(np.float32)),
     "show3dslices": lambda: qw.Show3DSlices(RNG.random((8, 8, 8)).astype(np.float32)),
+    "show3dvolume": lambda: qw.Show3DVolume(RNG.random((8, 8, 8)).astype(np.float32)),
     "show4dstem": lambda: qw.Show4DSTEM(RNG.integers(0, 50, (4, 4, 16, 16)).astype(np.uint16), device="cpu"),
+    "showgpu": lambda: qw.ShowGPU(running=False),
     "showptycho": lambda: qw.ShowPtycho(np.exp(1j * IMAGE).astype(np.complex64), sampling=0.2),
+    "showreconstruction": lambda: qw.ShowReconstruction(),
+    "showsearch": lambda: qw.ShowSearch(),
+    "diffractionsim": lambda: qw.DiffractionSim(),
+    "scancontrol": lambda: qw.ScanControl(),
 }
 
 

@@ -103,6 +103,7 @@ widgets = [
     qw.Show2D(dataset),
     qw.Show3D(rng.random((3, 16, 16)).astype(np.float32)),
     qw.Show3DSlices(rng.random((8, 8, 8)).astype(np.float32)),
+    qw.Show3DVolume(rng.random((8, 8, 8)).astype(np.float32)),
     qw.Show4DSTEM(counts, device="cpu"),
     qw.Show4DSTEM(scan, device="cpu"),
     qw.Plot2D(image[:4, :6], x=np.arange(6), y=np.arange(4)),
@@ -143,7 +144,6 @@ DISTRIBUTION = {"PIL": "pillow", "IPython": "ipython"}
 # Imported only inside the function that needs them, with an install message or a fallback.
 OPTIONAL = {
     "quantem": "quantem.gpu, and quantem core where it installs, guarded at the top of their adapter modules",
-    "ipyfilechooser": "FolderPicker, used by quantem.live",
     "playwright": "widget github widget screenshots",
     "tqdm": "progress bars when it is installed",
     "ase": "DiffractionSim crystals; ASE arrives with quantem core, imported inside the functions that need it",

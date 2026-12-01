@@ -120,16 +120,6 @@ export function labReflections(c: CrystalData, q: Quat, kMax: number): Reflectio
   return out;
 }
 
-/** Kinematical intensities |F|^2 exp(-s^2 / 2 sigma^2). */
-export function kinematicalIntensities(c: CrystalData, refl: Reflection[], sigma: number): Float64Array {
-  const out = new Float64Array(refl.length);
-  for (let i = 0; i < refl.length; i++) {
-    const r = refl[i];
-    out[i] = c.F2[r.index] * Math.exp(-(r.s * r.s) / (2 * sigma * sigma));
-  }
-  return out;
-}
-
 export interface BlochSolution {
   beams: Reflection[]; // beam 0 is the direct beam (hkl 000)
   n: number;
@@ -332,26 +322,6 @@ export function precessionTilts(k0: number, precDeg: number, n: number): [number
   return out;
 }
 
-/**
- * Hybrid nanobeam intensities averaged over incident tilts: Bloch
- * intensities of the first nDyn beams from one solution per tilt, thin-slab
- * intensities for the rest, mean over the tilts.
- */
-export function averagedIntensities(
-  c: CrystalData, beams: Reflection[], nDyn: number, sols: (BlochSolution | null)[], tilts: [number, number][], thickness: number,
-): Float64Array {
-  const out = new Float64Array(beams.length);
-  const tmp = new Float64Array(beams.length);
-  for (let t = 0; t < tilts.length; t++) {
-    tmp.fill(0);
-    const sol = sols[t];
-    if (sol) tmp.set(blochIntensities(sol, thickness));
-    slabIntensities(c, beams, sol ? nDyn : 0, tilts[t], thickness, tmp);
-    for (let i = 0; i < beams.length; i++) out[i] += tmp[i] / tilts.length;
-  }
-  return out;
-}
-
 export interface NanobeamSolution {
   beams: Reflection[]; // DIRECT + every reflection within kMax (draw list)
   nodes: { tilt: [number, number]; sol: BlochSolution; pos: Int32Array }[]; // pos: position of each Bloch beam in beams
@@ -523,15 +493,4 @@ export function kosselLookup(ref: KosselReference, q: Quat, fieldRad: number, si
     }
   }
   return out;
-}
-
-/** Percentile-based display range of finite values. */
-export function percentiles(data: Float32Array | Float64Array, pLow: number, pHigh: number): [number, number] {
-  const vals: number[] = [];
-  for (let i = 0; i < data.length; i++) if (isFinite(data[i])) vals.push(data[i]);
-  if (!vals.length) return [0, 1];
-  vals.sort((a, b) => a - b);
-  const lo = vals[Math.min(vals.length - 1, Math.floor((pLow / 100) * (vals.length - 1)))];
-  const hi = vals[Math.min(vals.length - 1, Math.floor((pHigh / 100) * (vals.length - 1)))];
-  return hi > lo ? [lo, hi] : [lo, lo + 1e-12];
 }

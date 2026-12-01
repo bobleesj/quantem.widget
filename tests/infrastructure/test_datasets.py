@@ -22,6 +22,7 @@ from quantem.widget import (
     Show2D,
     Show3D,
     Show3DSlices,
+    Show3DVolume,
     Show4DSTEM,
     ShowPtycho,
     datasets,
@@ -146,7 +147,7 @@ def test_the_4dstem_tutorial_loader_follows_the_machine(tmp_path, monkeypatch, g
                                                   "units": ["A", "A", "mrad", "mrad"]}))
     monkeypatch.setattr("huggingface_hub.snapshot_download", lambda **kwargs: tmp_path)
     dataset = datasets.show4dstem_gold(size="small", verbose=False)
-    assert type(dataset).__name__ == ("Dataset4dstem" if gpu else "Dataset4dstem")
+    assert type(dataset).__name__ == "Dataset4dstem"
     values = dataset[:, :].cpu().numpy() if gpu else dataset.array
     np.testing.assert_array_equal(values, counts[::4, ::4])
     assert tuple(float(value) for value in dataset.sampling) == (8.0, 8.0, 3.68, 3.68)
@@ -298,6 +299,8 @@ def _image_widgets():
         ("Show3D", STACK, lambda data: Show3D(data, verbose=False), lambda widget: widget._offline_float_stack,
          {"title": "gold", "pixel_size": 2.0, "pixel_unit": "A"}),
         ("Show3DSlices", STACK, lambda data: Show3DSlices(data), lambda widget: widget.volume_bytes,
+         {"title": "gold", "voxel_size_A": [2.0, 2.0, 2.0]}),
+        ("Show3DVolume", STACK, lambda data: Show3DVolume(data), lambda widget: widget.volume_bytes,
          {"title": "gold", "voxel_size_A": [2.0, 2.0, 2.0]}),
         ("ShowPtycho", IMAGE, lambda data: ShowPtycho(data), lambda widget: widget.phase_bytes, {"object_sampling_A": [2.0, 2.0]}),
         # Plot2D's axes are the x and y it is given

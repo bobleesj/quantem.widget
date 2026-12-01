@@ -829,9 +829,6 @@ def _prepare_github(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-_STACK_SUFFIXES = (".npy", ".tif", ".tiff")
-
-
 def _max_mb(value: str) -> float | None:
     """``--max-mb``: a size in MB, or ``none`` to write a page of any size (``max_mb=None`` in Python)."""
     if value.strip().lower() == "none":

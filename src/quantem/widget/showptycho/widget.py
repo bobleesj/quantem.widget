@@ -1493,7 +1493,7 @@ class ShowPtycho(anywidget.AnyWidget):
             return
         before = wrap_degrees(self.scan_detector_rotation_deg)
         self.sample_fit_status = "Fitting initial optics, tilt and depth..."
-        def show_initial(result):
+        def show_initial(_result):
             self._adopt_session(initial=False, compute_loss=False, restore_tilt=True)
             self.sample_fit_status = f"Initial phase ready · refining through order {self.max_order}..."
         try:
