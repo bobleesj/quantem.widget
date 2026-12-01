@@ -9,19 +9,20 @@ bytes changed are sent, as one custom message; the ``frame_bytes`` trait
 keeps the full current images for saving and for views that mount later.
 """
 
-import threading
 from typing import Self
 
 import numpy as np
 
-from quantem.widget.live_display import DisplayCredits, LiveDisplayWorker
+from quantem.widget.live_display import LiveStreamMixin
 from quantem.widget.utils.array import to_numpy
 
 
-class Show2DStream:
+class Show2DStream(LiveStreamMixin):
     """``Show2D.stream`` and ``update``."""
 
-    _stream_worker: LiveDisplayWorker | None = None
+    _stream_ready_msg = "show2d_frontend_ready"
+    _stream_ack_msg = "show2d_stream_ack"
+    _stream_resync_msg = "show2d_stream_resync"
 
     @classmethod
     def stream(cls, data=None, labels=None, **viewer_kwargs) -> Self:
@@ -53,15 +54,9 @@ class Show2DStream:
         return viewer
 
     def _start_stream(self) -> None:
-        self._stream_lock = threading.RLock()        # held while the images and their traits change
-        self._stream_queue_lock = threading.Lock()   # held only to hand an update to the worker
-        self._stream_pending: tuple[np.ndarray, list | None] | None = None
         self._stream_in_flush = False
-        self._stream_credits = DisplayCredits()
         self.observe(self._stream_on_full_frame_bytes, names=["frame_bytes"])
-        self.on_msg(self._handle_stream_msg)
-        self._stream_worker = LiveDisplayWorker("Show2D-stream", self._stream_flush)
-        self._stream_worker.start()
+        self._init_stream_runtime("Show2D-stream", None)
 
     def update(self, images, labels=None) -> None:
         """Show new images: one 2D image, a list of 2D images, or an ``(N, H, W)`` stack.
@@ -103,14 +98,6 @@ class Show2DStream:
         with self._stream_queue_lock:
             self._stream_pending = (data, labels)
         worker.wake()
-
-    def _stream_has_pending(self) -> bool:
-        with self._stream_queue_lock:
-            return self._stream_pending is not None
-
-    def _stream_wait_sent(self, timeout: float = 5.0) -> bool:
-        """Wait until the latest update has left the worker (tests and scripts)."""
-        return self._stream_worker.wait_idle(self._stream_has_pending, timeout)
 
     def _stream_layout(self) -> tuple:
         return (int(self.n_images), int(self.height), int(self.width), bool(self.offline),
@@ -172,33 +159,6 @@ class Show2DStream:
             self.send_state(["frame_bytes", "_stream_revision", "_stream_seq"])
             self._stream_credits.ready()
 
-    def _handle_stream_msg(self, _widget, content, _buffers) -> None:
-        if not isinstance(content, dict) or content.get("version") != 1:
-            return
-        kind = content.get("type")
-        if kind == "show2d_frontend_ready":
-            with self._stream_lock:
-                self._stream_credits.ready()
-                if content.get("revision") != int(self._stream_revision) or content.get("bytes") != len(self.frame_bytes):
-                    self._stream_resend()
-        elif kind == "show2d_stream_ack":
-            if self._stream_credits.acknowledge(content.get("seq")) and self._stream_worker is not None:
-                self._stream_worker.wake()
-        elif kind == "show2d_stream_resync":
-            self._stream_resend()
-
-    def set_state(self, sync_data) -> None:
-        """Browser edits wait for an in-progress update."""
-        lock = getattr(self, "_stream_lock", None)
-        if lock is None:
-            return super().set_state(sync_data)
-        with lock:
-            super().set_state(sync_data)
-
-    def close(self) -> None:
-        """Stop the stream worker, then close the widget comm."""
-        worker = self._stream_worker
-        if worker is not None:
-            worker.stop()
-        super().close()
+    def _stream_needs_resend_on_ready(self, content: dict) -> bool:
+        return content.get("revision") != int(self._stream_revision) or content.get("bytes") != len(self.frame_bytes)
 

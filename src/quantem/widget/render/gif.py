@@ -46,34 +46,42 @@ def _draw_scalebar(
     *,
     show_zoom_indicator: bool = False,
     zoom: float = 1.0,
+    target_bar_px: float | None = None,
+    bold: bool = True,
+    bar_shadow: bool = False,
 ):
-    """Burn the Show3D canvas scale bar and optional zoom readout into a frame.
-
-    The geometry mirrors the widget canvas overlay, with publication-readable
-    minimums: a 60 px target bar capped at 25% of the panel width, at least a
-    5 px bar thickness, at least 12 px text, and at least 12 px margin.  The
-    zoom readout is bottom-left when enabled; the scale bar is bottom-right.
-    """
+    """Burn a canvas scale bar and optional zoom readout into ``image``."""
     from PIL import ImageDraw
     if pixel_size <= 0:
         return image
     width, height = image.size
-    target_bar_px = min(60.0, width * 0.25)
+    bar_target = min(60.0, width * 0.25) if target_bar_px is None else target_bar_px
     bar_thickness = MIN_SCALE_BAR_THICKNESS
     font_size = 16  # the canvas label size, already above the 12 px publication minimum
     margin = MIN_OVERLAY_MARGIN
     effective_zoom = max(1e-6, float(zoom))
-    nice_phys = round_to_nice((target_bar_px / effective_zoom) * pixel_size)
+    nice_phys = round_to_nice((bar_target / effective_zoom) * pixel_size)
     bar_px = (nice_phys / pixel_size) * effective_zoom
-    bar_y = height - margin
-    bar_x = width - bar_px - margin
-    draw = ImageDraw.Draw(image)
+    if bar_shadow:
+        bar_px = min(max(12, int(round(bar_px))), max(12, int(width * 0.8)))
+        bar_x, bar_y = width - margin - bar_px, height - margin - bar_thickness
+    else:
+        bar_x, bar_y = width - bar_px - margin, height - margin
+    draw = ImageDraw.Draw(image, mode="RGBA" if image.mode == "RGBA" else None)
+    if bar_shadow:
+        draw.rectangle([bar_x + 1, bar_y + 1, bar_x + bar_px + 1, bar_y + bar_thickness + 1], fill=(0, 0, 0, 180))
     draw.rectangle([bar_x, bar_y, bar_x + bar_px, bar_y + bar_thickness], fill=(255, 255, 255))
     label = format_scale_label(nice_phys, unit)
-    font = _font(font_size, bold=True)
+    font = _font(font_size, bold=bold)
     _draw_text_shadow(draw, (bar_x + bar_px / 2, bar_y - 4), label, font, anchor="mb")
     if show_zoom_indicator:
-        _draw_text_shadow(draw, (margin, height - margin + bar_thickness), f"{effective_zoom:.1f}x", font, anchor="lb")
+        _draw_text_shadow(
+            draw,
+            (margin, height - margin + (0 if bar_shadow else bar_thickness)),
+            f"{effective_zoom:.1f}x",
+            font,
+            anchor="lb",
+        )
     return image
 
 

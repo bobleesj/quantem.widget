@@ -20,13 +20,9 @@ import anywidget
 import numpy as np
 import traitlets
 
-from quantem.widget.utils.array import to_numpy
+from quantem.widget.utils.array import as_float32 as _float32, to_numpy
 
 KINDS = ("projection", "probe", "section")  # the arrays a candidate may carry: phase (rows, cols), probe intensity (rows, cols), depth cut (slices, samples)
-
-
-def _float32(array) -> np.ndarray:
-    return np.ascontiguousarray(to_numpy(array), dtype=np.float32)
 
 
 def _plain(value, digits=5) -> str:

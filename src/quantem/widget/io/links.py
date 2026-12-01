@@ -47,3 +47,19 @@ def replaceable(link: pathlib.Path, target: pathlib.Path | None = None) -> bool:
         return True
     ours, theirs = link.stat(), target.stat()
     return ours.st_size == theirs.st_size and ours.st_mtime_ns == theirs.st_mtime_ns
+
+
+def replace_link(
+    link: pathlib.Path,
+    target: pathlib.Path,
+    *,
+    relative: bool = False,
+    error_message: str | None = None,
+) -> str:
+    """Replace an existing link artifact at ``link`` with ``place_link``, refusing to overwrite real files."""
+    link, target = pathlib.Path(link), pathlib.Path(target)
+    if link.exists() or link.is_symlink():
+        if not replaceable(link, target):
+            raise ValueError(error_message or f"refusing to replace non-symlink artifact file: {link}")
+        link.unlink()
+    return place_link(link, target, relative=relative)

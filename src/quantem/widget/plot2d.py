@@ -194,10 +194,6 @@ class Plot2D(SavedStateMixin, StaticFallbackMixin, anywidget.AnyWidget):
         """
         return self._make_figure()
 
-    def state_dict(self) -> dict:
-        """JSON-safe view settings (no values or grid): what ``save`` writes and ``load_state_dict`` restores."""
-        return {key: list(getattr(self, key)) if key == "view_bounds" else getattr(self, key) for key in self._STATE_KEYS}
-
     def load_state_dict(self, state: dict | str | Path) -> None:
         """Restore a view onto this map: a ``save`` file, its JSON payload, or a bare ``state_dict``.
 

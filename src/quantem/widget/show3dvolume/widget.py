@@ -8,39 +8,40 @@ function controls, 3D clip box, turntable orbit, 3D point markers, and
 auto atom/peak detection.
 """
 
-import copy
-import gc
 import math
 import numbers
 import pathlib
 from collections.abc import Sequence
-from typing import Any, Self
+from typing import Any
 
-import anywidget
 import numpy as np
 import traitlets
 
-from quantem.widget.adapters import core as core_adapter
+from quantem.widget._volume_base import _VolumeWidgetBase, validate_choice, validate_finite_clamped
 from quantem.widget.colormap import VALID_CMAPS
-from quantem.widget.export import HtmlExportMixin, export_slug
-from quantem.widget.show3dslices.widget import (
-    _NATIVE_DTYPES,
-    _all_finite,
-    _flatten_pages,
-    _voxel_size_A,
-)
-from quantem.widget.state import StateFileMixin
-from quantem.widget.units import image_axes, stated
 from quantem.widget.utils.array import to_numpy
-from quantem.widget.utils.state_io import read_state
-from quantem.widget.utils.ui import PANEL_WIDTHS, resolve_panel_width, validate_display_limits
+from quantem.widget.utils.ui import PANEL_WIDTHS, resolve_panel_width
 
 _RENDER_MODES = frozenset({"alpha", "mip", "isosurface"})
-_VIEWS = frozenset({"tilted", "top", "side"})
 _ANIMATION_PRESETS = frozenset({"orbit", "rock", "slice_sweep", "cutaway", "iso_sculpt", "showcase"})
 _DIFF_MODES = frozenset({"signed", "abs"})
 _DIFF_ALIGNS = frozenset({"raw", "zero-mean", "gain-offset"})
 _DIFF_CMAPS = VALID_CMAPS | {"icefire"}
+_CHOICE_SPECS: dict[str, tuple[frozenset[str], str]] = {
+    "render_mode": (_RENDER_MODES, "alpha"),
+    "animation_preset": (_ANIMATION_PRESETS, "showcase"),
+    "diff_mode": (_DIFF_MODES, "signed"),
+    "diff_align": (_DIFF_ALIGNS, "raw"),
+}
+_CLAMP_SPECS: dict[str, tuple[float, float]] = {
+    "slice_stretch": (0.02, 50.0),
+    "threshold_floor": (0.0, 0.99),
+    "volume_opacity": (0.0, 1.0),
+    "gamma": (0.05, 5.0),
+    "iso_level": (0.01, 0.99),
+    "diff_floor": (0.0, 0.99),
+    "diff_iso_level": (0.01, 0.99),
+}
 
 
 def _normalize_clip_bounds(values: Sequence[object]) -> list[float]:
@@ -269,7 +270,7 @@ def _detect_peaks_numpy(
     return positions, intensities
 
 
-class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
+class Show3DVolume(_VolumeWidgetBase):
     """Interactive WebGPU 3D volume studio for single, multi-panel, and paged volumes.
 
     Parameters
@@ -312,34 +313,8 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
 
     _esm = pathlib.Path(__file__).parent.parent / "static" / "show3dvolume.js"
 
-    volume_shape = traitlets.List(traitlets.Int(), default_value=[1, 1, 1]).tag(sync=True)
-    panel_count = traitlets.CInt(1).tag(sync=True)
-    active_panel = traitlets.CInt(0).tag(sync=True)
-    panel_titles = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
-    n_pages = traitlets.CInt(1).tag(sync=True)
-    page_idx = traitlets.CInt(0).tag(sync=True)
-    panels_per_page = traitlets.CInt(0).tag(sync=True)
-    page_labels = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
-
-    volume_bytes = traitlets.Any(b"").tag(sync=True)
-    volume_dtype = traitlets.Unicode("float32").tag(sync=True)
-    offline = traitlets.Bool(False).tag(sync=True)
-    _export_light = traitlets.Bool(False).tag(sync=True)
-    _offline_min = traitlets.Float(0.0).tag(sync=True)
-    _offline_max = traitlets.Float(1.0).tag(sync=True)
     _offline_mins = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
     _offline_maxs = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
-
-    title = traitlets.Unicode("").tag(sync=True)
-    show_title = traitlets.Bool(True).tag(sync=True)
-    cmap = traitlets.Unicode("plasma").tag(sync=True)
-    log_scale = traitlets.Bool(False).tag(sync=True)
-    flip = traitlets.Bool(False).tag(sync=True)
-    auto_contrast = traitlets.Bool(True).tag(sync=True)
-    vmin = traitlets.Float(None, allow_none=True).tag(sync=True)
-    vmax = traitlets.Float(None, allow_none=True).tag(sync=True)
-    image_vmin_pct = traitlets.Float(0.0).tag(sync=True)
-    image_vmax_pct = traitlets.Float(100.0).tag(sync=True)
 
     render_mode = traitlets.Unicode("isosurface").tag(sync=True)
     threshold_floor = traitlets.Float(0.12).tag(sync=True)
@@ -347,24 +322,17 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     gamma = traitlets.Float(1.0).tag(sync=True)
     iso_level = traitlets.Float(0.35).tag(sync=True)
     orthographic = traitlets.Bool(True).tag(sync=True)
-    show_colorbar = traitlets.Bool(False).tag(sync=True)
     show_axes = traitlets.Bool(False).tag(sync=True)
     show_clip_box = traitlets.Bool(True).tag(sync=True)
-    show_scale_bar = traitlets.Bool(True).tag(sync=True)
-    show_controls = traitlets.Bool(True).tag(sync=True)
-    controls_collapsed = traitlets.Bool(False).tag(sync=True)
     auto_hide_controls = traitlets.Bool(True).tag(sync=True)
 
     clip_z = traitlets.List(traitlets.Float(), default_value=[0.0, 1.0]).tag(sync=True)
     clip_row = traitlets.List(traitlets.Float(), default_value=[0.0, 1.0]).tag(sync=True)
     clip_col = traitlets.List(traitlets.Float(), default_value=[0.0, 1.0]).tag(sync=True)
 
-    voxel_size_A = traitlets.List(traitlets.Float(), default_value=[0.0, 0.0, 0.0]).tag(sync=True)
     slice_stretch = traitlets.Float(1.0).tag(sync=True)
-    view = traitlets.Unicode("tilted").tag(sync=True)
     size = traitlets.Unicode("medium").tag(sync=True)
     panel_width_px = traitlets.Int(450).tag(sync=True)
-    view_state = traitlets.Dict(default_value={}).tag(sync=True)
     turntable = traitlets.Bool(False).tag(sync=True)
     turntable_speed = traitlets.Float(1.0).tag(sync=True)
     animation_preset = traitlets.Unicode("showcase").tag(sync=True)
@@ -372,7 +340,6 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     markers = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
     show_markers = traitlets.Bool(False).tag(sync=True)
     marker_size = traitlets.Float(4.5).tag(sync=True)
-    dim_labels = traitlets.List(traitlets.Unicode(), default_value=["slice", "row", "col"]).tag(sync=True)
 
     show_diff = traitlets.Bool(False).tag(sync=True)
     diff_mode = traitlets.Unicode("signed").tag(sync=True)
@@ -394,110 +361,23 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         "diff_align", "diff_cmap", "diff_panels", "diff_floor", "diff_iso_level",
     )
 
-    @traitlets.validate("cmap")
-    def _validate_cmap(self, proposal: dict) -> str:
-        value = str(proposal["value"])
-        if value not in VALID_CMAPS:
-            raise traitlets.TraitError(f"Unknown cmap {value!r}. Valid: {sorted(VALID_CMAPS)}")
-        return value
+    @traitlets.validate("render_mode", "animation_preset", "diff_mode", "diff_align")
+    def _validate_choice_trait(self, proposal: dict) -> str:
+        name = proposal["trait"].name
+        allowed, default = _CHOICE_SPECS[name]
+        return validate_choice(name, allowed, proposal["value"], default=default)
 
-    @traitlets.validate("render_mode")
-    def _validate_render_mode(self, proposal: dict) -> str:
-        value = str(proposal["value"] or "alpha").strip().lower()
-        if value not in _RENDER_MODES:
-            raise traitlets.TraitError(f"render_mode must be one of {sorted(_RENDER_MODES)}, got {proposal['value']!r}")
-        return value
-
-    @traitlets.validate("view")
-    def _validate_view(self, proposal: dict) -> str:
-        value = str(proposal["value"] or "tilted").strip().lower()
-        if value not in _VIEWS:
-            raise traitlets.TraitError(f"view must be one of {sorted(_VIEWS)}, got {proposal['value']!r}")
-        return value
-
-    @traitlets.validate("animation_preset")
-    def _validate_animation_preset(self, proposal: dict) -> str:
-        value = str(proposal["value"] or "showcase").strip().lower()
-        if value not in _ANIMATION_PRESETS:
-            raise traitlets.TraitError(
-                f"animation_preset must be one of {sorted(_ANIMATION_PRESETS)}, got {proposal['value']!r}"
-            )
-        return value
-
-    @traitlets.validate("slice_stretch")
-    def _validate_slice_stretch(self, proposal: dict) -> float:
-        value = float(proposal["value"])
-        if not math.isfinite(value):
-            raise traitlets.TraitError(f"slice_stretch must be finite, got {value}")
-        return max(0.02, min(value, 50.0))
-
-    @traitlets.validate("threshold_floor")
-    def _validate_threshold_floor(self, proposal: dict) -> float:
-        value = float(proposal["value"])
-        if not math.isfinite(value):
-            raise traitlets.TraitError(f"threshold_floor must be finite, got {value}")
-        return max(0.0, min(0.99, value))
-
-    @traitlets.validate("volume_opacity")
-    def _validate_volume_opacity(self, proposal: dict) -> float:
-        value = float(proposal["value"])
-        if not math.isfinite(value):
-            raise traitlets.TraitError(f"volume_opacity must be finite, got {value}")
-        return max(0.0, min(1.0, value))
-
-    @traitlets.validate("gamma")
-    def _validate_gamma(self, proposal: dict) -> float:
-        value = float(proposal["value"])
-        if not math.isfinite(value):
-            raise traitlets.TraitError(f"gamma must be finite, got {value}")
-        return max(0.05, min(5.0, value))
-
-    @traitlets.validate("iso_level")
-    def _validate_iso_level(self, proposal: dict) -> float:
-        value = float(proposal["value"])
-        if not math.isfinite(value):
-            raise traitlets.TraitError(f"iso_level must be finite, got {value}")
-        return max(0.01, min(0.99, value))
+    @traitlets.validate(
+        "slice_stretch", "threshold_floor", "volume_opacity", "gamma", "iso_level", "diff_floor", "diff_iso_level"
+    )
+    def _validate_clamped_trait(self, proposal: dict) -> float:
+        name = proposal["trait"].name
+        lo, hi = _CLAMP_SPECS[name]
+        return validate_finite_clamped(name, proposal["value"], lo, hi)
 
     @traitlets.validate("clip_z", "clip_row", "clip_col")
     def _validate_clip(self, proposal: dict) -> list[float]:
         return _normalize_clip_bounds(proposal["value"])
-
-    @traitlets.validate("voxel_size_A")
-    def _validate_voxel_size_A(self, proposal: dict) -> list[float]:
-        value = [float(axis) for axis in proposal["value"]]
-        if len(value) != 3 or any(not math.isfinite(axis) or axis < 0 for axis in value):
-            raise traitlets.TraitError(f"voxel_size_A must be 3 finite values >= 0, got {value}")
-        return value
-
-    @traitlets.validate("active_panel")
-    def _validate_active_panel(self, proposal: dict) -> int:
-        return max(0, min(int(proposal["value"]), max(0, int(self.panel_count) - 1)))
-
-    @traitlets.validate("page_idx")
-    def _validate_page_idx(self, proposal: dict) -> int:
-        return max(0, min(int(proposal["value"]), max(0, int(self.n_pages) - 1)))
-
-    @traitlets.validate("panel_titles")
-    def _validate_panel_titles(self, proposal: dict) -> list[str]:
-        value = [str(title) for title in proposal["value"]]
-        if len(value) not in (0, int(self.panel_count)):
-            raise traitlets.TraitError(f"panel_titles must be empty or length panel_count={self.panel_count}, got {len(value)}")
-        return value
-
-    @traitlets.validate("page_labels")
-    def _validate_page_labels(self, proposal: dict) -> list[str]:
-        value = [str(label) for label in proposal["value"]]
-        if len(value) not in (0, int(self.n_pages)):
-            raise traitlets.TraitError(f"page_labels must be empty or length n_pages={self.n_pages}, got {len(value)}")
-        return value
-
-    @traitlets.validate("dim_labels")
-    def _validate_dim_labels(self, proposal: dict) -> list[str]:
-        raw = proposal["value"]
-        if isinstance(raw, (str, bytes)) or len(raw) != 3 or not all(isinstance(label, str) for label in raw):
-            raise traitlets.TraitError(f"dim_labels must be a list of 3 strings, got {raw!r}")
-        return list(raw)
 
     @traitlets.validate("markers")
     def _validate_markers(self, proposal: dict) -> list[dict[str, Any]]:
@@ -506,40 +386,12 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         except (TypeError, ValueError) as exc:
             raise traitlets.TraitError(str(exc)) from exc
 
-    @traitlets.validate("diff_mode")
-    def _validate_diff_mode(self, proposal: dict) -> str:
-        value = str(proposal["value"] or "signed").strip().lower()
-        if value not in _DIFF_MODES:
-            raise traitlets.TraitError(f"diff_mode must be one of {sorted(_DIFF_MODES)}, got {proposal['value']!r}")
-        return value
-
-    @traitlets.validate("diff_align")
-    def _validate_diff_align(self, proposal: dict) -> str:
-        value = str(proposal["value"] or "raw").strip().lower()
-        if value not in _DIFF_ALIGNS:
-            raise traitlets.TraitError(f"diff_align must be one of {sorted(_DIFF_ALIGNS)}, got {proposal['value']!r}")
-        return value
-
     @traitlets.validate("diff_cmap")
     def _validate_diff_cmap(self, proposal: dict) -> str:
         value = str(proposal["value"])
         if value not in _DIFF_CMAPS:
             raise traitlets.TraitError(f"Unknown diff_cmap {value!r}. Valid: {sorted(_DIFF_CMAPS)}")
         return value
-
-    @traitlets.validate("diff_floor")
-    def _validate_diff_floor(self, proposal: dict) -> float:
-        value = float(proposal["value"])
-        if not math.isfinite(value):
-            raise traitlets.TraitError(f"diff_floor must be finite, got {value}")
-        return max(0.0, min(0.99, value))
-
-    @traitlets.validate("diff_iso_level")
-    def _validate_diff_iso_level(self, proposal: dict) -> float:
-        value = float(proposal["value"])
-        if not math.isfinite(value):
-            raise traitlets.TraitError(f"diff_iso_level must be finite, got {value}")
-        return max(0.01, min(0.99, value))
 
     @traitlets.validate("diff_panels")
     def _validate_diff_panels(self, proposal: dict) -> list[int]:
@@ -555,8 +407,6 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
                 raise traitlets.TraitError(f"diff_panels indices must be >= 0, got {val}")
             out.append(val)
         return out
-
-    _validate_vmin_vmax = traitlets.validate("vmin", "vmax")(validate_display_limits)
 
     def __init__(
         self,
@@ -601,30 +451,15 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
             resolved_width_px = resolve_panel_width(size, int(panel_width_px))  # type: ignore[arg-type]
             size_preset = str(size)
 
-        is_dataset = core_adapter.is_dataset(data, ndim=3)
-        recorded = _voxel_size_A(list(data.sampling)[-3:], list(data.units)[-3:]) if is_dataset else [0.0, 0.0, 0.0]
-        if sampling is None and not any(recorded):
-            image_axes(None, units)
-        elif sampling is None and units is not None:
-            _voxel_size_A([1.0, 1.0, 1.0], units)
-        voxel_size_A = [0.0, 0.0, 0.0] if sampling is None else _voxel_size_A(sampling, "angstrom" if units is None else units)
-        if is_dataset:
-            title = title or data.name
-            voxel_size_A = [step or 0.0 for step in stated("sampling", [step or None for step in voxel_size_A], [step or None for step in recorded])]
-            data = core_adapter.as_array(data)
-        data = to_numpy(data)
-        if 0 in data.shape:
-            raise ValueError(f"Empty volume: shape {data.shape}. All dims must be >= 1.")
-        if np.iscomplexobj(data):
-            raise TypeError("Show3DVolume does not accept complex data. Pass np.abs(arr) or np.angle(arr).")
-        data, panel_titles, n_pages, panels_per_page, page_labels = _flatten_pages(data, panel_titles, page_labels)
-        if data.dtype.name in _NATIVE_DTYPES and data.dtype.isnative:
-            volume = np.ascontiguousarray(data)
-        else:
-            with np.errstate(over="ignore", invalid="ignore"):
-                volume = np.ascontiguousarray(data, dtype=np.float32)
-        if volume.dtype.kind == "f" and not _all_finite(volume):
-            raise ValueError("Data contains NaN, inf, or values beyond float32 range. Clean with np.nan_to_num first.")
+        volume, title, panel_titles, n_pages, panels_per_page, page_labels, voxel_size_A = self._ingest_volume(
+            data,
+            title=title,
+            panel_titles=panel_titles,
+            page_labels=page_labels,
+            sampling=sampling,
+            units=units,
+            validate_recorded_units=True,
+        )
         self._data = volume
         normalized_markers = _normalize_markers(markers)
 
@@ -683,9 +518,7 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
                 self.volume_dtype = volume.dtype.name
                 self.volume_bytes = memoryview(volume).cast("B")
 
-        self.observe(self._on_page_change, names=["page_idx"])
-        self.observe(self._on_active_panel_change, names=["active_panel"])
-        self.observe(self._on_export_request_change, names=["export_request"])
+        self._register_common_observers()
 
     def __repr__(self) -> str:
         pages = f"{self.n_pages} pages × " if int(self.n_pages) > 1 else ""
@@ -808,97 +641,12 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
                 self.show_markers = True
         return result
 
-    def state_dict(self) -> dict:
-        """JSON-serializable snapshot of every user-tunable trait (no voxels)."""
-        state = {"_widget": "Show3DVolume"}
-        for key in self._STATE_KEYS:
-            value = getattr(self, key)
-            state[key] = copy.deepcopy(value) if isinstance(value, (dict, list)) else value
-        return state
-
-    def load_state_dict(self, state: dict | str | pathlib.Path) -> None:
-        """Apply a ``state_dict`` snapshot or saved state file onto this widget."""
-        state = dict(read_state(state, "Show3DVolume", ("_widget", *self._STATE_KEYS)))
-        marker = state.pop("_widget", None)
-        if marker is not None and marker != "Show3DVolume":
-            raise ValueError(f"load_state_dict: state was saved from {marker!r}, not Show3DVolume.")
-        if "page_labels" in state and len(state["page_labels"]) != int(self.n_pages):
-            state.pop("page_labels")
-        if "panel_titles" in state and len(state["panel_titles"]) not in (0, int(self.panel_count)):
-            state.pop("panel_titles")
-        if "vmin" in state or "vmax" in state:
-            new_vmin = state.pop("vmin", self.vmin)
-            new_vmax = state.pop("vmax", self.vmax)
-            self.vmin = None
-            self.vmax = None
-            self.vmin = None if new_vmin is None else float(new_vmin)
-            self.vmax = None if new_vmax is None else float(new_vmax)
-        for key, value in state.items():
-            setattr(self, key, value)
-
-    def free(self) -> None:
-        """Release the volume and its synced bytes. Idempotent."""
-        if self._data is None:
-            return
+    def _stop_playback_on_free(self) -> None:
         self.turntable = False
-        self._data = None
-        self.volume_bytes = b""
-        gc.collect()
 
-    def _on_page_change(self, change: dict) -> None:
-        if self._syncing_pages or int(self.n_pages) <= 1 or int(self.panels_per_page) <= 0:
-            return
-        per_page = int(self.panels_per_page)
-        slot = max(0, min(int(self.active_panel) - int(change["old"]) * per_page, per_page - 1))
-        self._syncing_pages = True
-        self.active_panel = int(change["new"]) * per_page + slot
-        self._syncing_pages = False
-
-    def _on_active_panel_change(self, change: dict) -> None:
-        if self._syncing_pages or int(self.n_pages) <= 1 or int(self.panels_per_page) <= 0:
-            return
-        target_page = int(change["new"]) // int(self.panels_per_page)
-        if target_page == int(self.page_idx):
-            return
-        self._syncing_pages = True
-        self.page_idx = target_page
-        self._syncing_pages = False
-
-    # --- HTML export ----------------------------------------------------------------
-
-    _HTML_ENCODINGS = ("full", "uint8")
-
-    def export_html(self, path: str | pathlib.Path | None = None, *, title: str | None = None, encoding: str = "full") -> pathlib.Path:
-        """Write a standalone HTML viewer that opens with no kernel and no network."""
-        if self._data is None:
-            raise ValueError("Cannot export HTML after free(); rebuild the widget first.")
-        return self._write_export_and_report(path, title=title, **self._html_export_choice(encoding, None))
-
-    def _default_html_export_path(self, quantized: bool) -> pathlib.Path:
-        slug = export_slug(self.title, "show3dvolume")
-        mode = "quantized" if quantized else "exact"
-        return pathlib.Path.cwd() / f"{slug}_{'x'.join(map(str, self.volume_shape))}_{mode}.html"
-
-    def _clone_for_html_export(self, *, quantized: bool) -> Self:
-        clone_data = self._data
-        if int(self.n_pages) > 1:
-            clone_data = self._data.reshape(int(self.n_pages), int(self.panels_per_page), *self.volume_shape)
-        clone = type(self)(
-            clone_data,
-            title=self.title,
-            panel_titles=list(self.panel_titles) or None,
-            page_labels=list(self.page_labels) if int(self.n_pages) > 1 else None,
-            sampling=list(self.voxel_size_A) if any(self.voxel_size_A) else None,
-            units="A" if any(self.voxel_size_A) else None,
-            slice_stretch=self.slice_stretch,
-            dim_labels=list(self.dim_labels),
-            offline=quantized,
-        )
-        clone.load_state_dict(self.state_dict())
-        clone.export_enabled = False
-        clone._export_light = True
-        return clone
-
-    def _release_export_clone(self, clone) -> None:
-        clone.free()
-        clone.close()
+    def _clone_kwargs(self, *, quantized: bool) -> dict:
+        return {
+            "sampling": list(self.voxel_size_A) if any(self.voxel_size_A) else None,
+            "units": "A" if any(self.voxel_size_A) else None,
+            "slice_stretch": self.slice_stretch,
+        }

@@ -17,7 +17,7 @@ import traitlets
 
 from quantem.widget.units import axis_step, image_axes, per_axis, unit_entry
 from quantem.widget.adapters import core as core_adapter
-from quantem.widget.colormap import VALID_CMAPS
+from quantem.widget.colormap import validate_cmap
 from quantem.widget.export import HtmlExportMixin
 from quantem.widget.fallback import StaticFallbackMixin
 from quantem.widget.show1d.export import Show1DExport
@@ -314,37 +314,23 @@ class Show1D(Show1DState, Show1DExport, SavedStateMixin, HtmlExportMixin, Static
 
     # --- trait validation: every assignment, from Python or the browser, lands here
 
-    @traitlets.validate("image_cmap", "snapshot_fft_cmap")
-    def _validate_cmap(self, proposal: dict) -> str:
-        """Reject a colormap the browser has no lookup table for, instead of painting with a silent fallback."""
-        name = str(proposal["value"])
-        if name not in VALID_CMAPS:
-            raise ValueError(f"Unknown {proposal['trait'].name} {name!r}. Valid: {sorted(VALID_CMAPS)}")
-        return name
+    _validate_cmap = traitlets.validate("image_cmap", "snapshot_fft_cmap")(
+        lambda widget, proposal: validate_cmap(widget, proposal, exc_type=ValueError)
+    )
 
-    @traitlets.validate("snapshot_contrast_preset")
-    def _validate_snapshot_contrast_preset(self, proposal: dict) -> str:
-        """Accept only the percentile presets the snapshot histogram implements."""
-        name = str(proposal["value"]).strip()
-        if name not in _VALID_SNAPSHOT_CONTRAST_PRESETS:
-            raise ValueError(f"Unknown snapshot_contrast_preset {name!r}. Valid: {sorted(_VALID_SNAPSHOT_CONTRAST_PRESETS)}")
-        return name
-
-    @traitlets.validate("snapshot_overlay_position")
-    def _validate_snapshot_overlay_position(self, proposal: dict) -> str:
-        """Normalise ``top_left`` style spellings to the corner names the browser places labels with."""
-        name = str(proposal["value"]).strip().lower().replace("_", "-")
-        if name not in _VALID_OVERLAY_POSITIONS:
-            raise ValueError(f"snapshot_overlay_position must be one of {sorted(_VALID_OVERLAY_POSITIONS)}, got {proposal['value']!r}")
-        return name
-
-    @traitlets.validate("snapshot_fft_layout")
-    def _validate_snapshot_fft_layout(self, proposal: dict) -> str:
-        """The snapshot FFT is drawn over the image or below it; nothing else."""
-        name = str(proposal["value"]).strip().lower()
-        if name not in {"overlay", "below"}:
-            raise ValueError(f"snapshot_fft_layout must be 'overlay' or 'below', got {proposal['value']!r}")
-        return name
+    @traitlets.validate("snapshot_contrast_preset", "snapshot_overlay_position", "snapshot_fft_layout")
+    def _validate_snapshot_choice(self, proposal: dict) -> str:
+        name = proposal["trait"].name
+        raw = str(proposal["value"]).strip()
+        choices = {
+            "snapshot_contrast_preset": (_VALID_SNAPSHOT_CONTRAST_PRESETS, raw),
+            "snapshot_overlay_position": (_VALID_OVERLAY_POSITIONS, raw.lower().replace("_", "-")),
+            "snapshot_fft_layout": ({"overlay", "below"}, raw.lower()),
+        }
+        allowed, normalized = choices[name]
+        if normalized not in allowed:
+            raise ValueError(f"{name} must be one of {sorted(allowed)}, got {proposal['value']!r}")
+        return normalized
 
     @traitlets.validate("snapshot_contrast_range")
     def _validate_snapshot_contrast_range(self, proposal: dict) -> list[float]:

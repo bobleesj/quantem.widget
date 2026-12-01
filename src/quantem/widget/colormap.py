@@ -19,6 +19,7 @@ from enum import StrEnum
 from pathlib import Path
 
 import numpy as np
+import traitlets
 from matplotlib import colormaps
 
 
@@ -48,6 +49,14 @@ COLORMAP_POINTS = json.loads((Path(__file__).parent / "colormaps.json").read_tex
 def cmap_to_name(value: str | Colormap) -> str:
     """Frontend colormap name for a string or ``Colormap`` member."""
     return value.value if isinstance(value, Colormap) else str(value)
+
+
+def validate_cmap(_widget, proposal: dict, *, exc_type: type[Exception] = traitlets.TraitError) -> str:
+    """Traitlets validator rejecting colormap names outside ``VALID_CMAPS``."""
+    value = str(proposal["value"])
+    if value not in VALID_CMAPS:
+        raise exc_type(f"Unknown {proposal['trait'].name} {value!r}. Valid: {sorted(VALID_CMAPS)}")
+    return value
 
 
 def is_cmap_sequence(value: object) -> bool:

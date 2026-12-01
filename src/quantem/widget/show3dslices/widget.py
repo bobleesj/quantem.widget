@@ -8,108 +8,31 @@ sharing the same cut geometry, contrast and camera.
 """
 
 import copy
-import gc
 import json
 import math
 import pathlib
 from collections.abc import Sequence
 from typing import Self
 
-import anywidget
 import numpy as np
 import traitlets
 
-from quantem.widget.adapters import core as core_adapter
-from quantem.widget.colormap import VALID_CMAPS
-from quantem.widget.export import HtmlExportMixin, export_slug
-from quantem.widget.pages import resolve_page_labels
+from quantem.widget._volume_base import (
+    _NATIVE_DTYPES,
+    _all_finite,
+    _flatten_pages,
+    _voxel_size_A,
+    _VolumeWidgetBase,
+    validate_choice,
+    validate_finite_clamped,
+)
+from quantem.widget.colormap import validate_cmap
 from quantem.widget.show3dslices.alignment import estimate_global_slice_alignment
-from quantem.widget.state import StateFileMixin
-from quantem.widget.units import axis_step, image_axes, per_axis, stated
-from quantem.widget.utils.array import to_numpy
-from quantem.widget.utils.state_io import read_state
-from quantem.widget.utils.ui import validate_display_limits
 
 _SLICE_ALIGNMENT_MODES = frozenset({"off", "auto", "manual"})
-# Sample types the browser and the GPU hold as they are, every value exact: an 8-bit stack costs one byte
-# per voxel in the kernel, the page and the texture instead of four. Any other type is shown as float32.
-_NATIVE_DTYPES = frozenset({"uint8", "int8", "uint16", "int16", "float32"})
 
 
-def _voxel_size_A(sampling: float | Sequence[float], units: str | Sequence[str]) -> list[float]:
-    """Voxel sampling as ``[slice, row, col]`` in Angstrom; a scalar applies to every axis, an axis in frames or pixels gets 0 (no bar).
-
-    The scale bar reads Angstrom: a length in another unit of ``quantem.widget.units`` is converted,
-    and an axis calibrated in something that is not a length (mrad, 1/angstrom) raises.
-    """
-    samples = per_axis(sampling, 3)
-    if len(samples) != 3:
-        raise ValueError(f"sampling must be a scalar or 3 values (slice, row, col), got {len(samples)}")
-    unit_list = per_axis(units, 3)
-    if any(not math.isfinite(float(sample)) or float(sample) < 0 for sample in samples):
-        raise ValueError(f"sampling must be finite and >= 0, got {samples}")
-    axes = []
-    for sample, unit in zip(samples, unit_list):
-        step = axis_step(sample, unit)
-        if step is not None and step[0] != "length":
-            raise ValueError(f"Show3DSlices draws its scale bar in a length; the axis unit {unit!r} is a {step[0]}. "
-                             "Use 'angstrom', 'nm' or 'pm', or 'frame' / 'pixels' for an axis without a length.")
-        axes.append(0.0 if step is None else step[1])
-    return axes
-
-
-def _flatten_pages(
-    data: np.ndarray,
-    panel_titles: Sequence[str] | None,
-    page_labels: Sequence[str | None] | None,
-) -> tuple[np.ndarray, list[str], int, int, list[str]]:
-    """Flatten pages into one ``(panel, slices, rows, cols)`` stack.
-
-    5D input is ``(page, panel, slices, rows, cols)``; a 4D stack with ``page_labels``
-    is one volume per page; a 4D stack without labels is a multi-panel volume
-    and a 3D array is one panel. Returns the flattened stack, one title per
-    flattened panel, ``n_pages``, ``panels_per_page`` (0 when unpaged) and the
-    page labels.
-    """
-    if data.ndim == 3:
-        data = data[None]
-    if data.ndim == 4 and page_labels is not None:
-        data = data[:, None]
-    if data.ndim == 5:
-        n_pages, panels_per_page = int(data.shape[0]), int(data.shape[1])
-        labels = resolve_page_labels(page_labels, [f"Page {idx + 1}" for idx in range(n_pages)], n_pages)
-        if panel_titles is None:
-            slot_titles = ["Volume" if panels_per_page == 1 else f"Panel {idx + 1}" for idx in range(panels_per_page)]
-            titles = slot_titles * n_pages
-        elif len(panel_titles) == panels_per_page:
-            titles = [str(value) for _ in range(n_pages) for value in panel_titles]
-        elif len(panel_titles) == n_pages * panels_per_page:
-            titles = [str(value) for value in panel_titles]
-        else:
-            raise ValueError(
-                f"panel_titles for paged Show3DSlices must have length {panels_per_page} "
-                f"or {n_pages * panels_per_page}, got {len(panel_titles)}"
-            )
-        return data.reshape(n_pages * panels_per_page, *data.shape[2:]), titles, n_pages, panels_per_page, labels
-    if data.ndim != 4:
-        raise ValueError(f"Show3DSlices requires 3D data or 4D panel data, got {data.ndim}D")
-    n_panels = int(data.shape[0])
-    if panel_titles is None:
-        titles = [] if n_panels == 1 else [f"Panel {idx + 1}" for idx in range(n_panels)]
-    else:
-        titles = [str(value) for value in panel_titles]
-        if len(titles) != n_panels:
-            raise ValueError(f"panel_titles length {len(titles)} must match panel_count {n_panels}")
-    return data, titles, 1, 0, []
-
-
-def _all_finite(volume: np.ndarray) -> bool:
-    """True when every value is finite, checked one slice at a time so the boolean mask stays one slice."""
-    flat = volume.reshape(-1, *volume.shape[-2:])
-    return all(bool(np.isfinite(flat[index]).all()) for index in range(flat.shape[0]))
-
-
-class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
+class Show3DSlices(_VolumeWidgetBase):
     """Linked top-slice and oblique vertical-slice viewer for 3D volumes.
 
     Parameters
@@ -184,71 +107,28 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
 
     _esm = pathlib.Path(__file__).parent.parent / "static" / "show3dslices.js"
 
-    # [slices, rows, cols] of one panel's volume
-    volume_shape = traitlets.List(traitlets.Int(), default_value=[1, 1, 1]).tag(sync=True)
-    panel_count = traitlets.CInt(1).tag(sync=True)
-    active_panel = traitlets.CInt(0).tag(sync=True)
-    panel_titles = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
-    n_pages = traitlets.CInt(1).tag(sync=True)
-    page_idx = traitlets.CInt(0).tag(sync=True)
-    panels_per_page = traitlets.CInt(0).tag(sync=True)
-    page_labels = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
     col_index = traitlets.CInt(0).tag(sync=True)
     row_index = traitlets.CInt(0).tag(sync=True)
     slice_index = traitlets.CInt(0).tag(sync=True)
     oblique_angle = traitlets.Float(0.0).tag(sync=True)
     oblique_profile_line = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
-    # The volume's own memory (no copy), in volume_dtype; b"" after free()
-    volume_bytes = traitlets.Any(b"").tag(sync=True)
-    volume_dtype = traitlets.Unicode("float32").tag(sync=True)
-    offline = traitlets.Bool(False).tag(sync=True)
-    # True only on the clone written by export_html: the standalone page renders
-    # on a light background whatever the viewer's OS theme.
-    _export_light = traitlets.Bool(False).tag(sync=True)
-    _offline_min = traitlets.Float(0.0).tag(sync=True)
-    _offline_max = traitlets.Float(1.0).tag(sync=True)
-    title = traitlets.Unicode("").tag(sync=True)
-    show_title = traitlets.Bool(True).tag(sync=True)
-    cmap = traitlets.Unicode("plasma").tag(sync=True)
-    log_scale = traitlets.Bool(False).tag(sync=True)
-    auto_contrast = traitlets.Bool(True).tag(sync=True)
-    vmin = traitlets.Float(None, allow_none=True).tag(sync=True)
-    vmax = traitlets.Float(None, allow_none=True).tag(sync=True)
-    # the [slice, row, col] sampling every panel's scale bar reads
-    voxel_size_A = traitlets.List(traitlets.Float(), default_value=[0.0, 0.0, 0.0]).tag(sync=True)
-    show_scale_bar = traitlets.Bool(True).tag(sync=True)
-    slice_stretch = traitlets.Float(10.0).tag(sync=True)
-    view = traitlets.Unicode("tilted").tag(sync=True)
-    panel_width_px = traitlets.Int(0).tag(sync=True)
-    view_state = traitlets.Dict(default_value={}).tag(sync=True)
-    show_controls = traitlets.Bool(True).tag(sync=True)
-    controls_collapsed = traitlets.Bool(False).tag(sync=True)
     show_crosshair = traitlets.Bool(True).tag(sync=True)
     show_fft = traitlets.Bool(False).tag(sync=True)
     fft_window = traitlets.Bool(False).tag(sync=True)
     fft_colormap = traitlets.Unicode("inferno").tag(sync=True)
     fft_log_scale = traitlets.Bool(False).tag(sync=True)
     fft_auto = traitlets.Bool(True).tag(sync=True)
-    orthographic = traitlets.Bool(False).tag(sync=True)
     smooth = traitlets.Bool(False).tag(sync=True)
-    flip = traitlets.Bool(False).tag(sync=True)
-    show_colorbar = traitlets.Bool(False).tag(sync=True)
-    image_vmin_pct = traitlets.Float(0.0).tag(sync=True)
-    image_vmax_pct = traitlets.Float(100.0).tag(sync=True)
     show_slice_planes = traitlets.Bool(True).tag(sync=True)
     plane_visibility = traitlets.List(traitlets.Bool(), default_value=[True, True]).tag(sync=True)
     slice_alignment = traitlets.Unicode("off").tag(sync=True)
     row_shift_px_per_slice = traitlets.Float(0.0).tag(sync=True)
     col_shift_px_per_slice = traitlets.Float(0.0).tag(sync=True)
     slice_alignment_cached = traitlets.Bool(False).tag(sync=True)
-    # Each panel's own fit, {"row": px, "col": px} per slice ({} until fitted): every page of a series leans its own
-    # way, so "auto" shows the active panel's fit, and a saved page carries them all
     panel_shifts_px_per_slice = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
     slice_alignment_status = traitlets.Unicode("").tag(sync=True)
     _slice_alignment_request = traitlets.Unicode("").tag(sync=True)
-    volume_opacity = traitlets.Float(0.6).tag(sync=True)
     slice_plane_opacity = traitlets.Float(0.25).tag(sync=True)
-    dim_labels = traitlets.List(traitlets.Unicode(), default_value=["slice", "row", "col"]).tag(sync=True)
     playing = traitlets.Bool(False).tag(sync=True)
     reverse = traitlets.Bool(False).tag(sync=True)
     boomerang = traitlets.Bool(True).tag(sync=True)
@@ -269,13 +149,7 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         "reverse", "boomerang", "play_axis", "dim_labels",
     )
 
-    @traitlets.validate("cmap", "fft_colormap")
-    def _validate_cmap(self, proposal: dict) -> str:
-        """Reject unknown colormap names so the JS LUT lookup never misses."""
-        value = str(proposal["value"])
-        if value not in VALID_CMAPS:
-            raise traitlets.TraitError(f"Unknown {proposal['trait'].name} {value!r}. Valid: {sorted(VALID_CMAPS)}")
-        return value
+    _validate_cmap = traitlets.validate("cmap", "fft_colormap")(validate_cmap)
 
     @traitlets.validate("oblique_angle")
     def _validate_oblique_angle(self, proposal: dict) -> float:
@@ -309,10 +183,7 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     @traitlets.validate("slice_alignment")
     def _validate_slice_alignment(self, proposal: dict) -> str:
         """``"off"``, ``"auto"`` or ``"manual"`` in any case; an empty value means off."""
-        value = str(proposal["value"] or "off").strip().lower()
-        if value not in _SLICE_ALIGNMENT_MODES:
-            raise traitlets.TraitError(f"slice_alignment must be one of {sorted(_SLICE_ALIGNMENT_MODES)}, got {proposal['value']!r}")
-        return value
+        return validate_choice("slice_alignment", _SLICE_ALIGNMENT_MODES, proposal["value"], default="off")
 
     @traitlets.validate("row_shift_px_per_slice", "col_shift_px_per_slice")
     def _validate_slice_alignment_shift(self, proposal: dict) -> float:
@@ -322,69 +193,16 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
             raise traitlets.TraitError(f"{proposal['trait'].name} must be finite, got {value}")
         return value
 
-    @traitlets.validate("voxel_size_A")
-    def _validate_voxel_size_A(self, proposal: dict) -> list[float]:
-        """Three finite, non-negative samplings ``[slice, row, col]`` in Angstrom (0 means uncalibrated)."""
-        value = [float(axis) for axis in proposal["value"]]
-        if len(value) != 3 or any(not math.isfinite(axis) or axis < 0 for axis in value):
-            raise traitlets.TraitError(f"voxel_size_A must be 3 finite values >= 0, got {value}")
-        return value
-
-    @traitlets.validate("view")
-    def _validate_view(self, proposal: dict) -> str:
-        if proposal["value"] not in ("tilted", "top", "side"):
-            raise traitlets.TraitError(f'view must be "tilted", "top" or "side", got {proposal["value"]!r}')
-        return proposal["value"]
-
     @traitlets.validate("slice_stretch")
     def _validate_slice_stretch(self, proposal: dict) -> float:
         """Clamp to [1, 50]: below 1 the depth panel collapses, above 50 it fills the page."""
-        value = float(proposal["value"])
-        if not math.isfinite(value):
-            raise traitlets.TraitError(f"slice_stretch must be finite, got {value}")
-        return max(1.0, min(value, 50.0))
-
-    @traitlets.validate("active_panel")
-    def _validate_active_panel(self, proposal: dict) -> int:
-        """Clamp the active panel into the flattened panels."""
-        return max(0, min(int(proposal["value"]), max(0, int(self.panel_count) - 1)))
-
-    @traitlets.validate("page_idx")
-    def _validate_page_idx(self, proposal: dict) -> int:
-        """Clamp the page into the pages."""
-        return max(0, min(int(proposal["value"]), max(0, int(self.n_pages) - 1)))
-
-    @traitlets.validate("panel_titles")
-    def _validate_panel_titles(self, proposal: dict) -> list[str]:
-        """One title per flattened panel, or none."""
-        value = [str(title) for title in proposal["value"]]
-        if len(value) not in (0, int(self.panel_count)):
-            raise traitlets.TraitError(f"panel_titles must be empty or length panel_count={self.panel_count}, got {len(value)}")
-        return value
-
-    @traitlets.validate("page_labels")
-    def _validate_page_labels(self, proposal: dict) -> list[str]:
-        """One label per page, or none."""
-        value = [str(label) for label in proposal["value"]]
-        if len(value) not in (0, int(self.n_pages)):
-            raise traitlets.TraitError(f"page_labels must be empty or length n_pages={self.n_pages}, got {len(value)}")
-        return value
-
-    @traitlets.validate("dim_labels")
-    def _validate_dim_labels(self, proposal: dict) -> list[str]:
-        """Exactly 3 strings; a bare string would silently become single letters."""
-        raw = proposal["value"]
-        if isinstance(raw, (str, bytes)) or len(raw) != 3 or not all(isinstance(label, str) for label in raw):
-            raise traitlets.TraitError(f"dim_labels must be a list of 3 strings, got {raw!r}")
-        return list(raw)
+        return validate_finite_clamped("slice_stretch", proposal["value"], 1.0, 50.0)
 
     @traitlets.validate("slice_index", "row_index", "col_index")
     def _validate_cut_index(self, proposal: dict) -> int:
         """Clamp a cut index into its axis of ``volume_shape``, so a cut never leaves the volume."""
         size = self.volume_shape[("slice_index", "row_index", "col_index").index(proposal["trait"].name)]
         return max(0, min(int(proposal["value"]), max(0, int(size) - 1)))
-
-    _validate_vmin_vmax = traitlets.validate("vmin", "vmax")(validate_display_limits)
 
     def __init__(
         self,
@@ -423,31 +241,9 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         self._slice_alignment_estimates: dict[int, dict] = {}
         self._syncing_plane_visibility = False
         self._syncing_pages = False
-        is_dataset = core_adapter.is_dataset(data, ndim=3)
-        recorded = _voxel_size_A(list(data.sampling)[-3:], list(data.units)[-3:]) if is_dataset else [0.0, 0.0, 0.0]
-        if sampling is None and not any(recorded):
-            # a unit stated with no step, for a volume that records none on any axis, raises as in every image widget
-            image_axes(None, units)
-        voxel_size_A = [0.0, 0.0, 0.0] if sampling is None else _voxel_size_A(sampling, "angstrom" if units is None else units)
-        if is_dataset:
-            title = title or data.name
-            # the dataset is the source of its voxel size, axis by axis: a keyword gives the step of an
-            # axis the dataset does not calibrate (the frame axis of a stack) and may repeat one it does
-            voxel_size_A = [step or 0.0 for step in stated("sampling", [step or None for step in voxel_size_A], [step or None for step in recorded])]
-            data = core_adapter.as_array(data)
-        data = to_numpy(data)
-        if 0 in data.shape:
-            raise ValueError(f"Empty volume: shape {data.shape}. All dims must be >= 1.")
-        if np.iscomplexobj(data):
-            raise TypeError("Show3DSlices does not accept complex data. Pass np.abs(arr) or np.angle(arr).")
-        data, panel_titles, n_pages, panels_per_page, page_labels = _flatten_pages(data, panel_titles, page_labels)
-        if data.dtype.name in _NATIVE_DTYPES and data.dtype.isnative:
-            volume = np.ascontiguousarray(data)
-        else:
-            with np.errstate(over="ignore", invalid="ignore"):
-                volume = np.ascontiguousarray(data, dtype=np.float32)
-        if volume.dtype.kind == "f" and not _all_finite(volume):
-            raise ValueError("Data contains NaN, inf, or values beyond float32 range. Clean with np.nan_to_num first.")
+        volume, title, panel_titles, n_pages, panels_per_page, page_labels, voxel_size_A = self._ingest_volume(
+            data, title=title, panel_titles=panel_titles, page_labels=page_labels, sampling=sampling, units=units,
+        )
         self._data = volume
         with self.hold_sync():
             self.panel_count = volume.shape[0]
@@ -457,7 +253,7 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
             self.page_labels = page_labels
             self.panel_titles = panel_titles
             self.slice_index, self.row_index, self.col_index = (size // 2 for size in self.volume_shape)
-            self.title = str(title)
+            self.title = title
             self.show_title = bool(show_title)
             self.cmap = cmap
             self.voxel_size_A = voxel_size_A
@@ -501,9 +297,7 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
             # each page leans its own way: every panel is fitted now, so each page opens with its own fit
             for panel in range(int(self.panel_count)):
                 self.estimate_slice_alignment(panel=panel, apply=panel == int(self.active_panel))
-        self.observe(self._on_page_change, names=["page_idx"])
-        self.observe(self._on_active_panel_change, names=["active_panel"])
-        self.observe(self._on_export_request_change, names=["export_request"])
+        self._register_common_observers()
         self.observe(self._on_show_slice_planes_change, names=["show_slice_planes"])
         self.observe(self._on_plane_visibility_change, names=["plane_visibility"])
         self.observe(self._on_slice_alignment_request_change, names=["_slice_alignment_request"])
@@ -585,82 +379,10 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         finally:
             self._slice_alignment_request = ""
 
-    # --- state --------------------------------------------------------------------
-
-    def state_dict(self) -> dict:
-        """JSON-serializable snapshot of every user-tunable trait (no pixels)."""
-        state = {"_widget": "Show3DSlices"}
-        for key in self._STATE_KEYS:
-            value = getattr(self, key)
-            state[key] = dict(value) if isinstance(value, dict) else list(value) if isinstance(value, list) else value
-        return state
-
-    def load_state_dict(self, state: dict | str | pathlib.Path) -> None:
-        """Apply a ``state_dict`` snapshot, its envelope or a ``save`` file onto this widget's volume.
-
-        Page topology comes from the data, so ``n_pages`` / ``panels_per_page``
-        are not part of the state, and labels and per-panel fits of the wrong
-        length are dropped. ``vmin`` / ``vmax`` are cleared first so either
-        bound can land regardless of the current limits. A file of another
-        ``schema`` or an unknown key raises before anything is applied.
-        """
-        state = dict(read_state(state, "Show3DSlices", ("_widget", *self._STATE_KEYS)))
-        marker = state.pop("_widget", None)
-        if marker is not None and marker != "Show3DSlices":
-            raise ValueError(f"load_state_dict: state was saved from {marker!r}, not Show3DSlices.")
-        if "page_labels" in state and len(state["page_labels"]) != int(self.n_pages):
-            state.pop("page_labels")
-        for key in ("panel_titles", "panel_shifts_px_per_slice"):
-            if key in state and len(state[key]) not in (0, int(self.panel_count)):
-                state.pop(key)
-        if "vmin" in state or "vmax" in state:
-            new_vmin = state.pop("vmin", self.vmin)
-            new_vmax = state.pop("vmax", self.vmax)
-            self.vmin = None
-            self.vmax = None
-            self.vmin = None if new_vmin is None else float(new_vmin)
-            self.vmax = None if new_vmax is None else float(new_vmax)
-        for key, value in state.items():
-            setattr(self, key, value)
-
-    def free(self) -> None:
-        """Release the volume and its synced bytes.
-
-        ``del widget`` alone does not free memory: traitlets observers pin the
-        widget's refcount. Playback is stopped first so the browser's animation
-        loop tears down before the buffer it reads goes away. Idempotent.
-        """
-        if self._data is None:
-            return
+    def _stop_playback_on_free(self) -> None:
         self.playing = False
-        self._data = None
         self._slice_alignment_estimates.clear()
         self.slice_alignment_cached = False
-        self.volume_bytes = b""
-        gc.collect()
-
-    # --- pages ----------------------------------------------------------------------
-
-    def _on_page_change(self, change: dict) -> None:
-        """Move the active flattened panel to the same slot on the new page."""
-        if self._syncing_pages or int(self.n_pages) <= 1 or int(self.panels_per_page) <= 0:
-            return
-        per_page = int(self.panels_per_page)
-        slot = max(0, min(int(self.active_panel) - int(change["old"]) * per_page, per_page - 1))
-        self._syncing_pages = True
-        self.active_panel = int(change["new"]) * per_page + slot
-        self._syncing_pages = False
-
-    def _on_active_panel_change(self, change: dict) -> None:
-        """Keep ``page_idx`` in step when a caller selects an absolute panel."""
-        if self._syncing_pages or int(self.n_pages) <= 1 or int(self.panels_per_page) <= 0:
-            return
-        target_page = int(change["new"]) // int(self.panels_per_page)
-        if target_page == int(self.page_idx):
-            return
-        self._syncing_pages = True
-        self.page_idx = target_page
-        self._syncing_pages = False
 
     def _on_plane_visibility_change(self, change: dict) -> None:
         """The 3D view's master toggle mirrors "any plane visible"."""
@@ -684,49 +406,5 @@ class Show3DSlices(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         self.plane_visibility = [visible, visible]
         self._syncing_plane_visibility = False
 
-    # --- HTML export ----------------------------------------------------------------
-
-    _HTML_ENCODINGS = ("full", "uint8")
-
-    def export_html(self, path: str | pathlib.Path | None = None, *, title: str | None = None, encoding: str = "full") -> pathlib.Path:
-        """Write a standalone HTML viewer that opens with no kernel and no network.
-
-        ``encoding="full"`` embeds the exact volume in its own type; ``"uint8"`` packs
-        it against the global range for a file about a quarter the size. The
-        default path is the kernel cwd with the title, volume shape and
-        encoding in the name.
-        """
-        if self._data is None:
-            raise ValueError("Cannot export HTML after free(); rebuild the widget first.")
-        return self._write_export_and_report(path, title=title, **self._html_export_choice(encoding, None))
-
-    def _default_html_export_path(self, quantized: bool) -> pathlib.Path:
-        """File in the kernel cwd named after the title, volume shape and encoding (``HtmlExportMixin`` hook)."""
-        slug = export_slug(self.title, "show3dslices")
-        mode = "quantized" if quantized else "exact"
-        return pathlib.Path.cwd() / f"{slug}_{'x'.join(map(str, self.volume_shape))}_{mode}.html"
-
-    def _clone_for_html_export(self, *, quantized: bool) -> Self:
-        """An export-only copy with the current display state and the requested packing."""
-        clone_data = self._data
-        if int(self.n_pages) > 1:
-            clone_data = self._data.reshape(int(self.n_pages), int(self.panels_per_page), *self.volume_shape)
-        clone = type(self)(
-            clone_data,
-            title=self.title,
-            panel_titles=list(self.panel_titles) or None,
-            page_labels=list(self.page_labels) if int(self.n_pages) > 1 else None,
-            sampling=list(self.voxel_size_A),
-            units="A",
-            dim_labels=list(self.dim_labels),
-            offline=quantized,
-        )
-        clone.load_state_dict(self.state_dict())
-        clone.export_enabled = False
-        clone._export_light = True
-        return clone
-
-    def _release_export_clone(self, clone) -> None:
-        """Free the clone's volume copy (observers pin a widget, so ``close`` alone would keep it), then close its model."""
-        clone.free()
-        clone.close()
+    def _clone_kwargs(self, *, quantized: bool) -> dict:
+        return {"sampling": list(self.voxel_size_A), "units": "A"}

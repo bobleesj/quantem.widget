@@ -118,7 +118,12 @@ def resolve_mode(
     return resolved
 
 
-def reject_unknown_kwargs(widget_class: type, kwargs: Mapping[str, object], owned: Mapping[str, str] | None = None) -> None:
+def reject_unknown_kwargs(
+    widget_class: type,
+    kwargs: Mapping[str, object],
+    owned: Mapping[str, str] | None = None,
+    suffix: str = "",
+) -> None:
     """Raise TypeError naming every keyword that is neither a parameter nor a trait of ``widget_class``.
 
     Widgets pass leftover keywords to ``anywidget.AnyWidget.__init__`` so any
@@ -131,10 +136,10 @@ def reject_unknown_kwargs(widget_class: type, kwargs: Mapping[str, object], owne
     """
     unknown = sorted(set(kwargs) - set(widget_class.class_trait_names()))
     if len(unknown) == 1:
-        raise TypeError(f"{widget_class.__name__}() got an unexpected keyword argument {unknown[0]!r}")
+        raise TypeError(f"{widget_class.__name__}() got an unexpected keyword argument {unknown[0]!r}{suffix}")
     if unknown:
         names = ", ".join(repr(name) for name in unknown)
-        raise TypeError(f"{widget_class.__name__}() got unexpected keyword arguments {names}")
+        raise TypeError(f"{widget_class.__name__}() got unexpected keyword arguments {names}{suffix}")
     for name in sorted(set(kwargs) & set(owned or {})):
         owner = owned[name]
         if owner == "data":

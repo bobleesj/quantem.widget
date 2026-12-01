@@ -567,7 +567,7 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
         # Every check and the file read run before super().__init__ opens the widget model, so a
         # refused input (a bad argument, a file above the memory ceiling, a state of another schema)
         # leaves no model behind.
-        state = None if state is None else read_state(state, "Show4DSTEM", (*self._STATE_KEYS, *self._LIST_STATE_KEYS))
+        state = None if state is None else read_state(state, "Show4DSTEM", self._STATE_KEYS)
         if offline_dtype not in ("uint8", "uint16"):
             raise ValueError(
                 f"offline_dtype must be 'uint8' or 'uint16', got {offline_dtype!r}. "
@@ -1074,15 +1074,8 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
         "compare_grid_width_px", "compare_max_panels", "compare_group_mode", "compare_page_idx",
         "compare_dp_mode", "profile_width", "frame_idx", "frame_dim_label", "frame_loop", "frame_fps",
         "frame_reverse", "frame_boomerang",
+        "compare_panel_order", "compare_hidden_panels", "compare_starred_panels", "profile_line", "frame_labels",
     )
-    _LIST_STATE_KEYS = ("compare_panel_order", "compare_hidden_panels", "compare_starred_panels", "profile_line", "frame_labels")
-
-    def state_dict(self) -> dict:
-        """The display state (cursor, ROI, colormaps, layout); no pixel data."""
-        state = {key: getattr(self, key) for key in self._STATE_KEYS}
-        for key in self._LIST_STATE_KEYS:
-            state[key] = list(getattr(self, key))
-        return state
 
     def load_state_dict(self, state) -> None:
         """Restore a ``state_dict``, its envelope or a ``save`` file; positions and the dataset index are clamped to this data.
@@ -1090,7 +1083,7 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
         A file of another ``schema`` or a key ``state_dict`` does not write
         raises before anything is applied.
         """
-        state = read_state(state, "Show4DSTEM", (*self._STATE_KEYS, *self._LIST_STATE_KEYS))
+        state = read_state(state, "Show4DSTEM", self._STATE_KEYS)
         normalisers = {
             "view_mode": self._normalize_view_mode,
             "compare_dp_mode": self._normalize_compare_dp_mode,
@@ -2988,65 +2981,18 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
             return pattern
         return None
 
-    def _handle_detector_request(self, _widget, content, _buffers) -> None:
-        """Accept one center request before its synchronous image computation."""
-        if not isinstance(content, dict) or content.get("type") != "show4dstem_detector":
+    def _run_detector_receipt_request(self, content, *, kind: str, receipt_type: str, context: str, label: str, apply) -> None:
+        if not isinstance(content, dict) or content.get("type") != kind:
             return
         _say_request(content)
         receipt = {key: content.get(key) for key in ("view", "epoch", "seq")}
-        receipt["type"] = "show4dstem_detector_receipt"
+        receipt["type"] = receipt_type
         try:
-            context = "frame_idx vi_source view_mode compare_page_idx roi_mode roi_radius roi_radius_inner roi_width roi_height"
-            if (content.get("version") != 1 or self.comm is None
-                    or (self._data is None and not self._has_preview_detector())):
-                raise ValueError("The detector request is stale; reopen the viewer.")
+            if content.get("version") != 1 or self.comm is None or (self._data is None and not self._has_preview_detector()):
+                raise ValueError(f"The {label} request is stale; reopen the viewer.")
             if content.get("context") != self._interaction_context(context):
-                raise ValueError("Detector settings changed before this request was accepted.")
-            row, col = map(float, content["center"])
-            if not self._detector_center_in_bounds(row, col):
-                raise ValueError("The detector center must lie inside the diffraction pattern.")
-            self.send(dict(receipt, status="accepted"))
-            self._last_interaction_at = time.monotonic()
-            with self.hold_sync(), self.hold_trait_notifications():
-                self.roi_active = True
-                self.roi_center = [row, col]
-            self._on_roi_change()
-            if self._multiple_view_active() and not self.compare_virtual_image_bytes:
-                raise RuntimeError(self.compare_status)
-        except (KeyError, TypeError, ValueError, RuntimeError, MemoryError) as error:
-            self._roi_seen = None
-            _say_refused(receipt, error)
-            self.send(dict(receipt, status="rejected", error=str(error)))
-        else:
-            self.send(dict(receipt, status="complete"))
-
-    def _handle_detector_radius_request(self, _widget, content, _buffers) -> None:
-        """Acknowledge a detector resize before computing its complete image."""
-        if not isinstance(content, dict) or content.get("type") != "show4dstem_detector_radius":
-            return
-        _say_request(content)
-        receipt = {key: content.get(key) for key in ("view", "epoch", "seq")}
-        receipt["type"] = "show4dstem_detector_radius_receipt"
-        try:
-            context = (
-                "frame_idx vi_source view_mode compare_page_idx roi_mode "
-                "roi_center_row roi_center_col"
-            )
-            if (content.get("version") != 1 or self.comm is None
-                    or (self._data is None and not self._has_preview_detector())):
-                raise ValueError("The radius request is stale; reopen the viewer.")
-            if content.get("context") != self._interaction_context(context):
-                raise ValueError("Detector settings changed before this radius request was accepted.")
-            outer, inner = map(float, content["radii"])
-            if not (math.isfinite(outer) and math.isfinite(inner) and 0 <= inner < outer):
-                raise ValueError(
-                    f"Use finite detector radii with 0 <= inner < outer; got {inner}, {outer}."
-                )
-            self.send(dict(receipt, status="accepted"))
-            self._last_interaction_at = time.monotonic()
-            with self.hold_sync(), self.hold_trait_notifications():
-                self.roi_radius, self.roi_radius_inner = outer, inner
-                self.roi_active = True
+                raise ValueError(f"Detector settings changed before this {label} request was accepted.")
+            apply(content, receipt)
             self._on_roi_change()
             if self._multiple_view_active() and not self.compare_virtual_image_bytes:
                 raise RuntimeError(self.compare_status)
@@ -3056,6 +3002,48 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
             self.send(dict(receipt, status="rejected", error=str(error)))
         else:
             self.send(dict(receipt, status="complete"))
+
+    def _handle_detector_request(self, _widget, content, _buffers) -> None:
+        """Accept one center request before its synchronous image computation."""
+        def apply(msg, receipt):
+            row, col = map(float, msg["center"])
+            if not self._detector_center_in_bounds(row, col):
+                raise ValueError("The detector center must lie inside the diffraction pattern.")
+            self.send(dict(receipt, status="accepted"))
+            self._last_interaction_at = time.monotonic()
+            with self.hold_sync(), self.hold_trait_notifications():
+                self.roi_active = True
+                self.roi_center = [row, col]
+
+        self._run_detector_receipt_request(
+            content,
+            kind="show4dstem_detector",
+            receipt_type="show4dstem_detector_receipt",
+            context="frame_idx vi_source view_mode compare_page_idx roi_mode roi_radius roi_radius_inner roi_width roi_height",
+            label="detector",
+            apply=apply,
+        )
+
+    def _handle_detector_radius_request(self, _widget, content, _buffers) -> None:
+        """Acknowledge a detector resize before computing its complete image."""
+        def apply(msg, receipt):
+            outer, inner = map(float, msg["radii"])
+            if not (math.isfinite(outer) and math.isfinite(inner) and 0 <= inner < outer):
+                raise ValueError(f"Use finite detector radii with 0 <= inner < outer; got {inner}, {outer}.")
+            self.send(dict(receipt, status="accepted"))
+            self._last_interaction_at = time.monotonic()
+            with self.hold_sync(), self.hold_trait_notifications():
+                self.roi_radius, self.roi_radius_inner = outer, inner
+                self.roi_active = True
+
+        self._run_detector_receipt_request(
+            content,
+            kind="show4dstem_detector_radius",
+            receipt_type="show4dstem_detector_radius_receipt",
+            context="frame_idx vi_source view_mode compare_page_idx roi_mode roi_center_row roi_center_col",
+            label="radius",
+            apply=apply,
+        )
 
     def __repr__(self) -> str:
         """Shape, calibration, cursor and title on one line."""

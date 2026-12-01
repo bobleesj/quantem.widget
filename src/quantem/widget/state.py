@@ -80,7 +80,17 @@ class LiveMountMixin:
 
 
 class StateFileMixin:
-    """``save`` for every widget with a ``state_dict``."""
+    """``state_dict`` and ``save`` for every widget listing ``_STATE_KEYS``."""
+
+    _STATE_KEYS: tuple[str, ...] = ()
+
+    def state_dict(self) -> dict:
+        """JSON-serializable snapshot of user-tunable traits (no pixel buffers)."""
+        state = {}
+        for key in self._STATE_KEYS:
+            value = getattr(self, key)
+            state[key] = list(value) if isinstance(value, list) else dict(value) if isinstance(value, dict) else value
+        return state
 
     def save(self, path: str | pathlib.Path) -> None:
         """Write the display state (not the pixels) to a versioned JSON file.

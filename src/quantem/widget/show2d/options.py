@@ -63,65 +63,65 @@ def _finite_values(value: object, *, count: int, message: str) -> list[float]:
     return [float(item) for item in values]
 
 
-def _normalize_panel_title_style(style: Mapping[str, object] | None) -> dict[str, object]:
-    """Normalize JSON-safe panel-title chrome options."""
+def _normalize_style_mapping(
+    style: Mapping[str, object] | None,
+    *,
+    name: str,
+    allowed_keys: frozenset[str],
+    float_keys: frozenset[str],
+    positive_keys: frozenset[str] = frozenset(),
+    non_negative_keys: frozenset[str] = frozenset(),
+) -> dict[str, object]:
+    """Normalize JSON-safe style option mappings (panel title chrome or scale bar)."""
     if style is None:
         return {}
     if not isinstance(style, Mapping):
-        raise TypeError(f"panel_title_style must be a mapping, got {type(style).__name__}")
+        raise TypeError(f"{name} must be a mapping, got {type(style).__name__}")
     out: dict[str, object] = {}
     for key, value in style.items():
         key_text = str(key)
-        if key_text not in _PANEL_TITLE_STYLE_KEYS:
-            raise ValueError(
-                "panel_title_style keys must be one of "
-                f"{sorted(_PANEL_TITLE_STYLE_KEYS)}, got {key_text!r}"
-            )
-        if value is None:
-            continue
-        if key_text in {"border_width", "pad_x", "pad_y", "radius", "opacity", "outline_width", "x", "y"}:
-            out[key_text] = float(value)
-        elif key_text == "offset":
-            out[key_text] = _finite_values(value, count=2, message="panel_title_style offset must contain two finite values")
-        elif key_text == "font_weight":
-            out[key_text] = int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value)
-        else:
-            out[key_text] = str(value)
-    return out
-
-
-def _normalize_scale_bar_style(style: Mapping[str, object] | None) -> dict[str, object]:
-    """Normalize JSON-safe scale-bar style options."""
-    if style is None:
-        return {}
-    if not isinstance(style, Mapping):
-        raise TypeError(f"scale_bar_style must be a mapping, got {type(style).__name__}")
-    out: dict[str, object] = {}
-    for key, value in style.items():
-        key_text = str(key)
-        if key_text not in _SCALE_BAR_STYLE_KEYS:
-            raise ValueError(
-                "scale_bar_style keys must be one of "
-                f"{sorted(_SCALE_BAR_STYLE_KEYS)}, got {key_text!r}"
-            )
+        if key_text not in allowed_keys:
+            raise ValueError(f"{name} keys must be one of {sorted(allowed_keys)}, got {key_text!r}")
         if value is None:
             continue
         if key_text == "offset":
-            out[key_text] = _finite_values(value, count=2, message="scale_bar_style offset must contain two finite values")
-        elif key_text in {"label_gap", "font_size", "outline_width", "bar_height", "bar_width"}:
+            out[key_text] = _finite_values(value, count=2, message=f"{name} offset must contain two finite values")
+        elif key_text in float_keys:
             number = float(value)
-            if not np.isfinite(number):
-                raise ValueError(f"scale_bar_style {key_text} must be finite, got {value!r}")
-            if key_text in {"font_size", "bar_height", "bar_width"} and number <= 0:
-                raise ValueError(f"scale_bar_style {key_text} must be > 0, got {value!r}")
-            if key_text == "outline_width" and number < 0:
-                raise ValueError(f"scale_bar_style outline_width must be >= 0, got {value!r}")
+            if (positive_keys or non_negative_keys) and not np.isfinite(number):
+                raise ValueError(f"{name} {key_text} must be finite, got {value!r}")
+            if key_text in positive_keys and number <= 0:
+                raise ValueError(f"{name} {key_text} must be > 0, got {value!r}")
+            if key_text in non_negative_keys and number < 0:
+                raise ValueError(f"{name} {key_text} must be >= 0, got {value!r}")
             out[key_text] = number
         elif key_text == "font_weight":
             out[key_text] = int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value)
         else:
             out[key_text] = str(value)
     return out
+
+
+def _normalize_panel_title_style(style: Mapping[str, object] | None) -> dict[str, object]:
+    """Normalize JSON-safe panel-title chrome options."""
+    return _normalize_style_mapping(
+        style,
+        name="panel_title_style",
+        allowed_keys=_PANEL_TITLE_STYLE_KEYS,
+        float_keys=frozenset({"border_width", "pad_x", "pad_y", "radius", "opacity", "outline_width", "x", "y"}),
+    )
+
+
+def _normalize_scale_bar_style(style: Mapping[str, object] | None) -> dict[str, object]:
+    """Normalize JSON-safe scale-bar style options."""
+    return _normalize_style_mapping(
+        style,
+        name="scale_bar_style",
+        allowed_keys=_SCALE_BAR_STYLE_KEYS,
+        float_keys=frozenset({"label_gap", "font_size", "outline_width", "bar_height", "bar_width"}),
+        positive_keys=frozenset({"font_size", "bar_height", "bar_width"}),
+        non_negative_keys=frozenset({"outline_width"}),
+    )
 
 
 def _normalize_marker_mapping(markers: Mapping[object, object] | None, *, name: str) -> dict[str, str]:
@@ -545,50 +545,73 @@ def _normalize_panel_annotation_spec(spec: object, *, panel: int) -> dict[str, o
     return out
 
 
+def _group_panel_specs(
+    specs: Sequence[object] | Mapping[object, object] | object | None,
+    *,
+    n_items: int,
+    labels: Sequence[str] | None,
+    option: str,
+    entry_keys: frozenset[str],
+    is_spec,
+    normalize_spec,
+    require_nonempty_text: bool = False,
+    allow_broadcast_scalar: bool = False,
+) -> list[list[dict[str, object]]]:
+    if specs is None:
+        return []
+    grouped: list[list[dict[str, object]]] = [[] for _ in range(int(n_items))]
+
+    def add(panel: int, value: object) -> None:
+        values = value if isinstance(value, (list, tuple)) else [value]
+        for item in values:
+            normalized = normalize_spec(item, panel=panel)
+            if normalized is not None and (not require_nonempty_text or normalized.get("text", "")):
+                grouped[panel].append(normalized)
+
+    if isinstance(specs, Mapping) and not is_spec(specs):
+        for raw_panel, value in specs.items():
+            add(_panel_target_index(raw_panel, labels=labels, n_items=n_items, option=option, entry_keys=entry_keys), value)
+        return grouped
+    if isinstance(specs, Mapping) and "panel" in specs:
+        add(_panel_target_index(specs["panel"], labels=labels, n_items=n_items, option=option), specs)
+        return grouped
+    if isinstance(specs, Mapping) or (allow_broadcast_scalar and isinstance(specs, str)):
+        for panel in range(int(n_items)):
+            add(panel, specs)
+        return grouped
+
+    raw = list(specs)  # type: ignore[arg-type]
+    if not raw:
+        return []
+    if not allow_broadcast_scalar:
+        flat_with_panel = any(isinstance(item, Mapping) and "panel" in item for item in raw)
+        if all(is_spec(item) for item in raw) and not flat_with_panel:
+            for panel in range(int(n_items)):
+                for item in raw:
+                    add(panel, item)
+            return grouped
+    _route_panel_list(raw, add, n_items=n_items, labels=labels, option=option)
+    return grouped
+
+
 def _normalize_panel_annotations(
     panel_annotations: Sequence[object] | Mapping[object, object] | object | None,
     *,
     n_items: int,
     labels: Sequence[str] | None = None,
 ) -> list[list[dict[str, object]]]:
-    """Normalize per-panel annotation labels.
-
-    Accepted forms are:
-    - one annotation mapping/string, broadcast to all panels;
-    - a per-panel sequence whose entries are an annotation, list of annotations,
-      or ``None``;
-    - a flat sequence of mappings that include ``panel=...``;
-    - a mapping from panel index/label to one annotation or a list of them.
-    """
-    if panel_annotations is None:
-        return []
-    grouped: list[list[dict[str, object]]] = [[] for _ in range(int(n_items))]
-
-    def add(panel: int, value: object) -> None:
-        """Append one annotation, or each of a list, to ``panel``; empty text draws nothing so it is dropped."""
-        values = value if isinstance(value, (list, tuple)) else [value]
-        for item in values:
-            normalized = _normalize_panel_annotation_spec(item, panel=panel)
-            if normalized is not None and normalized.get("text", ""):
-                grouped[panel].append(normalized)
-
-    if isinstance(panel_annotations, Mapping) and not _is_annotation_spec(panel_annotations):
-        for raw_panel, value in panel_annotations.items():
-            add(_panel_target_index(raw_panel, labels=labels, n_items=n_items, option="panel_annotations", entry_keys=_ANNOTATION_STYLE_KEYS), value)
-        return grouped
-    if isinstance(panel_annotations, Mapping) and "panel" in panel_annotations:
-        add(_panel_target_index(panel_annotations["panel"], labels=labels, n_items=n_items, option="panel_annotations"), panel_annotations)
-        return grouped
-    if isinstance(panel_annotations, (str, Mapping)):
-        for panel in range(int(n_items)):
-            add(panel, panel_annotations)
-        return grouped
-
-    raw = list(panel_annotations)
-    if not raw:
-        return []
-    _route_panel_list(raw, add, n_items=n_items, labels=labels, option="panel_annotations")
-    return grouped
+    """Normalize per-panel annotation labels."""
+    return _group_panel_specs(
+        panel_annotations,
+        n_items=n_items,
+        labels=labels,
+        option="panel_annotations",
+        entry_keys=_ANNOTATION_STYLE_KEYS,
+        is_spec=_is_annotation_spec,
+        normalize_spec=_normalize_panel_annotation_spec,
+        require_nonempty_text=True,
+        allow_broadcast_scalar=True,
+    )
 
 
 def _route_panel_list(
@@ -755,49 +778,16 @@ def _normalize_panel_overlays(
     n_items: int,
     labels: Sequence[str] | None = None,
 ) -> list[list[dict[str, object]]]:
-    """Normalize per-panel circle/rect overlays.
-
-    Accepted forms mirror ``panel_annotations``:
-    one overlay mapping broadcasts to all panels; a mapping keyed by panel
-    index/label targets specific panels; a per-panel list aligns with panels;
-    and a flat list of mappings with ``panel=...`` can target arbitrary panels.
-    """
-    if panel_overlays is None:
-        return []
-    grouped: list[list[dict[str, object]]] = [[] for _ in range(int(n_items))]
-
-    def add(panel: int, value: object) -> None:
-        """Append one overlay, or each of a list, to ``panel``."""
-        values = value if isinstance(value, (list, tuple)) else [value]
-        for item in values:
-            normalized = _normalize_panel_overlay_spec(item, panel=panel)
-            if normalized is not None:
-                grouped[panel].append(normalized)
-
-    if isinstance(panel_overlays, Mapping) and not _is_overlay_spec(panel_overlays):
-        for raw_panel, value in panel_overlays.items():
-            add(_panel_target_index(raw_panel, labels=labels, n_items=n_items, option="panel_overlays", entry_keys=_OVERLAY_STYLE_KEYS), value)
-        return grouped
-    if isinstance(panel_overlays, Mapping):
-        if "panel" in panel_overlays:
-            add(_panel_target_index(panel_overlays["panel"], labels=labels, n_items=n_items, option="panel_overlays"), panel_overlays)
-        else:
-            for panel in range(int(n_items)):
-                add(panel, panel_overlays)
-        return grouped
-
-    raw = list(panel_overlays)
-    if not raw:
-        return []
-    flat_with_panel = any(isinstance(item, Mapping) and "panel" in item for item in raw)
-    if all(_is_overlay_spec(item) for item in raw) and not flat_with_panel:
-        # A flat list of shapes without panel= draws every shape on every panel.
-        for panel in range(int(n_items)):
-            for item in raw:
-                add(panel, item)
-        return grouped
-    _route_panel_list(raw, add, n_items=n_items, labels=labels, option="panel_overlays")
-    return grouped
+    """Normalize per-panel circle/rect overlays."""
+    return _group_panel_specs(
+        panel_overlays,
+        n_items=n_items,
+        labels=labels,
+        option="panel_overlays",
+        entry_keys=_OVERLAY_STYLE_KEYS,
+        is_spec=_is_overlay_spec,
+        normalize_spec=_normalize_panel_overlay_spec,
+    )
 
 
 def _validate_panel_overlays_trait(widget, proposal: dict) -> list[list[dict]]:

@@ -14,7 +14,6 @@ needs ``quantem.diffraction.Crystal`` and ``bloch``.
 
 from __future__ import annotations
 
-import json
 import math
 import pathlib
 from collections.abc import Sequence
@@ -30,11 +29,12 @@ from quantem.widget._diffraction_sim_crystal import (
     preset_crystal,
     require_crystal_tools,
 )
+from quantem.widget.colormap import colormap_names
 from quantem.widget.export import HtmlExportMixin, export_slug
 from quantem.widget.fallback import StaticFallbackMixin
+from quantem.widget.state import SavedStateMixin
 from quantem.widget.utils.state_io import (
     resolve_widget_version,
-    save_state_file,
     unwrap_state_payload,
 )
 
@@ -121,36 +121,18 @@ _RANGES: dict[str, tuple[float, float, str, bool]] = {
 _MAX_CELLS = 6
 
 
-#: Colormaps compiled into the frontend bundle (synced from quantem.gpu at build time), used
-#: when quantem.gpu is not installed; a test checks it against quantem.gpu when it is.
-_FRONTEND_COLORMAPS = (
-    "gray",
-    "viridis",
-    "plasma",
-    "inferno",
-    "magma",
-    "magenta",
-    "hot",
-    "hsv",
-    "turbo",
-    "RdBu",
-    "cividis",
-    "seismic",
-    "RdBu_r",
-    "twilight",
-    "twilight_shifted",
-)
+_FRONTEND_COLORMAPS = colormap_names()
 
 
 def _colormap_names() -> tuple[str, ...]:
     """Colormaps of the shared frontend set, plus their ``_r`` reversals. Does not need
     quantem.gpu at runtime."""
     try:
-        from quantem.gpu.display import colormap_names
+        from quantem.gpu.display import colormap_names as gpu_colormap_names
     except ImportError:
         names = _FRONTEND_COLORMAPS
     else:
-        names = tuple(colormap_names())
+        names = tuple(gpu_colormap_names())
     reversed_names = tuple(
         f"{n}_r" for n in names if not n.endswith("_r") and f"{n}_r" not in names
     )
@@ -181,7 +163,7 @@ def quantem_colormap_luts() -> dict[str, list[int]]:
     return out
 
 
-class DiffractionSim(StaticFallbackMixin, HtmlExportMixin, anywidget.AnyWidget):
+class DiffractionSim(SavedStateMixin, StaticFallbackMixin, HtmlExportMixin, anywidget.AnyWidget):
     """Interactive unit cell and diffraction pattern simulator.
 
     The left panel draws the unit cell, the right panel the diffraction
@@ -341,6 +323,7 @@ class DiffractionSim(StaticFallbackMixin, HtmlExportMixin, anywidget.AnyWidget):
     _static_fallback_jpeg = traitlets.Unicode("").tag(sync=True)
     _static_fallback_mime = traitlets.Unicode("image/png").tag(sync=True)
     _UNSAVED_HEAVY_KEYS = ("kossel_json", "export_payload")
+    _STATE_KEYS = _STATE_KEYS
 
     widget_version = traitlets.Unicode("unknown").tag(sync=True)
     title = traitlets.Unicode("Diffraction Simulator").tag(sync=True)
@@ -436,7 +419,7 @@ class DiffractionSim(StaticFallbackMixin, HtmlExportMixin, anywidget.AnyWidget):
         state: dict[str, Any] | str | pathlib.Path | None = None,
     ) -> None:
         require_crystal_tools()
-        saved = self._resolve_state(state) if state is not None else None
+        saved = unwrap_state_payload(state, expected_widget=_WIDGET_NAME) if state is not None else None
         if saved is not None:
             if crystal is None and saved.get("preset") in PRESETS:
                 crystal = saved["preset"]
@@ -796,33 +779,6 @@ class DiffractionSim(StaticFallbackMixin, HtmlExportMixin, anywidget.AnyWidget):
 
     # ------------------------------------------------------------------
     # state
-    @staticmethod
-    def _resolve_state(state: dict[str, Any] | str | pathlib.Path) -> dict[str, Any]:
-        if isinstance(state, (str, pathlib.Path)):
-            return unwrap_state_payload(
-                json.loads(pathlib.Path(state).read_text()),
-                require_envelope=True,
-                expected_widget=_WIDGET_NAME,
-            )
-        return unwrap_state_payload(state, expected_widget=_WIDGET_NAME)
-
-    def state_dict(self) -> dict[str, Any]:
-        """Return the settings that restore the view, as a plain dict.
-
-        Returns
-        -------
-        dict
-            Trait name to value for the crystal preset, beam energy,
-            orientation, mode and every display setting. The reflection list,
-            Kikuchi reference pattern and colormap tables are derived data and
-            are not included.
-        """
-        state = {}
-        for key in _STATE_KEYS:
-            value = getattr(self, key)
-            state[key] = list(value) if isinstance(value, list) else value
-        return state
-
     def load_state_dict(self, state: dict[str, Any]) -> DiffractionSim:
         """Apply settings from :meth:`state_dict`; unknown keys are ignored.
 
@@ -865,26 +821,6 @@ class DiffractionSim(StaticFallbackMixin, HtmlExportMixin, anywidget.AnyWidget):
                     continue
                 setattr(self, key, list(value) if isinstance(value, tuple) else value)
         return self
-
-    def save(self, path: str | pathlib.Path) -> None:
-        """Write the settings of :meth:`state_dict` to a versioned JSON file.
-
-        Parameters
-        ----------
-        path : str or pathlib.Path
-            Destination file. Missing parent directories are created.
-        """
-        save_state_file(path, _WIDGET_NAME, self.state_dict())
-
-    # ------------------------------------------------------------------
-    # saved-notebook state
-    def get_state(self, key=None, drop_defaults=False):
-        """Return full saved state, or an untrimmed targeted live update."""
-        state = super().get_state(key=key, drop_defaults=drop_defaults)
-        if key is None and not self._save_state:
-            for heavy_key in self._UNSAVED_HEAVY_KEYS:
-                state.pop(heavy_key, None)
-        return state
 
     def _static_png_b64(self, max_px: int = 512) -> str | None:
         """Return the frontend PNG of both panels, or ``None`` before the first capture."""

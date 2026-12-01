@@ -1477,29 +1477,15 @@ def _prepare_show4dstem_webgpu_output_dir(out_dir: pathlib.Path) -> bool:
 
 def _link_show4dstem_h5_family(out_dir: pathlib.Path, master: pathlib.Path, label: str) -> None:
     """Symlink a master and same-prefix data chunks under an anonymous label."""
+    from quantem.widget.io.links import replace_link
 
     source_master = master.expanduser().resolve()
     source_prefix = source_master.name[: -len("_master.h5")]
     master_link = out_dir / f"{label}_master.h5"
-    _replace_symlink(master_link, source_master)
+    replace_link(master_link, source_master)
     for data_file in sorted(source_master.parent.glob(f"{source_prefix}_data_*.h5")):
         data_link = out_dir / data_file.name.replace(source_prefix, label, 1)
-        _replace_symlink(data_link, data_file.resolve())
-
-
-def _replace_symlink(link: pathlib.Path, target: pathlib.Path) -> None:
-    """Replace only link artifacts; never overwrite a real data file.
-
-    A symlink where the OS allows one; on Windows without the symlink
-    privilege a hardlink, else a copy.
-    """
-    from quantem.widget.io.links import place_link, replaceable
-
-    if link.exists() or link.is_symlink():
-        if not replaceable(link, target):
-            raise ValueError(f"refusing to replace non-symlink artifact file: {link}")
-        link.unlink()
-    place_link(link, target)
+        replace_link(data_link, data_file.resolve())
 
 
 def _lossless_pack_dtype(counts, stem: str) -> str:

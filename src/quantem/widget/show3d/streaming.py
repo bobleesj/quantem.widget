@@ -9,13 +9,12 @@ the complete stack, and a view that mounts later or loses a transfer asks
 for one full resend.
 """
 
-import threading
 import time
 from typing import Self
 
 import numpy as np
 
-from quantem.widget.live_display import DisplayCredits, LiveDisplayWorker
+from quantem.widget.live_display import LiveStreamMixin
 from quantem.widget.show3d.playback import stack_percentiles
 from quantem.widget.utils.array import to_numpy
 
@@ -23,12 +22,14 @@ from quantem.widget.utils.array import to_numpy
 STREAM_FOLLOW_PAUSE_S = 1.5
 
 
-class Show3DStream:
+class Show3DStream(LiveStreamMixin):
     """``Show3D.stream`` and ``append``."""
 
     # Follow the newest frame while the user is on the last one. Set False to keep the current frame.
     stream_follow = True
-    _stream_worker: LiveDisplayWorker | None = None
+    _stream_ready_msg = "show3d_frontend_ready"
+    _stream_ack_msg = "show3d_stream_ack"
+    _stream_resync_msg = "show3d_stream_resync"
 
     @classmethod
     def stream(cls, data=None, *, labels: list[str] | None = None, **viewer_kwargs) -> Self:
@@ -73,16 +74,10 @@ class Show3DStream:
         return viewer
 
     def _start_stream(self) -> None:
-        self._stream_lock = threading.RLock()        # held while the stack and its traits change
-        self._stream_queue_lock = threading.Lock()   # held only to hand frames to the worker
-        self._stream_pending: list[tuple[np.ndarray, str | None]] = []
         self._stream_shape = tuple(self._data.shape[1:]) if int(self.n_slices) else None
         self._stream_buffer: np.ndarray | None = None
-        self._stream_credits = DisplayCredits()
         self._stream_interaction_at = 0.0
-        self.on_msg(self._handle_stream_msg)
-        self._stream_worker = LiveDisplayWorker("Show3D-stream", self._stream_flush)
-        self._stream_worker.start()
+        self._init_stream_runtime("Show3D-stream", [])
         self.streaming = True
 
     def append(self, image, label: str | None = None) -> None:
@@ -114,15 +109,6 @@ class Show3DStream:
                 raise ValueError(f"Frame shape {frame.shape} does not match the stream's {self._stream_shape}.")
             self._stream_pending.append((frame, None if label is None else str(label)))
         worker.wake()
-
-    def _stream_has_pending(self) -> bool:
-        with self._stream_queue_lock:
-            return bool(self._stream_pending)
-
-    def _stream_wait_sent(self, timeout: float = 5.0) -> bool:
-        """Wait until every appended frame has left the worker (tests and scripts); an ended stream has."""
-        worker = self._stream_worker
-        return True if worker is None else worker.wait_idle(self._stream_has_pending, timeout)
 
     def _stream_flush(self) -> None:
         """Publish all pending frames as one transfer when a credit is free."""
@@ -220,20 +206,8 @@ class Show3DStream:
                 self.frame_seq += 1
             self._stream_credits.ready()
 
-    def _handle_stream_msg(self, _widget, content, _buffers) -> None:
-        if not isinstance(content, dict) or content.get("version") != 1:
-            return
-        kind = content.get("type")
-        if kind == "show3d_frontend_ready":
-            with self._stream_lock:
-                self._stream_credits.ready()
-                if content.get("frames") != int(self.n_slices) or content.get("revision") != int(self.frame_seq):
-                    self._stream_resend()
-        elif kind == "show3d_stream_ack":
-            if self._stream_credits.acknowledge(content.get("seq")) and self._stream_worker is not None:
-                self._stream_worker.wake()
-        elif kind == "show3d_stream_resync":
-            self._stream_resend()
+    def _stream_needs_resend_on_ready(self, content: dict) -> bool:
+        return content.get("frames") != int(self.n_slices) or content.get("revision") != int(self.frame_seq)
 
     def _stream_trait_is_stale(self) -> bool:
         if self._stream_worker is None or self._data is None or self.is_rgb:
@@ -251,15 +225,9 @@ class Show3DStream:
                 state["_offline_float_stack"] = memoryview(np.ascontiguousarray(self._data)).cast("B")
             return state
 
-    def set_state(self, sync_data) -> None:
-        """Browser edits wait for an in-progress append; a slider move pauses following."""
-        lock = getattr(self, "_stream_lock", None)
-        if lock is None:
-            return super().set_state(sync_data)
+    def _on_stream_set_state(self, sync_data) -> None:
         if "slice_idx" in sync_data or "playing" in sync_data:
             self._stream_interaction_at = time.monotonic()
-        with lock:
-            super().set_state(sync_data)
 
     def end_stream(self, timeout: float = 10.0) -> bool:
         """The stream is complete: send what is still queued, then stop appending.
@@ -279,10 +247,3 @@ class Show3DStream:
         self._stream_worker = None
         self.streaming = False
         return True
-
-    def close(self) -> None:
-        """Stop the stream worker, then close the widget comm."""
-        worker = self._stream_worker
-        if worker is not None:
-            worker.stop()
-        super().close()

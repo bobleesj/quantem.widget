@@ -37,14 +37,6 @@ class Show1DState:
         "profile_line", "profile_width",
     )
 
-    def state_dict(self) -> dict:
-        """JSON-safe view settings (no trace or pixel buffers): what ``save`` writes and ``Show1D(..., state=)`` restores."""
-        state = {key: getattr(self, key) for key in self._STATE_KEYS}
-        for key, value in state.items():
-            if isinstance(value, (list, dict)):
-                state[key] = type(value)(value)
-        return state
-
     def load_state_dict(self, state: dict | str | pathlib.Path) -> None:
         """Restore a ``state_dict``, its envelope or a ``save`` file; the trait validators clamp and normalise every value, an unknown key raises."""
         for key, value in read_state(state, "Show1D", self._STATE_KEYS).items():

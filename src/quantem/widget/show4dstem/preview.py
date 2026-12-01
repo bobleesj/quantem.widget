@@ -10,11 +10,10 @@ import base64
 import io
 
 import numpy as np
-from matplotlib import font_manager
 from PIL import Image, ImageDraw, ImageFont
 
 from quantem.widget.colormap import colorize
-from quantem.widget.render.figure import format_scale_label, round_to_nice, static_overlay_font
+from quantem.widget.render.gif import _draw_scalebar as _gif_draw_scalebar
 
 
 def scale_values(values: np.ndarray, mode: str) -> np.ndarray:
@@ -140,30 +139,15 @@ def _draw_crosshair(draw, x: float, y: float, size: float, color, width: int) ->
 
 def _draw_scalebar(image: Image.Image, pixel_size: float, unit: str) -> None:
     """Show2D's static scale-bar geometry (16 px label, 5 px bar, 12 px margin) so 4D and 2D previews match."""
-    if pixel_size <= 0:
-        return
-    draw = ImageDraw.Draw(image, mode="RGBA")
-    font = ImageFont.truetype(
-        font_manager.findfont(font_manager.FontProperties(family=static_overlay_font())), 16
+    _gif_draw_scalebar(
+        image,
+        pixel_size,
+        unit,
+        show_zoom_indicator=True,
+        target_bar_px=float(max(36, int(image.size[0] * 0.15))),
+        bold=False,
+        bar_shadow=True,
     )
-    width, height = image.size
-    margin, thickness = 12, 5
-    nice_physical = round_to_nice(max(36, int(width * 0.15)) * pixel_size)
-    bar_px = min(max(12, int(round(nice_physical / pixel_size))), max(12, int(width * 0.8)))
-    x1, y1 = width - margin, height - margin
-    x0, y0 = x1 - bar_px, y1 - thickness
-    draw.rectangle([(x0 + 1, y0 + 1), (x1 + 1, y1 + 1)], fill=(0, 0, 0, 180))
-    draw.rectangle([(x0, y0), (x1, y1)], fill=(255, 255, 255, 255))
-    label = format_scale_label(nice_physical, unit)
-    bbox = draw.textbbox((0, 0), label, font=font)
-    tx = x0 + (bar_px - (bbox[2] - bbox[0])) / 2
-    ty = y0 - (bbox[3] - bbox[1]) - 4
-    draw.text((tx + 1, ty + 1), label, fill=(0, 0, 0, 220), font=font)
-    draw.text((tx, ty), label, fill=(255, 255, 255, 255), font=font)
-    zoom_bbox = draw.textbbox((0, 0), "1.0x", font=font)
-    zy = height - margin - (zoom_bbox[3] - zoom_bbox[1])
-    draw.text((margin + 1, zy + 1), "1.0x", fill=(0, 0, 0, 220), font=font)
-    draw.text((margin, zy), "1.0x", fill=(255, 255, 255, 255), font=font)
 
 
 def _draw_diffraction_overlays(widget, image: Image.Image) -> None:

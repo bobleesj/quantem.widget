@@ -105,11 +105,7 @@ class Show2DState:
         """JSON-safe view settings (no pixels): what ``save`` writes and
         ``Show2D(data, state=...)`` restores. Pixel sizes and image
         coordinates are in native pixels, whatever the display bin."""
-        state = {key: getattr(self, key) for key in self._STATE_KEYS}
-        for key, value in state.items():
-            if isinstance(value, (list, dict)):
-                state[key] = type(value)(value)
-        return _rescale_view(state, self._display_bin)
+        return _rescale_view(super().state_dict(), self._display_bin)
 
     def load_state_dict(self, state: dict | str | pathlib.Path) -> None:
         """Restore a ``state_dict``, its envelope or a ``save`` file; entries that

@@ -15,17 +15,19 @@ import pathlib
 import time
 import warnings
 import zipfile
+from textwrap import dedent
 from typing import Self
 
 import anywidget
 import numpy as np
 import traitlets
 
-from quantem.widget.export import HtmlExportMixin, ensure_mobile_viewport, export_slug
+from quantem.widget.export import HtmlExportMixin, export_slug, write_widget_html
 from quantem.widget.fallback import StaticFallbackMixin
 from quantem.widget.state import SavedStateMixin
-from quantem.widget.utils.array import to_numpy
+from quantem.widget.utils.array import as_float32 as _float32, to_numpy
 from quantem.widget.utils.state_io import resolve_widget_version, unwrap_state_payload
+from quantem.widget.utils.ui import reject_unknown_kwargs
 
 _PDF_REQUIREMENT = (
     "ShowPDF needs quantem's PairDistributionFunction with calculate_Gr(density=..., "
@@ -118,14 +120,6 @@ def _load_pdf(data, **from_data_kwargs):
     return pdf_class.from_data(_as_dataset(data), **from_data_kwargs), title
 
 
-def _read_state(state):
-    """The state dict of a ``state=`` argument: a dict, or a file written by ``save``."""
-    if isinstance(state, (str, pathlib.Path)):
-        payload = json.loads(pathlib.Path(state).read_text())
-        return unwrap_state_payload(payload, require_envelope=True, expected_widget="ShowPDF")
-    return unwrap_state_payload(state, expected_widget="ShowPDF")
-
-
 def _migrate_state(state):
     """A copy of a saved state with the values of earlier versions made loadable.
 
@@ -156,14 +150,6 @@ def _migrate_state(state):
                 "A diagonal band may include more positions than before."
             )
     return state, notice
-
-
-def _reject_unknown_kwargs(cls, kwargs):
-    """Raise TypeError for a keyword that is not a trait, which traitlets would silently ignore."""
-    traits = set(cls.class_trait_names())
-    unknown = sorted(k for k in kwargs if k not in traits)
-    if unknown:
-        raise TypeError(f"{cls.__name__}() got unexpected keyword argument {unknown[0]!r}: check for typos or a renamed parameter.")
 
 
 def _is_whole_number(value):
@@ -233,11 +219,6 @@ def _finite_k_axis(pdf):
 # =============================================================================
 # Arrays and line geometry
 # =============================================================================
-def _float32(values):
-    """A NumPy, Torch or CuPy array as a new float32 NumPy array."""
-    return to_numpy(values).astype(np.float32)
-
-
 def _finite_range(img):
     """Min and max of the finite pixels of ``img``, or (0.0, 0.0) if it has none.
 
@@ -580,11 +561,11 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
     # HtmlExportMixin.
     offline = traitlets.Bool(False).tag(sync=True)
 
-    @traitlets.validate("linescan_max_bins")
-    def _validate_linescan_max_bins(self, proposal):
-        value = int(proposal["value"])
+    @traitlets.validate("linescan_max_bins", "waterfall_count")
+    def _validate_positive_count(self, proposal):
+        value = int(proposal["value"]) if proposal["trait"].name == "linescan_max_bins" else proposal["value"]
         if value < 1:
-            raise traitlets.TraitError(f"linescan_max_bins must be at least 1, got {value!r}.")
+            raise traitlets.TraitError(f"{proposal['trait'].name} must be at least 1, got {proposal['value']!r}.")
         return value
 
     @traitlets.validate("linescan_view")
@@ -592,13 +573,6 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
         value = proposal["value"]
         if value not in ("heatmap", "waterfall"):
             raise traitlets.TraitError(f"linescan_view must be 'heatmap' or 'waterfall', got {value!r}.")
-        return value
-
-    @traitlets.validate("waterfall_count")
-    def _validate_waterfall_count(self, proposal):
-        value = proposal["value"]
-        if value < 1:
-            raise traitlets.TraitError(f"waterfall_count must be at least 1, got {value!r}.")
         return value
 
     @traitlets.validate("line_width")
@@ -699,7 +673,7 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
         state=None,
         **kwargs,
     ):
-        _reject_unknown_kwargs(type(self), kwargs)
+        reject_unknown_kwargs(type(self), kwargs, suffix=": check for typos or a renamed parameter.")
         # Set before the widget opens, since opening it takes a full state snapshot.
         self._save_state = bool(save_state)
         self._configure_static_fallback(notebook_preview_format="png")
@@ -797,7 +771,7 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
             self.status_message = f"Ready ({elapsed:.1f}s)"
 
         if state is not None:
-            self.load_state_dict(_read_state(state))
+            self.load_state_dict(unwrap_state_payload(state, expected_widget="ShowPDF"))
 
     # =========================================================================
     # Dataset and navigation image
@@ -886,29 +860,27 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
     # =========================================================================
     def _register_observers(self):
         """Recompute when a parameter or the selection changes, from Python or from JS."""
-        self.observe(self._on_mask_change, names=["mask_version"])
         self.observe(
-            self._on_fit_params_change,
-            names=["k_min_fit", "k_max_fit", "k_min_window", "k_max_window", "k_lowpass", "k_highpass"],
+            self._on_selection_change,
+            names=[
+                "mask_version", "analysis_mode", "probe_row", "probe_col", "probe_size",
+                "line_version", "line_width", "line_mode", "line_perpendicular", "linescan_max_bins",
+            ],
         )
         self.observe(
-            self._on_output_params_change,
-            names=["r_max", "r_step", "damp_origin_oscillations", "r_cut", "max_iter"],
+            self._on_params_change,
+            names=[
+                "k_min_fit", "k_max_fit", "k_min_window", "k_max_window", "k_lowpass", "k_highpass",
+                "r_max", "r_step", "damp_origin_oscillations", "r_cut", "max_iter",
+            ],
         )
         self.observe(self._on_density_change, names=["density_value"])
-        self.observe(self._on_probe_change, names=["analysis_mode", "probe_row", "probe_col", "probe_size"])
-        # The line ends sync without observers: JS bumps line_version once per edit, so a drag
-        # triggers a single recompute (not one per end).
-        self.observe(
-            self._on_line_change,
-            names=["line_version", "line_width", "line_mode", "line_perpendicular", "linescan_max_bins"],
-        )
         # In line-scan mode the shown curve decides which PDF the stack holds.
         self.observe(self._on_plot_mode_change, names=["plot_mode"])
         self.observe(self._on_export_request_change, names=["export_request"])
         self.observe(self._invalidate_preview, names=list(_PREVIEW_TRAITS))
 
-    def _on_mask_change(self, change=None):
+    def _on_selection_change(self, change=None):
         if self._initializing:
             return
         self._pdf.Ik = None
@@ -916,13 +888,7 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
         self._update_mask_stats()
         self._recompute_full()
 
-    def _on_fit_params_change(self, change=None):
-        if self._initializing:
-            return
-        self._pdf.bg = None
-        self._recompute_full()
-
-    def _on_output_params_change(self, change=None):
+    def _on_params_change(self, change=None):
         if self._initializing:
             return
         self._pdf.bg = None
@@ -940,24 +906,6 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
             # depend on the density, and a shared PairDistributionFunction may hold another
             # selection's G(r). The radial mean is reused.
             self._recompute_full()
-
-    def _on_probe_change(self, change=None):
-        if self._initializing:
-            return
-        # The probe defines a synthetic mask, so this is a mask change.
-        self._pdf.Ik = None
-        self._pdf.bg = None
-        self._update_mask_stats()
-        self._recompute_full()
-
-    def _on_line_change(self, change=None):
-        if self._initializing:
-            return
-        # The line defines a synthetic band mask, so this is a mask change.
-        self._pdf.Ik = None
-        self._pdf.bg = None
-        self._update_mask_stats()
-        self._recompute_full()
 
     def _on_plot_mode_change(self, change=None):
         if self._initializing:
@@ -1563,14 +1511,14 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
             self.analysis_mode = "mask"
         finally:
             self._initializing = False
-        self._on_mask_change()
+        self._on_selection_change()
         return self
 
     def clear_mask(self) -> Self:
         """Clear the painted mask, which selects the full scan."""
         self.mask_bytes = b""
         self.mask_b64 = ""
-        self._on_mask_change()
+        self._on_selection_change()
         return self
 
     def set_line(
@@ -1611,7 +1559,7 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
             self.analysis_mode = "line"
         finally:
             self._initializing = False
-        self._on_line_change()
+        self._on_selection_change()
         return self
 
     def clear_line(self) -> Self:
@@ -1622,7 +1570,7 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
             self.line_row0 = self.line_col0 = self.line_row1 = self.line_col1 = 0.0
         finally:
             self._initializing = False
-        self._on_line_change()
+        self._on_selection_change()
         return self
 
     def set_data(
@@ -1995,47 +1943,15 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
     # =========================================================================
     # State persistence
     # =========================================================================
-    def state_dict(self) -> dict:
-        """The parameters, selection and display settings, as restored by load_state_dict."""
-        return {
-            "title": self.title,
-            "k_min_fit": self.k_min_fit,
-            "k_max_fit": self.k_max_fit,
-            "k_min_window": self.k_min_window,
-            "k_max_window": self.k_max_window,
-            "k_lowpass": self.k_lowpass,
-            "k_highpass": self.k_highpass,
-            "r_max": self.r_max,
-            "r_step": self.r_step,
-            "damp_origin_oscillations": self.damp_origin_oscillations,
-            "r_cut": self.r_cut,
-            "max_iter": self.max_iter,
-            "density_value": self.density_value,
-            "analysis_mode": self.analysis_mode,
-            "probe_row": self.probe_row,
-            "probe_col": self.probe_col,
-            "probe_size": self.probe_size,
-            "line_row0": self.line_row0,
-            "line_col0": self.line_col0,
-            "line_row1": self.line_row1,
-            "line_col1": self.line_col1,
-            "line_width": self.line_width,
-            "line_active": self.line_active,
-            "line_mode": self.line_mode,
-            "line_perpendicular": self.line_perpendicular,
-            "linescan_max_bins": self.linescan_max_bins,
-            "linescan_view": self.linescan_view,
-            "waterfall_count": self.waterfall_count,
-            # The painted mask (base64 uint8, scan_rows * scan_cols); "" means the full scan.
-            "mask_b64": self.mask_b64,
-            "plot_mode": self.plot_mode,
-            "show_background": self.show_background,
-            "cmap": self.cmap,
-            "log_scale": self.log_scale,
-            "auto_contrast": self.auto_contrast,
-            "show_stats": self.show_stats,
-            "show_controls": self.show_controls,
-        }
+    _STATE_KEYS = (
+        "title", "k_min_fit", "k_max_fit", "k_min_window", "k_max_window", "k_lowpass", "k_highpass",
+        "r_max", "r_step", "damp_origin_oscillations", "r_cut", "max_iter", "density_value",
+        "analysis_mode", "probe_row", "probe_col", "probe_size",
+        "line_row0", "line_col0", "line_row1", "line_col1", "line_width", "line_active",
+        "line_mode", "line_perpendicular", "linescan_max_bins", "linescan_view", "waterfall_count",
+        "mask_b64", "plot_mode", "show_background", "cmap", "log_scale", "auto_contrast",
+        "show_stats", "show_controls",
+    )
 
     def load_state_dict(self, state: dict) -> None:
         """Restore a state dict from state_dict and recompute; unknown keys are ignored."""
@@ -2163,14 +2079,8 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
         title: str | None = None,
         encoding: str = "full",
     ) -> pathlib.Path:
-        """Embed this widget's current state into a self-contained HTML file.
-
-        ``self`` is embedded directly (no clone), so the multi-GB source data is never
-        recomputed, and only the serialized state is edited, never the live traits: a
-        temporary ``self.export_enabled = False`` would race the restore over the comm and
-        could leave the live Export HTML button hidden in JupyterLab.
-        """
-        from ipywidgets.embed import dependency_state, embed_minimal_html
+        """Embed this widget's current state into a self-contained HTML file."""
+        from ipywidgets.embed import dependency_state
 
         export_path = pathlib.Path(path)
         page_title = title or self.title or "ShowPDF"
@@ -2183,17 +2093,7 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
         model_entry = state.get(self.model_id, {})
         if isinstance(model_entry.get("state"), dict):
             self._bake_standalone_state(model_entry, profiles=encoding == "uint8")
-        # Only now, so a refused export leaves no new directories behind.
-        export_path.parent.mkdir(parents=True, exist_ok=True)
-        embed_minimal_html(
-            str(export_path),
-            views=[self],
-            title=page_title,
-            drop_defaults=False,
-            state=state,
-        )
-        ensure_mobile_viewport(export_path)
-        return export_path
+        return write_widget_html(export_path, self, page_title, state=state)
 
     def _bake_standalone_state(self, model_entry, profiles):
         """Edit this widget's serialized state into the standalone page's.
@@ -2511,81 +2411,70 @@ def _format_metadata_txt(meta):
 
 def _build_readme(is_linescan, analysis_mode, damped):
     """README.txt of the results zip: what each file holds and how to load it."""
-    if damped:
-        fk_correction = "                  (with the low-r correction applied)."
-    else:
-        fk_correction = "                  (no low-r correction)."
-    lines = [
-        "quantem ShowPDF — exported results",
-        "===================================",
-        "",
-        "Files in this archive:",
-        "",
-        "  metadata.txt    Mode, region selection, fit parameters, axis info,",
-        "                  timestamp. Plain text — open in any editor.",
-        "",
-        "  curves_k.csv    Reciprocal-space curves for the selected region:",
-        "                  columns are  k, I(k), B(k), F(k).",
-        "                  Background B(k) is the fit; F(k) is the windowed",
-        "                  reduced structure factor used for the transform",
-        fk_correction,
-        "",
-        "  curves_r.csv    Real-space curves: columns are  r, G(r), g(r).",
-        "                  g(r) is only present when a density was set.",
-        "",
-    ]
+    fk_corr = "(with the low-r correction applied)." if damped else "(no low-r correction)."
+    parts = [dedent(f"""\
+        quantem ShowPDF — exported results
+        ===================================
+
+        Files in this archive:
+
+          metadata.txt    Mode, region selection, fit parameters, axis info,
+                          timestamp. Plain text — open in any editor.
+
+          curves_k.csv    Reciprocal-space curves for the selected region:
+                          columns are  k, I(k), B(k), F(k).
+                          Background B(k) is the fit; F(k) is the windowed
+                          reduced structure factor used for the transform
+                          {fk_corr}
+
+          curves_r.csv    Real-space curves: columns are  r, G(r), g(r).
+                          g(r) is only present when a density was set.
+        """)]
     if analysis_mode == "mask":
-        lines += [
-            "  mask.npy        Boolean 2D array (scan_rows × scan_cols) marking",
-            "                  the scan positions used. Load with numpy:",
-            "                      import numpy as np",
-            "                      mask = np.load('mask.npy')",
-            "",
-        ]
+        parts.append(dedent("""\
+              mask.npy        Boolean 2D array (scan_rows × scan_cols) marking
+                              the scan positions used. Load with numpy:
+                                  import numpy as np
+                                  mask = np.load('mask.npy')
+            """))
     if is_linescan:
-        lines += [
-            "  linescan_position.csv",
-            "                  Two columns: bin_index, position_px.",
-            "                  position_px is the distance from the line start",
-            "                  (A) in scan pixels; positions are evenly spaced.",
-            "",
-            "  linescan_Ik.csv, linescan_Ik_bg.csv, linescan_Fk.csv,",
-            "  linescan_Gr.csv, linescan_gr.csv",
-            "                  2D stacks of per-bin curves. The FIRST row of",
-            "                  each file is the axis (k for Ik/Ik_bg/Fk; r for",
-            "                  Gr/gr). Each subsequent row is one bin (same",
-            "                  order as linescan_position.csv). Empty cells",
-            "                  indicate bins with no scan positions inside.",
-            "",
-        ]
-    lines += [
-        "Quick load in Python:",
-        "",
-        "    import numpy as np",
-        "",
-        "    # 1D curves (Excel-style: skip the header row, blank cells → NaN)",
-        "    curves_k = np.genfromtxt('curves_k.csv', delimiter=',',",
-        "                             names=True, missing_values='', filling_values=np.nan)",
-        "    k    = curves_k['k']",
-        "    Ik   = curves_k['Ik']",
-        "    bg   = curves_k['bg']",
-        "    Fk   = curves_k['Fk']",
-        "",
-        "    # metadata.txt is plain text — read it with open() or just look at it",
-        "    # in a text editor; the values are also visible in any browser.",
-        "",
-    ]
+        parts.append(dedent("""\
+              linescan_position.csv
+                              Two columns: bin_index, position_px.
+                              position_px is the distance from the line start
+                              (A) in scan pixels; positions are evenly spaced.
+
+              linescan_Ik.csv, linescan_Ik_bg.csv, linescan_Fk.csv,
+              linescan_Gr.csv, linescan_gr.csv
+                              2D stacks of per-bin curves. The FIRST row of
+                              each file is the axis (k for Ik/Ik_bg/Fk; r for
+                              Gr/gr). Each subsequent row is one bin (same
+                              order as linescan_position.csv). Empty cells
+                              indicate bins with no scan positions inside.
+            """))
+    parts.append(dedent("""\
+        Quick load in Python:
+
+            import numpy as np
+
+            # 1D curves (Excel-style: skip the header row, blank cells → NaN)
+            curves_k = np.genfromtxt('curves_k.csv', delimiter=',',
+                                     names=True, missing_values='', filling_values=np.nan)
+            k    = curves_k['k']
+            Ik   = curves_k['Ik']
+            bg   = curves_k['bg']
+            Fk   = curves_k['Fk']
+
+            # metadata.txt is plain text — read it with open() or just look at it
+            # in a text editor; the values are also visible in any browser.
+        """))
     if is_linescan:
-        lines += [
-            "    # 2D linescan stack — first row is the axis, rest is data",
-            "    raw = np.genfromtxt('linescan_Gr.csv', delimiter=',',",
-            "                        missing_values='', filling_values=np.nan)",
-            "    r_axis = raw[0]",
-            "    Gr_stack = raw[1:]   # shape (n_bins, n_r)",
-            "",
-        ]
-    lines += [
-        "Excel / Google Sheets: open any .csv file directly.",
-        "",
-    ]
-    return "\n".join(lines)
+        parts.append(dedent("""\
+                # 2D linescan stack — first row is the axis, rest is data
+                raw = np.genfromtxt('linescan_Gr.csv', delimiter=',',
+                                    missing_values='', filling_values=np.nan)
+                r_axis = raw[0]
+                Gr_stack = raw[1:]   # shape (n_bins, n_r)
+            """))
+    parts.append("Excel / Google Sheets: open any .csv file directly.\n")
+    return "\n".join(parts)

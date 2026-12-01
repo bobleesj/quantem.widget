@@ -133,3 +133,64 @@ class LiveDisplayWorker:
                 with self._idle:
                     self._busy = False
                     self._idle.notify_all()
+
+
+class LiveStreamMixin:
+    """Shared lock/worker/credit lifecycle for ``Show2D.stream`` and ``Show3D.stream``."""
+
+    _stream_worker: LiveDisplayWorker | None = None
+    _stream_ready_msg: str = ""
+    _stream_ack_msg: str = ""
+    _stream_resync_msg: str = ""
+
+    def _init_stream_runtime(self, worker_name: str, initial_pending) -> None:
+        self._stream_lock = threading.RLock()
+        self._stream_queue_lock = threading.Lock()
+        self._stream_pending = initial_pending
+        self._stream_credits = DisplayCredits()
+        self.on_msg(self._handle_stream_msg)
+        self._stream_worker = LiveDisplayWorker(worker_name, self._stream_flush)
+        self._stream_worker.start()
+
+    def _stream_has_pending(self) -> bool:
+        with self._stream_queue_lock:
+            return bool(self._stream_pending)
+
+    def _stream_wait_sent(self, timeout: float = 5.0) -> bool:
+        """Wait until pending live updates have left the worker (tests and scripts)."""
+        worker = self._stream_worker
+        return True if worker is None else worker.wait_idle(self._stream_has_pending, timeout)
+
+    def _handle_stream_msg(self, _widget, content, _buffers) -> None:
+        if not isinstance(content, dict) or content.get("version") != 1:
+            return
+        kind = content.get("type")
+        if kind == self._stream_ready_msg:
+            with self._stream_lock:
+                self._stream_credits.ready()
+                if self._stream_needs_resend_on_ready(content):
+                    self._stream_resend()
+        elif kind == self._stream_ack_msg:
+            if self._stream_credits.acknowledge(content.get("seq")) and self._stream_worker is not None:
+                self._stream_worker.wake()
+        elif kind == self._stream_resync_msg:
+            self._stream_resend()
+
+    def set_state(self, sync_data) -> None:
+        """Browser edits wait for an in-progress stream update."""
+        lock = getattr(self, "_stream_lock", None)
+        if lock is None:
+            return super().set_state(sync_data)
+        self._on_stream_set_state(sync_data)
+        with lock:
+            super().set_state(sync_data)
+
+    def _on_stream_set_state(self, _sync_data) -> None:
+        return None
+
+    def close(self) -> None:
+        """Stop the stream worker, then close the widget comm."""
+        worker = self._stream_worker
+        if worker is not None:
+            worker.stop()
+        super().close()

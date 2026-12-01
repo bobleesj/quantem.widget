@@ -25,7 +25,7 @@ from quantem.widget.adapters import core as core_adapter
 from quantem.widget.colormap import Colormap, cmap_to_name, colorize, contrast_uint8, is_cmap_sequence, signed_log1p
 from quantem.widget.export import HtmlExportMixin
 from quantem.widget.fallback import StaticFallbackMixin
-from quantem.widget.pages import PagesMixin
+from quantem.widget.pages import PagesMixin, resolve_page_labels
 from quantem.widget.panels import PanelsMixin
 from quantem.widget.render.figure import format_scale_label, round_to_nice
 from quantem.widget.state import SavedStateMixin, announce_browser_limit
@@ -107,22 +107,6 @@ def _per_panel(value, name: str, cast, n_panels: int) -> list:
     return [cast(value)] * n_panels
 
 
-def _resolve_page_labels(
-    page_labels: Sequence[str | None] | None,
-    default_labels: list[str],
-    n_pages: int,
-) -> list[str]:
-    """``page_labels`` (or the defaults) as text, one per page.
-
-    A wrong count would leave a page untitled or shift every title by one
-    page, so it raises instead.
-    """
-    resolved = ["" if label is None else str(label) for label in (page_labels if page_labels is not None else default_labels)]
-    if len(resolved) != n_pages:
-        raise ValueError(f"page_labels length ({len(resolved)}) must match n_pages ({n_pages})")
-    return resolved
-
-
 def _normalize_show2d_pages(
     data,
     *,
@@ -199,7 +183,7 @@ def _normalize_show2d_pages(
             flattened_labels,
             n_pages,
             panels,
-            _resolve_page_labels(page_labels, inferred_page_labels, n_pages),
+            resolve_page_labels(page_labels, inferred_page_labels, n_pages),
             [0] * n_pages,
         )
 
@@ -209,7 +193,7 @@ def _normalize_show2d_pages(
     if array.ndim != 4:
         return array, labels, 1, 0, [], []
     n_pages, panels = int(array.shape[0]), int(array.shape[1])
-    resolved_page_labels = _resolve_page_labels(page_labels, [f"Page {i + 1}" for i in range(n_pages)], n_pages)
+    resolved_page_labels = resolve_page_labels(page_labels, [f"Page {i + 1}" for i in range(n_pages)], n_pages)
     if labels is not None:
         if len(labels) == panels:
             resolved_labels = [

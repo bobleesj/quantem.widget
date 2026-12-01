@@ -61,14 +61,11 @@ def resolve_widget_version() -> str:
         return "0.0.0+local"
 
 
-def unwrap_state_payload(payload: dict, *, require_envelope: bool = False, expected_widget: str | None = None) -> dict:
-    """The state dict inside a ShowPDF ``save`` envelope, or a bare state dict as given.
-
-    ShowPDF writes and reads its own envelope (``metadata_version`` 1.0);
-    the other widgets use ``read_state`` and ``STATE_SCHEMA``.
-    ``require_envelope`` is for files, which ``save`` always wraps.
-    ``expected_widget`` refuses an envelope written by another widget class.
-    """
+def unwrap_state_payload(payload: dict | str | pathlib.Path, *, require_envelope: bool = False, expected_widget: str | None = None) -> dict:
+    """The state dict inside a ``save`` file or envelope, or a bare state dict as given."""
+    if isinstance(payload, (str, pathlib.Path)):
+        payload = json.loads(pathlib.Path(payload).read_text())
+        require_envelope = True
     if not isinstance(payload, dict):
         raise ValueError("State payload must be a dict.")
     if "state" in payload:

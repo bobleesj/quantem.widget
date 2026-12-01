@@ -76,56 +76,6 @@ def widget_runtime_html() -> str:
     return "\n".join([*tags, _RUNTIME_LOADER]) + "\n"
 
 
-_ANYWIDGET_REQUIREJS_CONFIG = """<script id="quantem-widget-anywidget-requirejs">
-if (window.require && window.require.config) {
-  window.require.config({
-    // requirejs waits 7 s per module by default; a cold CDN cache can miss that
-    // window and load a second anywidget copy ("WidgetBinding not found"). 0 waits.
-    waitSeconds: 0,
-    paths: {
-      anywidget: "https://cdn.jsdelivr.net/npm/anywidget@~0.11.*/dist/index"
-    }
-  });
-}
-</script>"""
-
-
-def ensure_mobile_viewport(path: str | pathlib.Path) -> pathlib.Path:
-    """Add the viewport, full-width layout and anywidget module path to a page written by ``ipywidgets.embed``.
-
-    For widgets that write their own ``embed_minimal_html`` page (ShowPDF);
-    ``write_widget_html`` pages already carry the shell and run offline.
-    """
-    html_path = pathlib.Path(path)
-    page = html_path.read_text(encoding="utf-8")
-    changed = False
-    needs_anywidget = any(
-        f'"{key}": "anywidget"' in page for key in ("model_module", "_model_module", "view_module", "_view_module")
-    )
-    if needs_anywidget and 'id="quantem-widget-anywidget-requirejs"' not in page:
-        marker = '<script src="https://cdn.jsdelivr.net/npm/@jupyter-widgets/html-manager'
-        marker_index = page.find(marker)
-        if marker_index >= 0:
-            page = f"{page[:marker_index]}{_ANYWIDGET_REQUIREJS_CONFIG}\n{page[marker_index:]}"
-        elif "</head>" in page:
-            page = page.replace("</head>", f"    {_ANYWIDGET_REQUIREJS_CONFIG}\n</head>", 1)
-        else:
-            page = f"{_ANYWIDGET_REQUIREJS_CONFIG}\n{page}"
-        changed = True
-    needs_viewport = 'name="viewport"' not in page and "name='viewport'" not in page
-    needs_layout = 'id="quantem-widget-export-layout"' not in page
-    if "<head>" in page:
-        if needs_viewport:
-            page = page.replace("<head>", f"<head>\n    {MOBILE_VIEWPORT_META}", 1)
-        if needs_layout:
-            page = page.replace("</head>", f"    {STANDALONE_EXPORT_STYLE}\n</head>", 1)
-    else:
-        page = f"{MOBILE_VIEWPORT_META + chr(10) if needs_viewport else ''}{STANDALONE_EXPORT_STYLE + chr(10) if needs_layout else ''}{page}"
-    if changed or needs_viewport or needs_layout:
-        html_path.write_text(page, encoding="utf-8")
-    return html_path
-
-
 def export_slug(title: str, fallback: str) -> str:
     """File-name stem from a widget title: lowercase, one underscore between words."""
     label = (title or "").strip() or fallback
@@ -135,7 +85,7 @@ def export_slug(title: str, fallback: str) -> str:
     return slug or fallback
 
 
-def write_widget_html(path: str | pathlib.Path, widget, title: str) -> pathlib.Path:
+def write_widget_html(path: str | pathlib.Path, widget, title: str, *, state: dict | None = None) -> pathlib.Path:
     """Embed one widget with its full state as a standalone HTML page that opens with no network.
 
     The page is the ``ipywidgets.embed`` one (widget state plus view script)
@@ -146,7 +96,8 @@ def write_widget_html(path: str | pathlib.Path, widget, title: str) -> pathlib.P
 
     export_path = pathlib.Path(path)
     export_path.parent.mkdir(parents=True, exist_ok=True)
-    data = embed_data([widget], drop_defaults=False, state=dependency_state([widget], drop_defaults=False))
+    embed_state = dependency_state([widget], drop_defaults=False) if state is None else state
+    data = embed_data([widget], drop_defaults=False, state=embed_state)
     views = "\n".join(widget_view_template.format(view_spec=escape_script(json.dumps(spec))) for spec in data["view_specs"])
     export_path.write_text(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"

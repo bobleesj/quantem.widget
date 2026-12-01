@@ -77,6 +77,45 @@ class Show1DExport:
         clone.export_enabled = False
         return clone
 
+    def _render_matplotlib_figure(
+        self, *, figsize: tuple[float, float], dpi: int, traces: np.ndarray,
+        stride: int, linewidth: float, colors, legend_fontsize: float,
+        title_text: str, show_grid: bool, tick_labelsize: float | None = None,
+    ) -> Figure:
+        x_values = self._effective_x()
+        fig = Figure(figsize=figsize, dpi=dpi)
+        ax = fig.add_subplot(111)
+        for trace in range(len(traces)):
+            label = self.labels[trace] if trace < len(self.labels) and self.labels[trace].strip() else None
+            ax.plot(
+                x_values[::stride],
+                traces[trace][::stride],
+                color=colors[trace] if colors is not None else None,
+                label=label,
+                linewidth=linewidth,
+            )
+        if self.log_scale:
+            ax.set_yscale("log")
+        if show_grid:
+            ax.grid(True, alpha=0.3, linestyle="--")
+        if title_text:
+            ax.set_title(title_text, fontsize=9 if tick_labelsize is not None else None)
+        xlabel = self.x_label + (f" ({self.x_unit})" if self.x_label and self.x_unit else self.x_unit) if tick_labelsize is None else self.x_label
+        ylabel = self.y_label + (f" ({self.y_unit})" if self.y_label and self.y_unit else self.y_unit) if tick_labelsize is None else self.y_label
+        label_kw = {"fontsize": 8} if tick_labelsize is not None else {}
+        if xlabel:
+            ax.set_xlabel(xlabel, **label_kw)
+        if ylabel:
+            ax.set_ylabel(ylabel, **label_kw)
+        if tick_labelsize is not None:
+            ax.tick_params(labelsize=tick_labelsize)
+            if any(line.get_label() and not line.get_label().startswith("_") for line in ax.lines):
+                ax.legend(fontsize=legend_fontsize, loc="best")
+        elif self.show_legend and self.n_traces > 1:
+            ax.legend(fontsize=legend_fontsize, framealpha=0.8)
+        fig.tight_layout()
+        return fig
+
     def save_image(self, path: str | pathlib.Path, *, format: str | None = None, dpi: int = 150) -> pathlib.Path:
         """Save a publication-style PNG or PDF line figure of the traces."""
         out = pathlib.Path(path)
@@ -84,58 +123,37 @@ class Show1DExport:
         if fmt not in {"png", "pdf"}:
             raise ValueError(f"Unsupported format {fmt!r}. Use 'png' or 'pdf'.")
         out.parent.mkdir(parents=True, exist_ok=True)
-        x_values = self._effective_x()
-        fig = Figure(figsize=(6, 3.5), dpi=dpi)
-        ax = fig.add_subplot(111)
-        for trace in range(self.n_traces):
-            ax.plot(x_values, self._data[trace], color=self.colors[trace], label=self.labels[trace], linewidth=self.line_width)
-        if self.log_scale:
-            ax.set_yscale("log")
-        if self.show_grid:
-            ax.grid(True, alpha=0.3, linestyle="--")
-        if self.show_legend and self.n_traces > 1:
-            ax.legend(fontsize=8, framealpha=0.8)
-        xlabel = self.x_label + (f" ({self.x_unit})" if self.x_label and self.x_unit else self.x_unit)
-        ylabel = self.y_label + (f" ({self.y_unit})" if self.y_label and self.y_unit else self.y_unit)
-        if xlabel:
-            ax.set_xlabel(xlabel)
-        if ylabel:
-            ax.set_ylabel(ylabel)
-        if self.show_title and self.title:
-            ax.set_title(self.title)
-        fig.tight_layout()
+        fig = self._render_matplotlib_figure(
+            figsize=(6, 3.5),
+            dpi=dpi,
+            traces=self._data[:self.n_traces],
+            stride=1,
+            linewidth=self.line_width,
+            colors=self.colors,
+            legend_fontsize=8,
+            title_text=self.title if self.show_title and self.title else "",
+            show_grid=self.show_grid,
+        )
         fig.savefig(out, format=fmt, bbox_inches="tight")
         return out
 
     def _static_png_b64(self, max_px: int = 512) -> str | None:
-        """Matplotlib render of the traces for the saved-notebook preview.
-
-        Mirrors what the live plot shows on mount: the first eight traces (a
-        wide lambda sweep stays legible), the log-scale setting and the axis
-        labels. Points are stride-decimated; this is a reopen preview, not data.
-        """
+        """Matplotlib render of the traces for the saved-notebook preview."""
         if self._data.size == 0:
             return None
         traces = np.atleast_2d(self._data)
-        x_values = self._effective_x()
-        stride = max(1, traces.shape[1] // 4096)
-        fig = Figure(figsize=(max_px / 100.0, max_px * 0.62 / 100.0), dpi=100)
-        ax = fig.add_subplot(111)
-        for trace in range(min(len(traces), 8)):
-            label = self.labels[trace] if trace < len(self.labels) and self.labels[trace].strip() else None
-            ax.plot(x_values[::stride], traces[trace][::stride], linewidth=1.0, label=label)
-        if self.log_scale:
-            ax.set_yscale("log")
-        if self.title:
-            ax.set_title(self.title, fontsize=9)
-        if self.x_label:
-            ax.set_xlabel(self.x_label, fontsize=8)
-        if self.y_label:
-            ax.set_ylabel(self.y_label, fontsize=8)
-        ax.tick_params(labelsize=7)
-        if any(line.get_label() and not line.get_label().startswith("_") for line in ax.lines):
-            ax.legend(fontsize=7, loc="best")
-        fig.tight_layout()
+        fig = self._render_matplotlib_figure(
+            figsize=(max_px / 100.0, max_px * 0.62 / 100.0),
+            dpi=100,
+            traces=traces[:8],
+            stride=max(1, traces.shape[1] // 4096),
+            linewidth=1.0,
+            colors=None,
+            legend_fontsize=7,
+            title_text=self.title or "",
+            show_grid=False,
+            tick_labelsize=7,
+        )
         buffer = io.BytesIO()
         fig.savefig(buffer, format="png")
         return base64.b64encode(buffer.getvalue()).decode("ascii")

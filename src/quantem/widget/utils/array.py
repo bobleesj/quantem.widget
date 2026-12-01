@@ -42,6 +42,11 @@ def to_numpy(data, dtype: np.dtype | None = None) -> np.ndarray:
     return data if dtype is None else np.asarray(data, dtype=dtype)
 
 
+def as_float32(data) -> np.ndarray:
+    """Return a contiguous float32 NumPy array from a NumPy, Torch, CuPy, or array-like input."""
+    return np.ascontiguousarray(to_numpy(data), dtype=np.float32)
+
+
 def _resize_image(image: np.ndarray, target_rows: int, target_cols: int) -> np.ndarray:
     """Center-pad image to (target_rows, target_cols) with the image MEDIAN. For gallery
     alignment when panels (or a 0/90 pair vs its larger corrected merge) differ in size.
