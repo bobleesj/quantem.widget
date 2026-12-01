@@ -130,7 +130,8 @@ describe("slot min/max reduction", () => {
     // 256-wide stride, and no count or groups value gives more than the cap.
     expect(SHADERS_SOURCE).toContain("fn range_stride() -> u32 { return max(params.groups, 1u) * 256u; }");
     expect(SHADERS_SOURCE).toContain("fn range_steps(stride: u32) -> u32 { return min(params.count / stride + 1u, RANGE_MAX_STEPS); }");
-    expect(RANGES_SOURCE.match(/for \(var step = 0u; step < steps; step = step \+ 1u\)/g)).toHaveLength(2);
+    expect(RANGES_SOURCE.match(/for \(var step = 0u; step < steps; step = step \+ 1u\)/g)).toHaveLength(1);
+    expect(RANGES_SOURCE.match(/this\.buildRangePipeline\(/g)).toHaveLength(2);
     expect(RANGE_MAX_STEPS).toBe(1024);
   });
 

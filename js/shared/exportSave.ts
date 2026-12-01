@@ -1,6 +1,11 @@
 /** Save-dialog and file-writing steps shared by the widget export menus. */
 import * as React from "react";
-import { downloadBlob, extractBytes } from "../format";
+import {
+  downloadBlob,
+  extractBytes,
+  standaloneHtmlWithCurrentWidgetState,
+  standaloneWidgetStaticHtmlFromDocument,
+} from "../format";
 import { formatSavedBytes, isAbortLikeError } from "./exportFormat";
 
 type WritableFile = {
@@ -105,4 +110,53 @@ export function useSaveExportPayload<P extends PendingSave>(
     void save();
     return () => { canceled = true; };
   }, [exportPayload, exportPayloadId, exportPayloadFilename, setExportRequest]);
+}
+
+/** Re-download the current standalone HTML page with up-to-date widget state baked in. */
+export function downloadStandaloneHtml(opts: {
+  model: Parameters<typeof standaloneHtmlWithCurrentWidgetState>[0];
+  keys: readonly string[];
+  filename: string;
+  setStatus: (status: string) => void;
+  closeMenu?: () => void;
+  preSave?: () => void;
+  formatStatus?: (filename: string, size: string) => string;
+}): void {
+  opts.closeMenu?.();
+  try {
+    const staticHtml = standaloneWidgetStaticHtmlFromDocument();
+    if (!staticHtml) return;
+    opts.preSave?.();
+    const raw = standaloneHtmlWithCurrentWidgetState(opts.model, staticHtml, opts.keys);
+    const html = raw.trimStart().toLowerCase().startsWith("<!doctype") ? raw : `<!doctype html>\n${raw}`;
+    const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+    downloadBlob(blob, opts.filename);
+    const size = formatSavedBytes(blob.size);
+    opts.setStatus(opts.formatStatus ? opts.formatStatus(opts.filename, size) : `Saved ${opts.filename} (${size})`);
+  } catch (err) {
+    opts.setStatus(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Open a save picker (when supported) and send an export request payload to Python. */
+export async function requestHtmlExport(opts: {
+  filename: string;
+  pendingRef: React.MutableRefObject<PendingSave | null>;
+  setExportRequest: (request: string) => void;
+  setBusy: (busy: boolean) => void;
+  setStatus: (status: string) => void;
+  payload: Record<string, unknown>;
+  closeMenu?: () => void;
+  chooseStatus?: string;
+  idPrefix?: string;
+}): Promise<void> {
+  opts.closeMenu?.();
+  const id = `${opts.idPrefix ?? ""}${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  opts.setBusy(true);
+  opts.setStatus(opts.chooseStatus ?? "Choose export location...");
+  const handle = await pickSaveHandle(opts.filename, HTML_PICKER_TYPE, opts.setBusy, opts.setStatus);
+  if (handle === undefined) return;
+  opts.pendingRef.current = { id, filename: opts.filename, handle };
+  opts.setStatus(`Preparing ${opts.filename}...`);
+  opts.setExportRequest(JSON.stringify({ ...opts.payload, id, filename: opts.filename, download: true }));
 }

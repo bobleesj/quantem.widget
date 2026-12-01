@@ -15,9 +15,14 @@ export function formatSavedBytes(bytes: number): string {
   return formatMegabytes(Math.max(0, bytes) / (1024 * 1024));
 }
 
+export function formatEstimatedHtmlBytes(htmlBytes: number): string {
+  const mb = Math.max(0, htmlBytes) / (1024 * 1024);
+  if (mb >= 1000) return `~${(mb / 1024).toFixed(1)} GB`;
+  return `~${formatMegabytes(mb)}`;
+}
+
 export function formatEstimatedHtmlSize(payloadBytes: number, overheadBytes = HTML_EXPORT_OVERHEAD_BYTES): string {
-  const htmlBytes = Math.max(0, payloadBytes) * 4 / 3 + overheadBytes;
-  return `~${formatMegabytes(htmlBytes / (1024 * 1024))}`;
+  return formatEstimatedHtmlBytes(Math.max(0, payloadBytes) * 4 / 3 + overheadBytes);
 }
 
 // A cancelled export (user closed the save dialog) is not an error worth showing.

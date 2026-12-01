@@ -39,11 +39,8 @@ import { VolumeRenderer, CameraState, DEFAULT_CAMERA } from "./webgpu-volume";
 import { drawScaleBarHiDPI, drawFFTScaleBarHiDPI, drawColorbar } from "../figure";
 import {
   applyStandaloneWidgetViewState,
-  downloadBlob,
   formatNumber,
   preserveRestoredWidgetModelsOnSave,
-  standaloneHtmlWithCurrentWidgetState,
-  standaloneWidgetStaticHtmlFromDocument,
   type VolumeArray,
 } from "../format";
 import { findDataRange, applyLogScale, percentileHistogram, percentileWindow, signedLog1p, type PercentileHistogram } from "../display/stats";
@@ -53,8 +50,8 @@ import { InfoTooltip } from "../shared/InfoTooltip";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
 import { remountOnGPULoss } from "../shared/gpuLossRemount";
 import { KeyboardShortcuts } from "../shared/KeyboardShortcuts";
-import { formatEstimatedHtmlSize, formatSavedBytes } from "../shared/exportFormat";
-import { HTML_PICKER_TYPE, type PendingSave, pickSaveHandle, useSaveExportPayload } from "../shared/exportSave";
+import { formatEstimatedHtmlSize } from "../shared/exportFormat";
+import { downloadStandaloneHtml, type PendingSave, requestHtmlExport, useSaveExportPayload } from "../shared/exportSave";
 import { pointToSegmentDistance } from "../shared/geometry";
 import { shouldIgnoreWidgetShortcut } from "../shared/widgetShortcuts";
 import { resolveDisplayBounds } from "../shared/displayRange";
@@ -1570,33 +1567,25 @@ function Show3DSlices() {
     ? `HTML encoded uint8 (${quantizedExportSize})`
     : `HTML exact ${volumeDtype || "float32"} (${formatEstimatedHtmlSize(volumeBytes?.byteLength ?? syncedVoxelCount * 4)})`;
   const handleStandaloneHtmlDownload = () => {
-    setExportMenuAnchor(null);
-    const filename = makeExportFilename(title, numSlices, numRows, numCols, offline ? "uint8" : "full");
-    try {
-      const html = `<!doctype html>\n${standaloneHtmlWithCurrentWidgetState(
-        model,
-        standaloneWidgetStaticHtmlFromDocument(),
-        SHOW3DSLICES_STANDALONE_VIEW_STATE_KEYS,
-      )}`;
-      const blob = new Blob([html], { type: "text/html;charset=utf-8" });
-      downloadBlob(blob, filename);
-      setLocalExportStatus(`Downloaded ${filename} to browser Downloads (${formatSavedBytes(blob.size)})`);
-    } catch (err) {
-      setLocalExportStatus(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    downloadStandaloneHtml({
+      model,
+      keys: SHOW3DSLICES_STANDALONE_VIEW_STATE_KEYS,
+      filename: makeExportFilename(title, numSlices, numRows, numCols, offline ? "uint8" : "full"),
+      setStatus: setLocalExportStatus,
+      closeMenu: () => setExportMenuAnchor(null),
+      formatStatus: (filename, size) => `Downloaded ${filename} to browser Downloads (${size})`,
+    });
   };
-  const handleExportSelect = async (encoding: "full" | "uint8") => {
-    setExportMenuAnchor(null);
-    const filename = makeExportFilename(title, numSlices, numRows, numCols, encoding);
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    setExportBusy(true);
-    setLocalExportStatus("Choose export location...");
-    const handle = await pickSaveHandle(filename, HTML_PICKER_TYPE, setExportBusy, setLocalExportStatus);
-    if (handle === undefined) return;
-    pendingExportRef.current = { id, filename, handle };
-    setLocalExportStatus(`Preparing ${filename}...`);
-    setExportRequest(JSON.stringify({ encoding, id, filename, download: true }));
-  };
+  const handleExportSelect = (encoding: "full" | "uint8") =>
+    requestHtmlExport({
+      filename: makeExportFilename(title, numSlices, numRows, numCols, encoding),
+      pendingRef: pendingExportRef,
+      setExportRequest,
+      setBusy: setExportBusy,
+      setStatus: setLocalExportStatus,
+      payload: { encoding },
+      closeMenu: () => setExportMenuAnchor(null),
+    });
   const requestSliceAlignmentEstimate = () => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     setLocalAlignmentStatus("Estimating slice alignment...");

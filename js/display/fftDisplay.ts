@@ -234,6 +234,29 @@ fn is_masked_dc(idx: u32, pw: u32, ph: u32, dc_radius_sq: u32) -> bool {
 }
 `;
 
+const FFT_MINMAX_REDUCE_WGSL = /* wgsl */ `
+  s_min[lid.x] = lo;
+  s_max[lid.x] = hi;
+  s_cnt[lid.x] = cnt;
+  workgroupBarrier();
+  for (var s = 128u; s > 0u; s >>= 1u) {
+    if (lid.x < s) {
+      let c_other = s_cnt[lid.x + s];
+      if (c_other > 0u) {
+        if (s_cnt[lid.x] == 0u) {
+          s_min[lid.x] = s_min[lid.x + s];
+          s_max[lid.x] = s_max[lid.x + s];
+        } else {
+          s_min[lid.x] = min(s_min[lid.x], s_min[lid.x + s]);
+          s_max[lid.x] = max(s_max[lid.x], s_max[lid.x + s]);
+        }
+        s_cnt[lid.x] = s_cnt[lid.x] + c_other;
+      }
+    }
+    workgroupBarrier();
+  }
+`;
+
 const FFT_MINMAX_PARTIALS_WGSL = FFT_RANGE_COMMON_WGSL + /* wgsl */ `
 @group(0) @binding(0) var<uniform> p: RangeParams;
 @group(0) @binding(1) var<storage, read> mag_data: array<f32>;
@@ -261,36 +284,11 @@ fn main(
     if (is_masked_dc(i, p.pw, p.ph, mask_dc)) { continue; }
     let val = fft_sample_val(mag_data[i], p.log_scale);
     if (display_is_finite(val)) {
-      if (cnt == 0u) {
-        lo = val;
-        hi = val;
-      } else {
-        lo = min(lo, val);
-        hi = max(hi, val);
-      }
+      if (cnt == 0u) { lo = val; hi = val; } else { lo = min(lo, val); hi = max(hi, val); }
       cnt = cnt + 1u;
     }
   }
-  s_min[lid.x] = lo;
-  s_max[lid.x] = hi;
-  s_cnt[lid.x] = cnt;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid.x < s) {
-      let c_other = s_cnt[lid.x + s];
-      if (c_other > 0u) {
-        if (s_cnt[lid.x] == 0u) {
-          s_min[lid.x] = s_min[lid.x + s];
-          s_max[lid.x] = s_max[lid.x + s];
-        } else {
-          s_min[lid.x] = min(s_min[lid.x], s_min[lid.x + s]);
-          s_max[lid.x] = max(s_max[lid.x], s_max[lid.x + s]);
-        }
-        s_cnt[lid.x] = s_cnt[lid.x] + c_other;
-      }
-    }
-    workgroupBarrier();
-  }
+${FFT_MINMAX_REDUCE_WGSL}
   if (lid.x == 0u) {
     partials[wid.x] = vec4<f32>(s_min[0], s_max[0], bitcast<f32>(s_cnt[0]), 0.0);
   }
@@ -315,32 +313,9 @@ fn main(@builtin(local_invocation_id) lid: vec3u) {
   if (lid.x < p.groups) {
     let entry = partials[lid.x];
     let c = bitcast<u32>(entry.z);
-    if (c > 0u) {
-      lo = entry.x;
-      hi = entry.y;
-      cnt = c;
-    }
+    if (c > 0u) { lo = entry.x; hi = entry.y; cnt = c; }
   }
-  s_min[lid.x] = lo;
-  s_max[lid.x] = hi;
-  s_cnt[lid.x] = cnt;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid.x < s) {
-      let c_other = s_cnt[lid.x + s];
-      if (c_other > 0u) {
-        if (s_cnt[lid.x] == 0u) {
-          s_min[lid.x] = s_min[lid.x + s];
-          s_max[lid.x] = s_max[lid.x + s];
-        } else {
-          s_min[lid.x] = min(s_min[lid.x], s_min[lid.x + s]);
-          s_max[lid.x] = max(s_max[lid.x], s_max[lid.x + s]);
-        }
-        s_cnt[lid.x] = s_cnt[lid.x] + c_other;
-      }
-    }
-    workgroupBarrier();
-  }
+${FFT_MINMAX_REDUCE_WGSL}
   if (lid.x == 0u) {
     let total = s_cnt[0];
     let final_lo = select(0.0, s_min[0], total > 0u);

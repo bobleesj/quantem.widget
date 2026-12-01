@@ -798,15 +798,25 @@ export class DirectRenderer {
     if (!hasActiveTransform && !hasPanelLuts && this.renderPackedPanelTransformComputeToCanvas(slot, range, logScale, ctx, opts)) {
       return true;
     }
+    this.ensureDirectSlotPipeline(navigator.gpu.getPreferredCanvasFormat());
+    if (!this.directSlotPipeline) return false;
+    return this.renderPanelRegionsDirectToCanvas(slot, ctx, this.directSlotPipeline, opts, {
+      range,
+      logScale,
+      rgb: false,
+    });
+  }
+
+  private renderPanelRegionsDirectToCanvas(
+    slot: NonNullable<GPUColormapEngine["slots"][number]>,
+    ctx: GPUCanvasContext,
+    pipeline: GPURenderPipeline,
+    opts: PanelRegionOptions,
+    mode: { rgb: boolean; range?: DisplayRange | DisplayRange[]; logScale?: boolean | boolean[] },
+  ): boolean {
     const layout = gridLayout(opts);
     if (!layout) return false;
     const { n, panelW, panelH } = layout;
-
-    const format = navigator.gpu.getPreferredCanvasFormat();
-    this.ensureDirectSlotPipeline(format);
-    const pipeline = this.directSlotPipeline;
-    if (!pipeline) return false;
-
     const params = this.directGridParams;
     const paramsU32 = this.directGridParamsU32;
     const paramsF32 = this.directGridParamsF32;
@@ -818,60 +828,58 @@ export class DirectRenderer {
     for (let panel = 0; panel < n; panel++) {
       let paramsBuffer = slot.directRegionParamsBuffers[panel];
       if (!paramsBuffer) {
-        paramsBuffer = this.device.createBuffer({
-          size: 64,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        });
+        paramsBuffer = this.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
         slot.directRegionParamsBuffers[panel] = paramsBuffer;
       }
-      const panelLut = opts.panelLuts?.[panel];
-      const lutName = panelLut?.name || this.engine.currentLutName;
-      const lutBuffer = panelLut
-        ? this.engine.namedLutBuffer(panelLut.name, panelLut.lut)
-        : this.engine.lutBuffer;
-      if (!lutBuffer) continue;
-      const panelRange = Array.isArray(range) ? (range[panel] ?? range[0]) : range;
-      const panelLogScale = Array.isArray(logScale) ? !!logScale[panel] : logScale;
       const sourcePanel = Math.max(0, Math.round(opts.sourcePanelIndices?.[panel] ?? panel));
       const srcX0 = Math.min(sourcePanel * sourcePanelW, Math.max(0, slot.width - 1));
       const sourceWidth = Math.max(1, Math.min(sourcePanelW, slot.width - srcX0));
+      const transform = opts.transforms?.[panel];
+      const zoomValue = Math.max(1e-6, transform?.zoom ?? 1);
+      const origin = panelOrigin(layout, panel);
+
+      let cacheKey = "rgb:direct";
+      let lutBuffer: GPUBuffer | null = null;
+      if (!mode.rgb) {
+        const panelLut = opts.panelLuts?.[panel];
+        cacheKey = panelLut?.name || this.engine.currentLutName;
+        lutBuffer = panelLut ? this.engine.namedLutBuffer(panelLut.name, panelLut.lut) : this.engine.lutBuffer;
+        if (!lutBuffer) continue;
+      }
+
+      const panelRange = !mode.rgb && mode.range ? (Array.isArray(mode.range) ? (mode.range[panel] ?? mode.range[0]) : mode.range) : null;
+      const panelLogScale = !mode.rgb && mode.logScale !== undefined ? (Array.isArray(mode.logScale) ? !!mode.logScale[panel] : mode.logScale) : false;
       paramsU32[0] = slot.width;
       paramsU32[1] = slot.height;
       paramsU32[2] = srcX0;
       paramsU32[3] = sourceWidth;
       paramsU32[4] = Math.max(1, Math.round(panelH));
       paramsU32[5] = Math.max(1, Math.round(panelW));
-      const origin = panelOrigin(layout, panel);
       paramsF32[6] = origin.x;
       paramsF32[7] = origin.y;
       paramsU32[8] = panelLogScale ? 1 : 0;
       paramsU32[9] = opts.bgRgb & 0xFFFFFF;
-      paramsU32[10] = 1;
-      const transform = opts.transforms?.[panel];
-      const zoomValue = Math.max(1e-6, transform?.zoom ?? 1);
       paramsF32[10] = zoomValue;
       paramsU32[11] = shouldSmoothDirectSample(opts.smooth, zoomValue, sourceWidth, slot.height, panelW, panelH) ? 1 : 0;
-      paramsF32[12] = panelRange.vmin;
-      paramsF32[13] = panelRange.vmax;
+      paramsF32[12] = panelRange ? panelRange.vmin : 0;
+      paramsF32[13] = panelRange ? panelRange.vmax : 0;
       paramsF32[14] = transform?.panX ?? 0;
       paramsF32[15] = transform?.panY ?? 0;
       this.device.queue.writeBuffer(paramsBuffer, 0, params);
-      if (
-        !slot.directRegionBindGroups[panel]
-        || slot.directRegionLutNames[panel] !== lutName
-      ) {
+
+      if (!slot.directRegionBindGroups[panel] || slot.directRegionLutNames[panel] !== cacheKey) {
+        const entries: GPUBindGroupEntry[] = [
+          { binding: 0, resource: { buffer: paramsBuffer } },
+          { binding: 1, resource: { buffer: slot.dataBuffer } },
+        ];
+        if (lutBuffer) entries.push({ binding: 2, resource: { buffer: lutBuffer } });
         slot.directRegionBindGroups[panel] = this.device.createBindGroup({
           layout: pipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: paramsBuffer } },
-            { binding: 1, resource: { buffer: slot.dataBuffer } },
-            { binding: 2, resource: { buffer: lutBuffer } },
-          ],
+          entries,
         });
-        slot.directRegionLutNames[panel] = lutName;
+        slot.directRegionLutNames[panel] = cacheKey;
       }
     }
-
     const texture = ctx.getCurrentTexture();
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginRenderPass({
@@ -905,88 +913,14 @@ export class DirectRenderer {
   /**
    * True-color twin of renderCombinedPanelRegionsDirectToCanvas: each grid
    * panel draws a column region of an RGB slot (uploadRgbData) through its own
-   * viewport, with the panel's zoom and pan, straight into `ctx`. No colormap,
-   * range or log applies; the channels are drawn as stored.
+   * viewport, with the panel's zoom and pan, straight into `ctx`.
    */
   renderRgbPanelRegionsDirectToCanvas(slotIdx: number, ctx: GPUCanvasContext, opts: PanelRegionOptions): boolean {
     const slot = this.engine.slots[slotIdx];
     if (!slot || slot.dataKind !== "rgb") return false;
-    const layout = gridLayout(opts);
-    if (!layout) return false;
-    const { n, panelW, panelH } = layout;
     const format = navigator.gpu.getPreferredCanvasFormat();
     this.directSlotRgbPipeline ??= renderPipeline(this.device, DIRECT_SLOT_RGB_SHADER, format);
-    const pipeline = this.directSlotRgbPipeline;
-    const params = this.directGridParams;
-    const paramsU32 = this.directGridParamsU32;
-    const paramsF32 = this.directGridParamsF32;
-    const sourcePanelW = Math.max(1, Math.min(slot.width, Math.round(opts.sourcePanelWidth)));
-    while (slot.directRegionParamsBuffers.length < n) {
-      slot.directRegionParamsBuffers.push(null);
-      slot.directRegionBindGroups.push(null);
-    }
-    for (let panel = 0; panel < n; panel++) {
-      let paramsBuffer = slot.directRegionParamsBuffers[panel];
-      if (!paramsBuffer) {
-        paramsBuffer = this.device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-        slot.directRegionParamsBuffers[panel] = paramsBuffer;
-      }
-      const sourcePanel = Math.max(0, Math.round(opts.sourcePanelIndices?.[panel] ?? panel));
-      const srcX0 = Math.min(sourcePanel * sourcePanelW, Math.max(0, slot.width - 1));
-      const sourceWidth = Math.max(1, Math.min(sourcePanelW, slot.width - srcX0));
-      const transform = opts.transforms?.[panel];
-      const zoomValue = Math.max(1e-6, transform?.zoom ?? 1);
-      const origin = panelOrigin(layout, panel);
-      paramsU32[0] = slot.width;
-      paramsU32[1] = slot.height;
-      paramsU32[2] = srcX0;
-      paramsU32[3] = sourceWidth;
-      paramsU32[4] = Math.max(1, Math.round(panelH));
-      paramsU32[5] = Math.max(1, Math.round(panelW));
-      paramsF32[6] = origin.x;
-      paramsF32[7] = origin.y;
-      paramsU32[8] = 0;
-      paramsU32[9] = opts.bgRgb & 0xFFFFFF;
-      paramsF32[10] = zoomValue;
-      paramsU32[11] = shouldSmoothDirectSample(opts.smooth, zoomValue, sourceWidth, slot.height, panelW, panelH) ? 1 : 0;
-      paramsF32[12] = 0;
-      paramsF32[13] = 0;
-      paramsF32[14] = transform?.panX ?? 0;
-      paramsF32[15] = transform?.panY ?? 0;
-      this.device.queue.writeBuffer(paramsBuffer, 0, params);
-      // The LUT-name cache key marks this bind group as the RGB layout (no LUT binding).
-      if (!slot.directRegionBindGroups[panel] || slot.directRegionLutNames[panel] !== "rgb:direct") {
-        slot.directRegionBindGroups[panel] = this.device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: paramsBuffer } },
-            { binding: 1, resource: { buffer: slot.dataBuffer } },
-          ],
-        });
-        slot.directRegionLutNames[panel] = "rgb:direct";
-      }
-    }
-    const texture = ctx.getCurrentTexture();
-    const encoder = this.device.createCommandEncoder();
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: texture.createView(),
-        loadOp: "clear" as GPULoadOp,
-        storeOp: "store" as GPUStoreOp,
-        clearValue: clearColorFromRgb(opts.bgRgb),
-      }],
-    });
-    pass.setPipeline(pipeline);
-    for (let panel = 0; panel < n; panel++) {
-      const bindGroup = slot.directRegionBindGroups[panel];
-      if (!bindGroup) continue;
-      setPanelViewport(pass, layout, panel);
-      pass.setBindGroup(0, bindGroup);
-      pass.draw(3);
-    }
-    pass.end();
-    this.device.queue.submit([encoder.finish()]);
-    return true;
+    return this.renderPanelRegionsDirectToCanvas(slot, ctx, this.directSlotRgbPipeline, opts, { rgb: true });
   }
 
   /** Queue-safe durable-frame twin of renderRgbPanelRegionsDirectToCanvas. */

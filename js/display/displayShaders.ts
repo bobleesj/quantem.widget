@@ -194,7 +194,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
-export const SCALED_COLORMAP_SHADER = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
+function scaledColormapShader(opts: {
+  binding1: string;
+  helpers?: string;
+  loadExpr: string;
+  logStmt: string;
+  lutIdxVar: string;
+}): string {
+  return DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
 struct Params {
   src_width: u32,
   src_height: u32,
@@ -207,10 +214,10 @@ struct Params {
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> data: array<f32>;
+${opts.binding1}
 @group(0) @binding(2) var<storage, read> lut: array<u32>;
 @group(0) @binding(3) var<storage, read_write> rgba: array<u32>;
-
+${opts.helpers ?? ""}
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= params.out_width || gid.y >= params.out_height) { return; }
@@ -218,59 +225,39 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let src_y = nearest_texel(f32(gid.y) + 0.5, params.src_height, f32(params.out_height));
   let src_idx = src_y * params.src_width + src_x;
   let out_idx = gid.y * params.out_width + gid.x;
-  var val = data[src_idx];
-  if (params.log_scale == 1u) {
-    if (val >= 0.0) { val = log(1.0 + val); } else { val = -log(1.0 - val); }
-  }
+  var val = ${opts.loadExpr};
+  ${opts.logStmt}
   let t = display_normalize(val, params.vmin, params.vmax);
-  let lutIdx = min(u32(t * 255.0), 255u);
-  let rgb = lut[lutIdx];
-  rgba[out_idx] = rgb | 0xFF000000u;
+  let ${opts.lutIdxVar} = min(u32(t * 255.0), 255u);
+  rgba[out_idx] = lut[${opts.lutIdxVar}] | 0xFF000000u;
 }
 `;
+}
+
+export const SCALED_COLORMAP_SHADER = scaledColormapShader({
+  binding1: "@group(0) @binding(1) var<storage, read> data: array<f32>;",
+  loadExpr: "data[src_idx]",
+  logStmt: "if (params.log_scale == 1u) { if (val >= 0.0) { val = log(1.0 + val); } else { val = -log(1.0 - val); } }",
+  lutIdxVar: "lutIdx",
+});
 
 // Folder-mode Show2D keeps native uint8 frames packed at one byte per pixel.
 // Read four pixels from each storage word so a 40 x 4K review does not expand
 // 640 MB of source bytes into 2.5 GB of float32 GPU buffers merely to paint a
 // 300 px preview. Sampling and LUT normalization remain identical to the
 // float32 scaled shader above.
-export const SCALED_UINT8_COLORMAP_SHADER = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
-struct Params {
-  src_width: u32,
-  src_height: u32,
-  out_width: u32,
-  out_height: u32,
-  vmin: f32,
-  vmax: f32,
-  log_scale: u32,
-  _pad: u32,
-};
-
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> packed_data: array<u32>;
-@group(0) @binding(2) var<storage, read> lut: array<u32>;
-@group(0) @binding(3) var<storage, read_write> rgba: array<u32>;
-
+export const SCALED_UINT8_COLORMAP_SHADER = scaledColormapShader({
+  binding1: "@group(0) @binding(1) var<storage, read> packed_data: array<u32>;",
+  helpers: `
 fn read_u8(index: u32) -> f32 {
   let word = packed_data[index >> 2u];
   let shift = (index & 3u) * 8u;
   return f32((word >> shift) & 255u);
-}
-
-@compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= params.out_width || gid.y >= params.out_height) { return; }
-  let src_x = nearest_texel(f32(gid.x) + 0.5, params.src_width, f32(params.out_width));
-  let src_y = nearest_texel(f32(gid.y) + 0.5, params.src_height, f32(params.out_height));
-  let src_idx = src_y * params.src_width + src_x;
-  let out_idx = gid.y * params.out_width + gid.x;
-  var val = read_u8(src_idx);
-  if (params.log_scale == 1u) { val = log(1.0 + val); }
-  let t = display_normalize(val, params.vmin, params.vmax);
-  let lut_idx = min(u32(t * 255.0), 255u);
-  rgba[out_idx] = lut[lut_idx] | 0xFF000000u;
-}
-`;
+}`,
+  loadExpr: "read_u8(src_idx)",
+  logStmt: "if (params.log_scale == 1u) { val = log(1.0 + val); }",
+  lutIdxVar: "lut_idx",
+});
 
 export const DIRECT_GRID_COLORMAP_SHADER = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
 struct Params {
@@ -372,7 +359,19 @@ ${FULLSCREEN_VERTEX_WGSL}
 }
 `;
 
-export const DIRECT_SLOT_COLORMAP_SHADER = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
+function directSlotShader(opts: {
+  prelude: string;
+  p12Name: string;
+  p13Name: string;
+  bindings: string;
+  helpers?: string;
+  valueType: "f32" | "vec3f";
+  valueVar: string;
+  smoothSample: string;
+  nearestSample: string;
+  finalize: string;
+}): string {
+  return opts.prelude + /* wgsl */ `
 struct Params {
   src_width: u32,
   src_height: u32,
@@ -386,17 +385,13 @@ struct Params {
   bg_rgb: u32,
   zoom: f32,
   smooth_sample: u32,
-  vmin: f32,
-  vmax: f32,
+  ${opts.p12Name}: f32,
+  ${opts.p13Name}: f32,
   pan_x: f32,
   pan_y: f32,
 };
-
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> data: array<f32>;
-@group(0) @binding(2) var<storage, read> lut: array<u32>;
-
-${FULLSCREEN_VERTEX_WGSL}
+${opts.bindings}
+${FULLSCREEN_VERTEX_WGSL}${opts.helpers ?? ""}
 @fragment fn fs(in: VSOut) -> @location(0) vec4f {
   if (params.src_width == 0u || params.src_height == 0u) {
     return vec4f(0.0, 0.0, 0.0, 1.0);
@@ -412,7 +407,7 @@ ${FULLSCREEN_VERTEX_WGSL}
   if (image_x < 0.0 || image_y < 0.0 || image_x >= out_w || image_y >= out_h) {
     return vec4f(0.0, 0.0, 0.0, 1.0);
   }
-  var val: f32;
+  var ${opts.valueVar}: ${opts.valueType};
   if (params.smooth_sample == 1u) {
     let src_fx = clamp(image_x * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
     let src_fy = clamp(image_y * f32(params.src_height) / out_h - 0.5, 0.0, f32(params.src_height - 1u));
@@ -424,7 +419,19 @@ ${FULLSCREEN_VERTEX_WGSL}
     let x1 = min(region_x0 + x1_local, params.src_width - 1u);
     let tx = src_fx - f32(x0_local);
     let ty = src_fy - f32(y0);
-    let row0 = y0 * params.src_width;
+${opts.smoothSample}
+  } else {
+    let src_local_x = nearest_texel(image_x, region_w, out_w);
+    let src_x = min(region_x0 + src_local_x, params.src_width - 1u);
+    let src_y = nearest_texel(image_y, params.src_height, out_h);
+${opts.nearestSample}
+  }
+${opts.finalize}
+}
+`;
+}
+
+const DIRECT_SLOT_SCALAR_SMOOTH = `    let row0 = y0 * params.src_width;
     let row1 = y1 * params.src_width;
     let v00 = data[row0 + x0];
     let v10 = data[row0 + x1];
@@ -432,96 +439,43 @@ ${FULLSCREEN_VERTEX_WGSL}
     let v11 = data[row1 + x1];
     let v0 = v00 + (v10 - v00) * tx;
     let v1 = v01 + (v11 - v01) * tx;
-    val = v0 + (v1 - v0) * ty;
-  } else {
-    let src_local_x = nearest_texel(image_x, region_w, out_w);
-    let src_x = min(region_x0 + src_local_x, params.src_width - 1u);
-    let src_y = nearest_texel(image_y, params.src_height, out_h);
-    let src_idx = src_y * params.src_width + src_x;
-    val = data[src_idx];
-  }
-  if (params.log_scale == 1u) {
+    val = v0 + (v1 - v0) * ty;`;
+
+export const DIRECT_SLOT_COLORMAP_SHADER = directSlotShader({
+  prelude: DISPLAY_NORMALIZE_WGSL,
+  p12Name: "vmin",
+  p13Name: "vmax",
+  bindings: `
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> data: array<f32>;
+@group(0) @binding(2) var<storage, read> lut: array<u32>;`,
+  valueType: "f32",
+  valueVar: "val",
+  smoothSample: DIRECT_SLOT_SCALAR_SMOOTH,
+  nearestSample: "    val = data[src_y * params.src_width + src_x];",
+  finalize: `  if (params.log_scale == 1u) {
     if (val >= 0.0) { val = log(1.0 + val); } else { val = -log(1.0 - val); }
   }
   let t = display_normalize(val, params.vmin, params.vmax);
   let lut_idx = min(u32(t * 255.0), 255u);
-  return unpack_rgb(lut[lut_idx]);
-}
-`;
+  return unpack_rgb(lut[lut_idx]);`,
+});
 
-export const DIRECT_SLOT_GPU_RANGE_SHADER = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
-struct Params {
-  src_width: u32,
-  src_height: u32,
-  src_x0: u32,
-  src_region_width: u32,
-  out_height: u32,
-  out_width: u32,
-  origin_x: f32,
-  origin_y: f32,
-  log_scale: u32,
-  bg_rgb: u32,
-  zoom: f32,
-  smooth_sample: u32,
-  vmin_pct: f32,
-  vmax_pct: f32,
-  pan_x: f32,
-  pan_y: f32,
-};
+export const DIRECT_SLOT_GPU_RANGE_SHADER = directSlotShader({
+  prelude: DISPLAY_NORMALIZE_WGSL,
+  p12Name: "vmin_pct",
+  p13Name: "vmax_pct",
+  bindings: `
 struct RangeOut { vmin: f32, vmax: f32, _p0: f32, _p1: f32 };
-
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> data: array<f32>;
 @group(0) @binding(2) var<storage, read> lut: array<u32>;
-@group(0) @binding(3) var<storage, read> range_in: RangeOut;
-
-fn display_value(index: u32) -> f32 {
-  return data[index];
-}
-${FULLSCREEN_VERTEX_WGSL}
-@fragment fn fs(in: VSOut) -> @location(0) vec4f {
-  if (params.src_width == 0u || params.src_height == 0u) {
-    return vec4f(0.0, 0.0, 0.0, 1.0);
-  }
-  let region_w = max(1u, min(params.src_region_width, params.src_width));
-  let region_x0 = min(params.src_x0, params.src_width - 1u);
-  let out_w = f32(max(1u, params.out_width));
-  let out_h = f32(max(1u, params.out_height));
-  let local_x = in.pos.x - params.origin_x;
-  let local_y = in.pos.y - params.origin_y;
-  let image_x = (local_x - params.pan_x) / max(params.zoom, 1e-6);
-  let image_y = (local_y - params.pan_y) / max(params.zoom, 1e-6);
-  if (image_x < 0.0 || image_y < 0.0 || image_x >= out_w || image_y >= out_h) {
-    return vec4f(0.0, 0.0, 0.0, 1.0);
-  }
-  var val: f32;
-  if (params.smooth_sample == 1u) {
-    let src_fx = clamp(image_x * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
-    let src_fy = clamp(image_y * f32(params.src_height) / out_h - 0.5, 0.0, f32(params.src_height - 1u));
-    let x0_local = u32(floor(src_fx));
-    let y0 = u32(floor(src_fy));
-    let x1_local = min(x0_local + 1u, region_w - 1u);
-    let y1 = min(y0 + 1u, params.src_height - 1u);
-    let x0 = min(region_x0 + x0_local, params.src_width - 1u);
-    let x1 = min(region_x0 + x1_local, params.src_width - 1u);
-    let tx = src_fx - f32(x0_local);
-    let ty = src_fy - f32(y0);
-    let row0 = y0 * params.src_width;
-    let row1 = y1 * params.src_width;
-    let v00 = display_value(row0 + x0);
-    let v10 = display_value(row0 + x1);
-    let v01 = display_value(row1 + x0);
-    let v11 = display_value(row1 + x1);
-    let v0 = v00 + (v10 - v00) * tx;
-    let v1 = v01 + (v11 - v01) * tx;
-    val = v0 + (v1 - v0) * ty;
-  } else {
-    let src_local_x = nearest_texel(image_x, region_w, out_w);
-    let src_x = min(region_x0 + src_local_x, params.src_width - 1u);
-    let src_y = nearest_texel(image_y, params.src_height, out_h);
-    val = display_value(src_y * params.src_width + src_x);
-  }
-  if (params.log_scale == 1u) {
+@group(0) @binding(3) var<storage, read> range_in: RangeOut;`,
+  valueType: "f32",
+  valueVar: "val",
+  smoothSample: DIRECT_SLOT_SCALAR_SMOOTH,
+  nearestSample: "    val = data[src_y * params.src_width + src_x];",
+  finalize: `  if (params.log_scale == 1u) {
     if (val >= 0.0) { val = log(1.0 + val); } else { val = -log(1.0 - val); }
   }
   let half_span = range_in.vmax * 0.5 - range_in.vmin * 0.5;
@@ -529,9 +483,8 @@ ${FULLSCREEN_VERTEX_WGSL}
   let vmax = range_in.vmin + half_span * (2.0 * clamp(params.vmax_pct, 0.0, 100.0) / 100.0);
   let t = display_normalize(val, vmin, vmax);
   let lut_idx = min(u32(t * 255.0), 255u);
-  return unpack_rgb(lut[lut_idx]);
-}
-`;
+  return unpack_rgb(lut[lut_idx]);`,
+});
 
 export const PACKED_PANEL_TRANSFORM_SHADER = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
 struct Params {
@@ -647,28 +600,11 @@ export const BLIT_SHADER = /* wgsl */ `
 struct BlitParams { width: u32, height: u32 };
 @group(0) @binding(0) var<uniform> params: BlitParams;
 @group(0) @binding(1) var<storage, read> rgba: array<u32>;
-
-struct VSOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
-
-@vertex fn vs(@builtin(vertex_index) vi: u32) -> VSOut {
-  // Fullscreen triangle (3 vertices, covers entire clip space)
-  var out: VSOut;
-  let x = f32(i32(vi & 1u)) * 4.0 - 1.0;
-  let y = f32(i32(vi >> 1u)) * 4.0 - 1.0;
-  out.pos = vec4f(x, y, 0.0, 1.0);
-  out.uv = vec2f((x + 1.0) * 0.5, (1.0 - y) * 0.5);
-  return out;
-}
-
+${FULLSCREEN_VERTEX_WGSL}
 @fragment fn fs(in: VSOut) -> @location(0) vec4f {
   let px = min(u32(in.uv.x * f32(params.width)), params.width - 1u);
   let py = min(u32(in.uv.y * f32(params.height)), params.height - 1u);
-  let idx = py * params.width + px;
-  let packed = rgba[idx];
-  let r = f32(packed & 0xFFu) / 255.0;
-  let g = f32((packed >> 8u) & 0xFFu) / 255.0;
-  let b = f32((packed >> 16u) & 0xFFu) / 255.0;
-  return vec4f(r, g, b, 1.0);
+  return unpack_rgb(rgba[py * params.width + px]);
 }
 `;
 
@@ -700,75 +636,27 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 // struct places one panel of a column-region grid with its zoom and pan.
 // Channels quantize as round(clamp(v, 0, 1) * 255), the CPU pack's
 // Math.round, so a readback of either path gives the same bytes.
-export const DIRECT_SLOT_RGB_SHADER = NEAREST_TEXEL_WGSL + /* wgsl */ `
-struct Params {
-  src_width: u32,
-  src_height: u32,
-  src_x0: u32,
-  src_region_width: u32,
-  out_height: u32,
-  out_width: u32,
-  origin_x: f32,
-  origin_y: f32,
-  _unused0: u32,
-  bg_rgb: u32,
-  zoom: f32,
-  smooth_sample: u32,
-  _unused1: f32,
-  _unused2: f32,
-  pan_x: f32,
-  pan_y: f32,
-};
-
+export const DIRECT_SLOT_RGB_SHADER = directSlotShader({
+  prelude: NEAREST_TEXEL_WGSL,
+  p12Name: "_unused1",
+  p13Name: "_unused2",
+  bindings: `
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> data: array<f32>;
-
-${FULLSCREEN_VERTEX_WGSL}
+@group(0) @binding(1) var<storage, read> data: array<f32>;`,
+  helpers: `
 fn texel(x: u32, y: u32) -> vec3f {
   let base = (y * params.src_width + x) * 3u;
   return vec3f(data[base], data[base + 1u], data[base + 2u]);
-}
-
-@fragment fn fs(in: VSOut) -> @location(0) vec4f {
-  if (params.src_width == 0u || params.src_height == 0u) {
-    return vec4f(0.0, 0.0, 0.0, 1.0);
-  }
-  let region_w = max(1u, min(params.src_region_width, params.src_width));
-  let region_x0 = min(params.src_x0, params.src_width - 1u);
-  let out_w = f32(max(1u, params.out_width));
-  let out_h = f32(max(1u, params.out_height));
-  let local_x = in.pos.x - params.origin_x;
-  let local_y = in.pos.y - params.origin_y;
-  let image_x = (local_x - params.pan_x) / max(params.zoom, 1e-6);
-  let image_y = (local_y - params.pan_y) / max(params.zoom, 1e-6);
-  if (image_x < 0.0 || image_y < 0.0 || image_x >= out_w || image_y >= out_h) {
-    return vec4f(0.0, 0.0, 0.0, 1.0);
-  }
-  var color: vec3f;
-  if (params.smooth_sample == 1u) {
-    let src_fx = clamp(image_x * f32(region_w) / out_w - 0.5, 0.0, f32(region_w - 1u));
-    let src_fy = clamp(image_y * f32(params.src_height) / out_h - 0.5, 0.0, f32(params.src_height - 1u));
-    let x0_local = u32(floor(src_fx));
-    let y0 = u32(floor(src_fy));
-    let x1_local = min(x0_local + 1u, region_w - 1u);
-    let y1 = min(y0 + 1u, params.src_height - 1u);
-    let x0 = min(region_x0 + x0_local, params.src_width - 1u);
-    let x1 = min(region_x0 + x1_local, params.src_width - 1u);
-    let tx = src_fx - f32(x0_local);
-    let ty = src_fy - f32(y0);
-    let c0 = mix(texel(x0, y0), texel(x1, y0), tx);
+}`,
+  valueType: "vec3f",
+  valueVar: "color",
+  smoothSample: `    let c0 = mix(texel(x0, y0), texel(x1, y0), tx);
     let c1 = mix(texel(x0, y1), texel(x1, y1), tx);
-    color = mix(c0, c1, ty);
-  } else {
-    let src_local_x = nearest_texel(image_x, region_w, out_w);
-    let src_x = min(region_x0 + src_local_x, params.src_width - 1u);
-    let src_y = nearest_texel(image_y, params.src_height, out_h);
-    color = texel(src_x, src_y);
-  }
-  // NaN fails both comparisons in clamp's min/max on some drivers; map it to 0 like the CPU pack.
+    color = mix(c0, c1, ty);`,
+  nearestSample: "    color = texel(src_x, src_y);",
+  finalize: `  // NaN fails both comparisons in clamp's min/max on some drivers; map it to 0 like the CPU pack.
   let finite = color == color;
   let safe = select(vec3f(0.0), color, finite);
   let bytes = floor(clamp(safe, vec3f(0.0), vec3f(1.0)) * 255.0 + 0.5);
-  return vec4f(bytes / 255.0, 1.0);
-}
-`;
+  return vec4f(bytes / 255.0, 1.0);`,
+});

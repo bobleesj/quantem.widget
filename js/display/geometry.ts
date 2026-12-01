@@ -266,20 +266,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-const LINE_PROFILE_WGSL = /* wgsl */ `
+const lineProfileWgsl = (bindingDecl: string, paramsExtra: string, helperDecl: string, sampleFn: string) => /* wgsl */ `
 struct Params {
   width: u32,
   height: u32,
   sample_count: u32,
   profile_width: u32,
+  ${paramsExtra}
   row0: f32,
   column0: f32,
   row1: f32,
   column1: f32,
 };
-@group(0) @binding(0) var<storage, read> source: array<f32>;
+@group(0) @binding(0) var<storage, read> ${bindingDecl};
 @group(0) @binding(1) var<storage, read_write> output: array<f32>;
 @group(0) @binding(2) var<uniform> p: Params;
+
+${helperDecl}
 
 fn sample(row: f32, column: f32) -> f32 {
   let base_column = i32(floor(column));
@@ -290,81 +293,10 @@ fn sample(row: f32, column: f32) -> f32 {
   let right = u32(clamp(base_column + 1, 0, i32(p.width) - 1));
   let top = u32(clamp(base_row, 0, i32(p.height) - 1));
   let bottom = u32(clamp(base_row + 1, 0, i32(p.height) - 1));
-  return source[top * p.width + left] * (1.0 - column_fraction) * (1.0 - row_fraction)
-    + source[top * p.width + right] * column_fraction * (1.0 - row_fraction)
-    + source[bottom * p.width + left] * (1.0 - column_fraction) * row_fraction
-    + source[bottom * p.width + right] * column_fraction * row_fraction;
-}
-
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let index = gid.x;
-  if (index >= p.sample_count) { return; }
-  let fraction = f32(index) / f32(p.sample_count - 1u);
-  let column_delta = p.column1 - p.column0;
-  let row_delta = p.row1 - p.row0;
-  let length = sqrt(column_delta * column_delta + row_delta * row_delta);
-  var sum = 0.0;
-  if (p.profile_width <= 1u || length < 1e-8) {
-    sum = sample(
-      p.row0 + fraction * row_delta,
-      p.column0 + fraction * column_delta,
-    );
-  } else {
-    let perpendicular_row = -column_delta / length;
-    let perpendicular_column = row_delta / length;
-    let half_width = f32(p.profile_width - 1u) * 0.5;
-    for (var line = 0u; line < p.profile_width; line = line + 1u) {
-      let offset = f32(line) - half_width;
-      sum = sum + sample(
-        p.row0 + offset * perpendicular_row + fraction * row_delta,
-        p.column0 + offset * perpendicular_column + fraction * column_delta,
-      );
-    }
-    sum = sum / f32(p.profile_width);
-  }
-  output[index] = sum;
-}
-`;
-
-const UINT8_LINE_PROFILE_WGSL = /* wgsl */ `
-struct Params {
-  width: u32,
-  height: u32,
-  sample_count: u32,
-  profile_width: u32,
-  low: f32,
-  scale: f32,
-  row0: f32,
-  column0: f32,
-  row1: f32,
-  column1: f32,
-  _pad0: f32,
-  _pad1: f32,
-};
-@group(0) @binding(0) var<storage, read> packed: array<u32>;
-@group(0) @binding(1) var<storage, read_write> output: array<f32>;
-@group(0) @binding(2) var<uniform> p: Params;
-
-fn decoded(index: u32) -> f32 {
-  let word = packed[index >> 2u];
-  let shift = (index & 3u) * 8u;
-  return f32((word >> shift) & 255u) * p.scale + p.low;
-}
-
-fn sample(row: f32, column: f32) -> f32 {
-  let base_column = i32(floor(column));
-  let base_row = i32(floor(row));
-  let column_fraction = column - f32(base_column);
-  let row_fraction = row - f32(base_row);
-  let left = u32(clamp(base_column, 0, i32(p.width) - 1));
-  let right = u32(clamp(base_column + 1, 0, i32(p.width) - 1));
-  let top = u32(clamp(base_row, 0, i32(p.height) - 1));
-  let bottom = u32(clamp(base_row + 1, 0, i32(p.height) - 1));
-  return decoded(top * p.width + left) * (1.0 - column_fraction) * (1.0 - row_fraction)
-    + decoded(top * p.width + right) * column_fraction * (1.0 - row_fraction)
-    + decoded(bottom * p.width + left) * (1.0 - column_fraction) * row_fraction
-    + decoded(bottom * p.width + right) * column_fraction * row_fraction;
+  return ${sampleFn}(top * p.width + left) * (1.0 - column_fraction) * (1.0 - row_fraction)
+    + ${sampleFn}(top * p.width + right) * column_fraction * (1.0 - row_fraction)
+    + ${sampleFn}(bottom * p.width + left) * (1.0 - column_fraction) * row_fraction
+    + ${sampleFn}(bottom * p.width + right) * column_fraction * row_fraction;
 }
 
 @compute @workgroup_size(256)
@@ -394,6 +326,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   output[index] = sum;
 }
 `;
+
+const LINE_PROFILE_WGSL = lineProfileWgsl(
+  "source: array<f32>",
+  "",
+  "fn read_val(index: u32) -> f32 { return source[index]; }",
+  "read_val",
+);
+
+const UINT8_LINE_PROFILE_WGSL = lineProfileWgsl(
+  "packed: array<u32>",
+  "low: f32,\n  scale: f32,",
+  /* wgsl */ `fn decoded(index: u32) -> f32 {
+  let word = packed[index >> 2u];
+  let shift = (index & 3u) * 8u;
+  return f32((word >> shift) & 255u) * p.scale + p.low;
+}`,
+  "decoded",
+);
 
 const FFT_PEAK_WGSL = /* wgsl */ `
 struct Params {

@@ -86,8 +86,8 @@ import { useModelCommLive } from "../shared/commLive";
 import { InfoTooltip } from "../shared/InfoTooltip";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
 import { KeyboardShortcuts } from "../shared/KeyboardShortcuts";
-import { HTML_EXPORT_OVERHEAD_BYTES, exportTitleSlug } from "../shared/exportFormat";
-import { HTML_PICKER_TYPE, type PendingSave, type SavePickerWindow, pickSaveHandle, useSaveExportPayload } from "../shared/exportSave";
+import { HTML_EXPORT_OVERHEAD_BYTES, exportTitleSlug, formatEstimatedHtmlBytes, formatEstimatedHtmlSize } from "../shared/exportFormat";
+import { type PendingSave, requestHtmlExport, type SavePickerWindow, useSaveExportPayload } from "../shared/exportSave";
 import { pointToSegmentDistance, touchDistance, touchMidpoint } from "../shared/geometry";
 import { shouldIgnoreWidgetShortcut } from "../shared/widgetShortcuts";
 import { Histogram } from "../shared/Histogram";
@@ -401,14 +401,6 @@ function makeHtmlExportFilename(
   return `${slug}_${shape}_${prefix}_scan_bin${scanBin}_detector_bin${detectorBin}.html`;
 }
 
-function formatEstimatedHtmlBytes(htmlBytes: number): string {
-  const mb = htmlBytes / (1024 * 1024);
-  if (mb >= 1000) return `~${(mb / 1024).toFixed(1)} GB`;
-  if (mb >= 100) return `~${Math.round(mb)} MB`;
-  if (mb >= 10) return `~${mb.toFixed(1)} MB`;
-  return `~${mb.toFixed(2)} MB`;
-}
-
 function estimateInteractiveHtmlBytes(
   nFrames: number,
   scanRows: number,
@@ -428,10 +420,6 @@ function estimateInteractiveHtmlBytes(
   return Math.max(0, payloadBytes) * 4 / 3 + HTML_EXPORT_OVERHEAD_BYTES;
 }
 
-function formatEstimatedHtmlSize(payloadBytes: number): string {
-  return formatEstimatedHtmlBytes(Math.max(0, payloadBytes) * 4 / 3 + HTML_EXPORT_OVERHEAD_BYTES);
-}
-
 // Theme-aware ROI colors for DP detector overlay
 interface RoiColors {
   stroke: string;
@@ -439,6 +427,8 @@ interface RoiColors {
   fill: string;
   fillDragging: string;
   handleFill: string;
+  dragHandleFill?: string;
+  hoverHandleFill?: string;
   innerStroke: string;
   innerStrokeDragging: string;
   innerHandleFill: string;
@@ -465,6 +455,20 @@ const LIGHT_ROI_COLORS: RoiColors = {
   innerStrokeDragging: "rgba(200, 160, 0, 0.9)",
   innerHandleFill: "rgba(0, 160, 200, 0.85)",
   textColor: "#0a0",
+};
+// Purple/magenta keeps the scan ROI distinct from the green DP detector.
+const VI_ROI_COLORS: RoiColors = {
+  stroke: "rgba(180, 80, 255, 0.9)",
+  strokeDragging: "rgba(255, 200, 0, 0.9)",
+  fill: "rgba(180, 80, 255, 0.15)",
+  fillDragging: "rgba(255, 200, 0, 0.15)",
+  handleFill: "rgba(160, 80, 255, 0.8)",
+  dragHandleFill: "rgba(180, 100, 255, 1)",
+  hoverHandleFill: "rgba(220, 150, 255, 1)",
+  innerStroke: "rgba(180, 80, 255, 0.9)",
+  innerStrokeDragging: "rgba(255, 200, 0, 0.9)",
+  innerHandleFill: "rgba(160, 80, 255, 0.8)",
+  textColor: "#b450ff",
 };
 
 // Button colors of the image sources: the detector presets and the product maps.
@@ -606,132 +610,13 @@ function drawViRoiOverlayHiDPI(
   imageHeight: number,
   isDragging: boolean,
   isDraggingResize: boolean,
-  isHoveringResize: boolean
+  isHoveringResize: boolean,
 ) {
   if (roiMode === "off") return;
-
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-
-  ctx.save();
-  ctx.scale(dpr, dpr);
-
-  const cssWidth = canvas.width / dpr;
-  const cssHeight = canvas.height / dpr;
-  const scaleX = cssWidth / imageWidth;
-  const scaleY = cssHeight / imageHeight;
-
-  // Scan-ROI center to CSS pixels, at the center of the scan pixel it selects (row→screenY, col→screenX)
-  const screenX = maskToCanvas(centerCol, zoom, panX) * scaleX;
-  const screenY = maskToCanvas(centerRow, zoom, panY) * scaleY;
-
-  const lineWidth = 2.5;
-  const crosshairSize = 10;
-  const handleRadius = 6;
-
-  ctx.shadowColor = "rgba(0, 0, 0, 0.4)";
-  ctx.shadowBlur = 2;
-  ctx.shadowOffsetX = 1;
-  ctx.shadowOffsetY = 1;
-
-  // Purple handles keep the scan ROI distinct from the green detector ROI.
-  const drawResizeHandle = (handleX: number, handleY: number) => {
-    let handleFill: string;
-    let handleStroke: string;
-
-    if (isDraggingResize) {
-      handleFill = "rgba(180, 100, 255, 1)";
-      handleStroke = "rgba(255, 255, 255, 1)";
-    } else if (isHoveringResize) {
-      handleFill = "rgba(220, 150, 255, 1)";
-      handleStroke = "rgba(255, 255, 255, 1)";
-    } else {
-      handleFill = "rgba(160, 80, 255, 0.8)";
-      handleStroke = "rgba(255, 255, 255, 0.8)";
-    }
-    ctx.beginPath();
-    ctx.arc(handleX, handleY, handleRadius, 0, 2 * Math.PI);
-    ctx.fillStyle = handleFill;
-    ctx.fill();
-    ctx.strokeStyle = handleStroke;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-  };
-
-  const drawCenterCrosshair = () => {
-    ctx.strokeStyle = isDragging ? "rgba(255, 200, 0, 0.9)" : "rgba(180, 80, 255, 0.9)";
-    ctx.lineWidth = lineWidth;
-    ctx.beginPath();
-    ctx.moveTo(screenX - crosshairSize, screenY);
-    ctx.lineTo(screenX + crosshairSize, screenY);
-    ctx.moveTo(screenX, screenY - crosshairSize);
-    ctx.lineTo(screenX, screenY + crosshairSize);
-    ctx.stroke();
-  };
-
-  // Purple/magenta color for VI ROI to differentiate from green DP detector
-  const strokeColor = isDragging ? "rgba(255, 200, 0, 0.9)" : "rgba(180, 80, 255, 0.9)";
-  const fillColor = isDragging ? "rgba(255, 200, 0, 0.15)" : "rgba(180, 80, 255, 0.15)";
-
-  if (roiMode === "circle" && radius > 0) {
-    const screenRadiusX = radius * zoom * scaleX;
-    const screenRadiusY = radius * zoom * scaleY;
-
-    ctx.strokeStyle = strokeColor;
-    ctx.lineWidth = lineWidth;
-    ctx.beginPath();
-    ctx.ellipse(screenX, screenY, screenRadiusX, screenRadiusY, 0, 0, 2 * Math.PI);
-    ctx.stroke();
-
-    ctx.fillStyle = fillColor;
-    ctx.fill();
-
-    drawCenterCrosshair();
-
-    // Resize handle at 45° diagonal
-    const handleOffsetX = screenRadiusX * CIRCLE_HANDLE_ANGLE;
-    const handleOffsetY = screenRadiusY * CIRCLE_HANDLE_ANGLE;
-    drawResizeHandle(screenX + handleOffsetX, screenY + handleOffsetY);
-
-  } else if (roiMode === "square" && radius > 0) {
-    // Square uses radius as half-size
-    const screenHalfW = radius * zoom * scaleX;
-    const screenHalfH = radius * zoom * scaleY;
-    const left = screenX - screenHalfW;
-    const top = screenY - screenHalfH;
-
-    ctx.strokeStyle = strokeColor;
-    ctx.lineWidth = lineWidth;
-    ctx.beginPath();
-    ctx.rect(left, top, screenHalfW * 2, screenHalfH * 2);
-    ctx.stroke();
-
-    ctx.fillStyle = fillColor;
-    ctx.fill();
-
-    drawCenterCrosshair();
-    drawResizeHandle(screenX + screenHalfW, screenY + screenHalfH);
-
-  } else if (roiMode === "rect" && roiWidth > 0 && roiHeight > 0) {
-    const screenHalfW = (roiWidth / 2) * zoom * scaleX;
-    const screenHalfH = (roiHeight / 2) * zoom * scaleY;
-    const left = screenX - screenHalfW;
-    const top = screenY - screenHalfH;
-
-    ctx.strokeStyle = strokeColor;
-    ctx.lineWidth = lineWidth;
-    ctx.beginPath();
-    ctx.rect(left, top, screenHalfW * 2, screenHalfH * 2);
-    ctx.stroke();
-
-    ctx.fillStyle = fillColor;
-    ctx.fill();
-
-    drawCenterCrosshair();
-    drawResizeHandle(screenX + screenHalfW, screenY + screenHalfH);
-  }
-
-  ctx.restore();
+  drawRoiOverlayHiDPI(
+    canvas, dpr, roiMode, centerCol, centerRow, radius, 0, roiWidth, roiHeight,
+    zoom, panX, panY, imageWidth, imageHeight, isDragging, isDraggingResize, false, isHoveringResize, false, VI_ROI_COLORS,
+  );
 }
 
 /**
@@ -875,10 +760,10 @@ function drawRoiOverlayHiDPI(
     const hovering = isInner ? isHoveringResizeInner : isHoveringResize;
     
     if (dragging) {
-      handleFill = "rgba(0, 200, 255, 1)";
+      handleFill = roiColors.dragHandleFill ?? "rgba(0, 200, 255, 1)";
       handleStroke = "rgba(255, 255, 255, 1)";
     } else if (hovering) {
-      handleFill = "rgba(255, 100, 100, 1)";
+      handleFill = roiColors.hoverHandleFill ?? "rgba(255, 100, 100, 1)";
       handleStroke = "rgba(255, 255, 255, 1)";
     } else {
       handleFill = isInner ? roiColors.innerHandleFill : roiColors.handleFill;
@@ -925,44 +810,18 @@ function drawRoiOverlayHiDPI(
     const handleOffsetX = screenRadiusX * CIRCLE_HANDLE_ANGLE;
     const handleOffsetY = screenRadiusY * CIRCLE_HANDLE_ANGLE;
     drawResizeHandle(screenX + handleOffsetX, screenY + handleOffsetY);
-
-  } else if (roiMode === "square" && radius > 0) {
-    // Square in detector space uses same half-size in both dimensions
-    const screenHalfW = radius * zoom * scaleX;
-    const screenHalfH = radius * zoom * scaleY;
-    const left = screenX - screenHalfW;
-    const top = screenY - screenHalfH;
-
+  } else if ((roiMode === "square" && radius > 0) || (roiMode === "rect" && roiWidth > 0 && roiHeight > 0)) {
+    const halfW = (roiMode === "square" ? radius : roiWidth / 2) * zoom * scaleX;
+    const halfH = (roiMode === "square" ? radius : roiHeight / 2) * zoom * scaleY;
     ctx.strokeStyle = isDragging ? roiColors.strokeDragging : roiColors.stroke;
     ctx.lineWidth = lineWidth;
     ctx.beginPath();
-    ctx.rect(left, top, screenHalfW * 2, screenHalfH * 2);
+    ctx.rect(screenX - halfW, screenY - halfH, halfW * 2, halfH * 2);
     ctx.stroke();
-
     ctx.fillStyle = isDragging ? roiColors.fillDragging : roiColors.fill;
     ctx.fill();
-
     drawCenterCrosshair();
-    drawResizeHandle(screenX + screenHalfW, screenY + screenHalfH);
-
-  } else if (roiMode === "rect" && roiWidth > 0 && roiHeight > 0) {
-    const screenHalfW = (roiWidth / 2) * zoom * scaleX;
-    const screenHalfH = (roiHeight / 2) * zoom * scaleY;
-    const left = screenX - screenHalfW;
-    const top = screenY - screenHalfH;
-
-    ctx.strokeStyle = isDragging ? roiColors.strokeDragging : roiColors.stroke;
-    ctx.lineWidth = lineWidth;
-    ctx.beginPath();
-    ctx.rect(left, top, screenHalfW * 2, screenHalfH * 2);
-    ctx.stroke();
-
-    ctx.fillStyle = isDragging ? roiColors.fillDragging : roiColors.fill;
-    ctx.fill();
-
-    drawCenterCrosshair();
-    drawResizeHandle(screenX + screenHalfW, screenY + screenHalfH);
-
+    drawResizeHandle(screenX + halfW, screenY + halfH);
   } else if (roiMode === "annular" && radius > 0) {
     // Use separate X/Y radii for ellipses
     const screenRadiusOuterX = radius * zoom * scaleX;
@@ -5848,23 +5707,20 @@ function Show4DSTEM() {
       exportKind,
       datasetScope,
     );
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    setHtmlExportBusy(true);
-    setLocalHtmlExportStatus("Choose export location...");
-    const handle = await pickSaveHandle(filename, HTML_PICKER_TYPE, setHtmlExportBusy, setLocalHtmlExportStatus);
-    if (handle === undefined) return;
-    pendingHtmlExportRef.current = { id, filename, handle };
-    setLocalHtmlExportStatus(`Preparing ${filename}...`);
-    setExportRequest(JSON.stringify({
-      export_kind: exportKind,
-      dtype,
-      detector_bin: detectorBin,
-      scan_bin: scanBin,
-      dataset_scope: datasetScope,
-      id,
+    await requestHtmlExport({
       filename,
-      download: true,
-    }));
+      pendingRef: pendingHtmlExportRef,
+      setExportRequest,
+      setBusy: setHtmlExportBusy,
+      setStatus: setLocalHtmlExportStatus,
+      payload: {
+        export_kind: exportKind,
+        dtype,
+        detector_bin: detectorBin,
+        scan_bin: scanBin,
+        dataset_scope: datasetScope,
+      },
+    });
   };
 
   const reportScanBin = React.useMemo(() => (
@@ -9397,6 +9253,94 @@ function Show4DSTEM() {
     headingText, keyboardShortcutItems, liveFrameTitle, nFrames, panelChromeVisible, pixelSize, renderPathInHelp, scanUnit, shapeCols, shapeRows,
     showTitle, streaming, themeColors, themeInfo, themedTypography, title
   ]);
+  const copyCanvasPng = React.useCallback(async (
+    getCanvas: () => HTMLCanvasElement | null | Promise<HTMLCanvasElement | null>,
+    fallbackName: string,
+    onError?: (err: unknown) => void,
+  ) => {
+    let canvas: HTMLCanvasElement | null = null;
+    try {
+      canvas = await getCanvas();
+      if (!canvas) return;
+      const blob = await new Promise<Blob | null>((resolve) => canvas!.toBlob(resolve, "image/png"));
+      if (!blob) return;
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      } catch {
+        downloadBlob(blob, fallbackName);
+      }
+    } catch (error) {
+      onError?.(error);
+    }
+  }, []);
+
+  const renderToolbarStatus = (text: string, color: string, maxWidth: number) => (
+    <Typography
+      sx={{
+        ...themedTypography.label,
+        maxWidth,
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+        color,
+      }}
+      title={text}
+    >
+      {text}
+    </Typography>
+  );
+
+  const renderDirectSwitchRow = (
+    titleText: string,
+    label: React.ReactNode,
+    ariaLabel: string,
+    checked: boolean,
+    onChange: (next: boolean) => void,
+  ) => (
+    <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 0.5, gap: 1 }}>
+      <Typography sx={themedTypography.label} title={titleText}>{label}</Typography>
+      <Switch
+        checked={checked}
+        slotProps={{ input: { "aria-label": ariaLabel } }}
+        onChange={(event) => onChange(event.target.checked)}
+        disabled={directBusy}
+        size="small"
+        sx={switchStyles.small}
+      />
+    </Stack>
+  );
+
+  const renderCursorReadout = (panel: "DP" | "VI") =>
+    panelChromeVisible && cursorInfo && cursorInfo.panel === panel ? (
+      <Box sx={{ position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}>
+        <Typography sx={{ fontSize: 9, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}>
+          ({cursorInfo.row}, {cursorInfo.col}) {formatNumber(cursorInfo.value)}
+        </Typography>
+      </Box>
+    ) : null;
+
+  const renderCornerResize = (panel: "dp" | "vi", ariaLabel: string) =>
+    panelChromeVisible ? (
+      <Box
+        data-show4dstem-resize={panel}
+        aria-label={ariaLabel}
+        onPointerDown={(event) => handleCanvasResizeStart(event, panel)}
+        sx={{
+          position: "absolute",
+          bottom: 0,
+          right: 0,
+          width: 16,
+          height: 16,
+          cursor: "nwse-resize",
+          opacity: 0.6,
+          touchAction: "none",
+          "@media (pointer: coarse)": { opacity: 0.9, "&::before": { content: '""', position: "absolute", inset: -14 } },
+          background: `linear-gradient(135deg, transparent 50%, ${themeColors.accent} 50%)`,
+          "&:hover": { opacity: 1 },
+        }}
+      />
+    ) : null;
+
   const dpToolbarControls = React.useMemo(() => (
     controlsVisible && <Stack
       direction="row"
@@ -9422,18 +9366,7 @@ function Show4DSTEM() {
         <PanToolOutlinedIcon sx={{ fontSize: 14 }} />
       </IconButton>}
       <Button size="small" sx={compactButton} disabled={dpResetDisabled} onClick={() => { setDpZoom(1); setDpPanX(0); setDpPanY(0); writeRoiCenterModel(brightFieldCenterRowPx, brightFieldCenterColPx); }}>Reset</Button>
-      <Button size="small" sx={{ ...compactButton, color: themeColors.accent }} onClick={async () => {
-        const canvas = dpCanvasRef.current;
-        if (!canvas) return;
-        try {
-          const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/png"));
-          if (!blob) return;
-          try { await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]); }
-          catch { downloadBlob(blob, "show4dstem_dp.png"); }
-        } catch (error) {
-          setOfflineBackendError(`Could not copy the DP image: ${String(error)}`);
-        }
-      }}>Copy</Button>
+      <Button size="small" sx={{ ...compactButton, color: themeColors.accent }} onClick={() => copyCanvasPng(() => dpCanvasRef.current, "show4dstem_dp.png", (error) => setOfflineBackendError(`Could not copy the DP image: ${String(error)}`))}>Copy</Button>
       {offline && browserSourceAvailable && <Button
         size="small"
         sx={{ ...compactButton, color: h5LocalFilesGranted || qemLocalFiles ? themeColors.accent : themeColors.textMuted }}
@@ -9557,43 +9490,27 @@ function Show4DSTEM() {
               <MenuItem value="tilt0">Model, tilt 0</MenuItem>
             </Select>
           </Stack>
-          <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 0.5, gap: 1 }}>
-            <Typography sx={themedTypography.label} title="Local refinement after the search; quantem.gpu picks the optimizer the fit supports">Refine</Typography>
-            <Switch
-              checked={directRefinement != null}
-              slotProps={{ input: { "aria-label": "Direct ptycho refinement" } }}
-              onChange={(event) => setDirectRefinement(event.target.checked ? "auto" : null)}
-              disabled={directBusy}
-              size="small"
-              sx={switchStyles.small}
-            />
-          </Stack>
-          <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 0.5, gap: 1 }}>
-            <Typography sx={themedTypography.label} title="Pin C10 at its slider value during the aberration search">
-              Lock C10 <Box component="span" sx={{ color: themeColors.textMuted }}>{Number(directC10Nm ?? 0).toFixed(0)} nm</Box>
-            </Typography>
-            <Switch
-              checked={Boolean(directLockC10)}
-              slotProps={{ input: { "aria-label": "Direct ptycho lock C10" } }}
-              onChange={(event) => setDirectLockC10(event.target.checked)}
-              disabled={directBusy}
-              size="small"
-              sx={switchStyles.small}
-            />
-          </Stack>
-          <Stack direction="row" alignItems="center" justifyContent="space-between" sx={{ mb: 0.5, gap: 1 }}>
-            <Typography sx={themedTypography.label} title="Pin C12 and φ12 at their slider values during the aberration search">
-              Lock C12 <Box component="span" sx={{ color: themeColors.textMuted }}>{Number(directC12Nm ?? 0).toFixed(0)} nm</Box>
-            </Typography>
-            <Switch
-              checked={Boolean(directLockC12)}
-              slotProps={{ input: { "aria-label": "Direct ptycho lock C12" } }}
-              onChange={(event) => setDirectLockC12(event.target.checked)}
-              disabled={directBusy}
-              size="small"
-              sx={switchStyles.small}
-            />
-          </Stack>
+          {renderDirectSwitchRow(
+            "Local refinement after the search; quantem.gpu picks the optimizer the fit supports",
+            "Refine",
+            "Direct ptycho refinement",
+            directRefinement != null,
+            (next) => setDirectRefinement(next ? "auto" : null),
+          )}
+          {renderDirectSwitchRow(
+            "Pin C10 at its slider value during the aberration search",
+            <>Lock C10 <Box component="span" sx={{ color: themeColors.textMuted }}>{Number(directC10Nm ?? 0).toFixed(0)} nm</Box></>,
+            "Direct ptycho lock C10",
+            Boolean(directLockC10),
+            setDirectLockC10,
+          )}
+          {renderDirectSwitchRow(
+            "Pin C12 and φ12 at their slider values during the aberration search",
+            <>Lock C12 <Box component="span" sx={{ color: themeColors.textMuted }}>{Number(directC12Nm ?? 0).toFixed(0)} nm</Box></>,
+            "Direct ptycho lock C12",
+            Boolean(directLockC12),
+            setDirectLockC12,
+          )}
           <Typography sx={{ ...themedTypography.label, color: themeColors.textMuted, whiteSpace: "normal", lineHeight: 1.35, mb: 0.75 }}>
             {directBfCountText}
           </Typography>
@@ -9628,56 +9545,20 @@ function Show4DSTEM() {
           </MenuItem>
         )}
       </Menu>}
-      {exportEnabled && (localHtmlExportStatus || exportStatus) && (
-        <Typography
-          sx={{
-            ...themedTypography.label,
-            maxWidth: 120,
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-            color: (localHtmlExportStatus || exportStatus).startsWith("Export failed") ? "#d32f2f" : themeColors.textMuted,
-          }}
-          title={localHtmlExportStatus || exportStatus}
-        >
-          {localHtmlExportStatus || exportStatus}
-        </Typography>
+      {exportEnabled && (localHtmlExportStatus || exportStatus) && renderToolbarStatus(
+        localHtmlExportStatus || exportStatus,
+        (localHtmlExportStatus || exportStatus).startsWith("Export failed") ? "#d32f2f" : themeColors.textMuted,
+        120,
       )}
-      {h5LocalSourceStatus && (
-        <Typography
-          sx={{
-            ...themedTypography.label,
-            maxWidth: 140,
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-            color: h5LocalSourceStatus.includes("failed") || h5LocalSourceStatus.includes("No ")
-              ? "#d32f2f"
-              : themeColors.textMuted,
-          }}
-          title={h5LocalSourceStatus}
-        >
-          {h5LocalSourceStatus}
-        </Typography>
+      {h5LocalSourceStatus && renderToolbarStatus(
+        h5LocalSourceStatus,
+        h5LocalSourceStatus.includes("failed") || h5LocalSourceStatus.includes("No ") ? "#d32f2f" : themeColors.textMuted,
+        140,
       )}
-      {directVisible && (directStatus || directBusy) && (
-        <Typography
-          sx={{
-            ...themedTypography.label,
-            maxWidth: 140,
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-            color: directStatusIsFailure
-              ? "#d32f2f"
-              : directBusy
-                ? themeColors.accent
-                : themeColors.textMuted,
-          }}
-          title={directProgressText || "Running direct ptycho..."}
-        >
-          {directProgressText || "Running direct ptycho..."}
-        </Typography>
+      {directVisible && (directStatus || directBusy) && renderToolbarStatus(
+        directProgressText || "Running direct ptycho...",
+        directStatusIsFailure ? "#d32f2f" : directBusy ? themeColors.accent : themeColors.textMuted,
+        140,
       )}
     </Stack>
   ), [
@@ -9869,19 +9750,7 @@ function Show4DSTEM() {
           <PanToolOutlinedIcon sx={{ fontSize: 14 }} />
         </IconButton>}
         <Button size="small" sx={compactButton} disabled={viZoom === 1 && viPanX === 0 && viPanY === 0} onClick={() => { setViZoom(1); setViPanX(0); setViPanY(0); }}>Reset</Button>
-        <Button size="small" sx={{ ...compactButton, color: themeColors.accent }} onClick={async () => {
-          let canvas: HTMLCanvasElement | null = null;
-          try {
-            canvas = await getActiveViCanvas();
-            if (!canvas) return;
-            const captured = canvas;
-            const blob = await new Promise<Blob | null>(resolve => captured.toBlob(resolve, "image/png"));
-            if (!blob) return;
-            await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-          } catch {
-            canvas?.toBlob((blob) => { if (blob) downloadBlob(blob, "show4dstem_vi.png"); }, "image/png");
-          }
-        }}>Copy</Button>
+        <Button size="small" sx={{ ...compactButton, color: themeColors.accent }} onClick={() => copyCanvasPng(getActiveViCanvas, "show4dstem_vi.png")}>Copy</Button>
       </>}
     </Stack>
   ), [
@@ -10230,14 +10099,8 @@ function Show4DSTEM() {
             {(dpPanelLoading || offlineBackendError) && renderPanelLoadingOverlay(
               offlineBackendError === OFFLINE_NEEDS_WEBGPU ? "Needs WebGPU" : offlineBackendError ? "Show4DSTEM load failed" : "Loading DP",
             )}
-            {panelChromeVisible && cursorInfo && cursorInfo.panel === "DP" && (
-              <Box sx={{ position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}>
-                <Typography sx={{ fontSize: 9, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}>
-                  ({cursorInfo.row}, {cursorInfo.col}) {formatNumber(cursorInfo.value)}
-                </Typography>
-              </Box>
-            )}
-            {panelChromeVisible && <Box data-show4dstem-resize="dp" aria-label="Resize diffraction panel" onPointerDown={event => handleCanvasResizeStart(event, "dp")} sx={{ position: "absolute", bottom: 0, right: 0, width: 16, height: 16, cursor: "nwse-resize", opacity: 0.6, touchAction: "none", "@media (pointer: coarse)": { opacity: 0.9, "&::before": { content: '""', position: "absolute", inset: -14 } }, background: `linear-gradient(135deg, transparent 50%, ${themeColors.accent} 50%)`, "&:hover": { opacity: 1 } }} />}
+            {renderCursorReadout("DP")}
+            {renderCornerResize("dp", "Resize diffraction panel")}
           </Box>
 
           {/* DP Stats Bar */}
@@ -10624,14 +10487,8 @@ function Show4DSTEM() {
                   </Typography>
                 </Box>
               )}
-              {panelChromeVisible && cursorInfo && cursorInfo.panel === "VI" && (
-                <Box sx={{ position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}>
-                  <Typography sx={{ fontSize: 9, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }}>
-                    ({cursorInfo.row}, {cursorInfo.col}) {formatNumber(cursorInfo.value)}
-                  </Typography>
-                </Box>
-              )}
-              {panelChromeVisible && <Box data-show4dstem-resize="vi" aria-label="Resize image panel" onPointerDown={event => handleCanvasResizeStart(event, "vi")} sx={{ position: "absolute", bottom: 0, right: 0, width: 16, height: 16, cursor: "nwse-resize", opacity: 0.6, touchAction: "none", "@media (pointer: coarse)": { opacity: 0.9, "&::before": { content: '""', position: "absolute", inset: -14 } }, background: `linear-gradient(135deg, transparent 50%, ${themeColors.accent} 50%)`, "&:hover": { opacity: 1 } }} />}
+              {renderCursorReadout("VI")}
+              {renderCornerResize("vi", "Resize image panel")}
             </Box>
           )}
 

@@ -50,7 +50,6 @@ import {
   applyStandaloneWidgetViewState,
   downloadBlob,
   preserveRestoredWidgetModelsOnSave,
-  standaloneHtmlWithCurrentWidgetState,
   standaloneWidgetStaticHtmlFromDocument,
   type VolumeArray,
 } from "../format";
@@ -64,7 +63,7 @@ import { RenderPathBadge } from "../shared/RenderPathBadge";
 import { remountOnGPULoss } from "../shared/gpuLossRemount";
 import { KeyboardShortcuts } from "../shared/KeyboardShortcuts";
 import { exportTitleSlug, formatEstimatedHtmlSize, formatSavedBytes } from "../shared/exportFormat";
-import { HTML_PICKER_TYPE, type PendingSave, pickSaveHandle, useSaveExportPayload } from "../shared/exportSave";
+import { downloadStandaloneHtml, type PendingSave, requestHtmlExport, useSaveExportPayload } from "../shared/exportSave";
 import { Histogram } from "../shared/Histogram";
 import { shouldIgnoreWidgetShortcut } from "../shared/widgetShortcuts";
 import {
@@ -2029,33 +2028,35 @@ function Show3DVolume() {
     }
   }, [visiblePanelIndices.length, diffActive, captureCompositeAtCamera, title, resolvedAnimPreset]);
 
-  const handleExportHtml = React.useCallback(async (encoding: "full" | "uint8") => {
-    setExportMenuAnchor(null);
+  const handleExportHtml = React.useCallback((encoding: "full" | "uint8") => {
     const slug = exportTitleSlug(title, "show3dvolume");
-    const suffix = encoding === "uint8" ? "quantized" : "exact";
-    const filename = `${slug}_${numSlices}x${numRows}x${numCols}_${suffix}.html`;
-    setExportBusy(true);
-    setLocalExportStatus(`Preparing ${filename}...`);
-    const handle = await pickSaveHandle(filename, HTML_PICKER_TYPE, setExportBusy, setLocalExportStatus);
-    if (handle === undefined) return;
-    const requestId = `show3dvolume-export-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    pendingExportRef.current = { id: requestId, filename, handle };
-    setExportRequest(JSON.stringify({ id: requestId, encoding, filename, download: true }));
+    const filename = `${slug}_${numSlices}x${numRows}x${numCols}_${encoding === "uint8" ? "quantized" : "exact"}.html`;
+    return requestHtmlExport({
+      filename,
+      pendingRef: pendingExportRef,
+      setExportRequest,
+      setBusy: setExportBusy,
+      setStatus: setLocalExportStatus,
+      payload: { encoding },
+      closeMenu: () => setExportMenuAnchor(null),
+      chooseStatus: `Preparing ${filename}...`,
+      idPrefix: "show3dvolume-export-",
+    });
   }, [title, numSlices, numRows, numCols, setExportRequest]);
 
   const canDownloadCurrentHtml = !exportEnabled && Boolean(standaloneWidgetStaticHtmlFromDocument());
   const handleStandaloneHtmlDownload = React.useCallback(() => {
-    setExportMenuAnchor(null);
-    const staticHtml = standaloneWidgetStaticHtmlFromDocument();
-    if (!staticHtml) return;
-    model.set("view_state", { ...(viewStateRef.current || {}), camera: { ...cameraRef.current } });
-    let htmlText = standaloneHtmlWithCurrentWidgetState(model, staticHtml, SHOW3DVOLUME_STANDALONE_KEYS);
-    if (!htmlText.trimStart().toLowerCase().startsWith("<!doctype")) {
-      htmlText = `<!doctype html>\n${htmlText}`;
-    }
-    const slug = exportTitleSlug(title, "show3dvolume");
-    downloadBlob(new Blob([htmlText], { type: "text/html;charset=utf-8" }), `${slug}_current.html`);
-    setLocalExportStatus(`Saved current HTML (${formatSavedBytes(htmlText.length)})`);
+    downloadStandaloneHtml({
+      model,
+      keys: SHOW3DVOLUME_STANDALONE_KEYS,
+      filename: `${exportTitleSlug(title, "show3dvolume")}_current.html`,
+      setStatus: setLocalExportStatus,
+      closeMenu: () => setExportMenuAnchor(null),
+      preSave: () => {
+        model.set("view_state", { ...(viewStateRef.current || {}), camera: { ...cameraRef.current } });
+      },
+      formatStatus: (_fn, size) => `Saved current HTML (${size})`,
+    });
   }, [model, title]);
 
   // Keyboard shortcuts
@@ -2118,6 +2119,46 @@ function Show3DVolume() {
 
   // Exact Show3DSlices design tokens
   const controlLabel = { fontSize: 10, color: themeColors.text, lineHeight: 1.2 };
+  type LiveNumericParam = "thresholdFloor" | "opacity" | "gamma" | "isoLevel" | "diffIsoLevel" | "diffFloor";
+  const renderLiveParamSlider = (
+    label: string,
+    value: number,
+    min: number,
+    max: number,
+    step: number,
+    width: number,
+    ariaLabel: string,
+    paramKey: LiveNumericParam,
+    commit: (v: number) => void,
+  ) => (
+    <Box sx={controlPair}>
+      <Typography sx={controlLabel}>{label}</Typography>
+      <LiveNumberSlider
+        value={value}
+        min={min}
+        max={max}
+        step={step}
+        ariaLabel={ariaLabel}
+        sx={{ ...sliderStyles.small, width }}
+        onLiveChange={(val) => {
+          liveParamsRef.current[paramKey] = val;
+          scheduleRender(true);
+        }}
+        onCommit={(val) => {
+          liveParamsRef.current[paramKey] = val;
+          commit(val);
+          scheduleRender(false);
+        }}
+      />
+    </Box>
+  );
+  const advancedSwitches: Array<{ label: string; checked: boolean; onChange: (checked: boolean) => void; aria: string }> = [
+    { label: "Colorbar", checked: Boolean(showColorbar), onChange: setShowColorbar, aria: "Toggle panel colorbar" },
+    { label: "Axes", checked: Boolean(showAxes), onChange: setShowAxes, aria: "Toggle 3D axes triad" },
+    { label: "Box", checked: Boolean(showClipBox), onChange: setShowClipBox, aria: "Toggle 3D clip box wireframe" },
+    { label: "Scale bar", checked: Boolean(showScaleBar), onChange: setShowScaleBar, aria: "Toggle orthographic physical scale bar" },
+    { label: "Auto-hide", checked: Boolean(autoHideControls ?? true), onChange: setAutoHideControls, aria: "Auto-hide controls during playback" },
+  ];
   const controlRowHeight = 28;
   const denseControlRow = {
     ...controlRow,
@@ -2413,94 +2454,10 @@ function Show3DVolume() {
               slotProps={switchInputSlot("Toggle orthographic 3D projection")}
             />
           </Box>
-          {renderMode !== "isosurface" && (
-            <Box sx={controlPair}>
-              <Typography sx={controlLabel}>Floor</Typography>
-              <LiveNumberSlider
-                value={thresholdFloor}
-                min={0}
-                max={0.95}
-                step={0.01}
-                ariaLabel="Vacuum threshold floor"
-                sx={{ ...sliderStyles.small, width: 52 }}
-                onLiveChange={(val) => {
-                  liveParamsRef.current.thresholdFloor = val;
-                  scheduleRender(true);
-                }}
-                onCommit={(val) => {
-                  liveParamsRef.current.thresholdFloor = val;
-                  setThresholdFloor(val);
-                  scheduleRender(false);
-                }}
-              />
-            </Box>
-          )}
-          {renderMode === "alpha" && (
-            <Box sx={controlPair}>
-              <Typography sx={controlLabel}>Vol Strength</Typography>
-              <LiveNumberSlider
-                value={volumeOpacity}
-                min={0}
-                max={1}
-                step={0.02}
-                ariaLabel="Volume opacity strength"
-                sx={{ ...sliderStyles.small, width: 52 }}
-                onLiveChange={(val) => {
-                  liveParamsRef.current.opacity = val;
-                  scheduleRender(true);
-                }}
-                onCommit={(val) => {
-                  liveParamsRef.current.opacity = val;
-                  setVolumeOpacity(val);
-                  scheduleRender(false);
-                }}
-              />
-            </Box>
-          )}
-          {renderMode !== "isosurface" && (
-            <Box sx={controlPair}>
-              <Typography sx={controlLabel}>Gamma</Typography>
-              <LiveNumberSlider
-                value={gamma}
-                min={0.2}
-                max={3.0}
-                step={0.05}
-                ariaLabel="Transfer function gamma"
-                sx={{ ...sliderStyles.small, width: 46 }}
-                onLiveChange={(val) => {
-                  liveParamsRef.current.gamma = val;
-                  scheduleRender(true);
-                }}
-                onCommit={(val) => {
-                  liveParamsRef.current.gamma = val;
-                  setGamma(val);
-                  scheduleRender(false);
-                }}
-              />
-            </Box>
-          )}
-          {renderMode === "isosurface" && (
-            <Box sx={controlPair}>
-              <Typography sx={controlLabel}>Iso</Typography>
-              <LiveNumberSlider
-                value={isoLevel}
-                min={0.05}
-                max={0.95}
-                step={0.01}
-                ariaLabel="Isosurface level"
-                sx={{ ...sliderStyles.small, width: 52 }}
-                onLiveChange={(val) => {
-                  liveParamsRef.current.isoLevel = val;
-                  scheduleRender(true);
-                }}
-                onCommit={(val) => {
-                  liveParamsRef.current.isoLevel = val;
-                  setIsoLevel(val);
-                  scheduleRender(false);
-                }}
-              />
-            </Box>
-          )}
+          {renderMode !== "isosurface" && renderLiveParamSlider("Floor", thresholdFloor, 0, 0.95, 0.01, 52, "Vacuum threshold floor", "thresholdFloor", setThresholdFloor)}
+          {renderMode === "alpha" && renderLiveParamSlider("Vol Strength", volumeOpacity, 0, 1, 0.02, 52, "Volume opacity strength", "opacity", setVolumeOpacity)}
+          {renderMode !== "isosurface" && renderLiveParamSlider("Gamma", gamma, 0.2, 3.0, 0.05, 46, "Transfer function gamma", "gamma", setGamma)}
+          {renderMode === "isosurface" && renderLiveParamSlider("Iso", isoLevel, 0.05, 0.95, 0.01, 52, "Isosurface level", "isoLevel", setIsoLevel)}
         </Box>
       )}
 
@@ -2885,56 +2842,18 @@ function Show3DVolume() {
                 }}
               >
                 <Box sx={{ display: "flex", flexDirection: "column", gap: 0.5 }}>
-                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
-                    <Typography sx={controlLabel}>Colorbar</Typography>
-                    <Switch
-                      size="small"
-                      checked={Boolean(showColorbar)}
-                      onChange={(e) => setShowColorbar(e.target.checked)}
-                      sx={switchStyles.small}
-                      slotProps={switchInputSlot("Toggle panel colorbar")}
-                    />
-                  </Box>
-                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
-                    <Typography sx={controlLabel}>Axes</Typography>
-                    <Switch
-                      size="small"
-                      checked={Boolean(showAxes)}
-                      onChange={(e) => setShowAxes(e.target.checked)}
-                      sx={switchStyles.small}
-                      slotProps={switchInputSlot("Toggle 3D axes triad")}
-                    />
-                  </Box>
-                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
-                    <Typography sx={controlLabel}>Box</Typography>
-                    <Switch
-                      size="small"
-                      checked={Boolean(showClipBox)}
-                      onChange={(e) => setShowClipBox(e.target.checked)}
-                      sx={switchStyles.small}
-                      slotProps={switchInputSlot("Toggle 3D clip box wireframe")}
-                    />
-                  </Box>
-                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
-                    <Typography sx={controlLabel}>Scale bar</Typography>
-                    <Switch
-                      size="small"
-                      checked={Boolean(showScaleBar)}
-                      onChange={(e) => setShowScaleBar(e.target.checked)}
-                      sx={switchStyles.small}
-                      slotProps={switchInputSlot("Toggle orthographic physical scale bar")}
-                    />
-                  </Box>
-                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
-                    <Typography sx={controlLabel}>Auto-hide</Typography>
-                    <Switch
-                      size="small"
-                      checked={Boolean(autoHideControls ?? true)}
-                      onChange={(e) => setAutoHideControls(e.target.checked)}
-                      sx={switchStyles.small}
-                      slotProps={switchInputSlot("Auto-hide controls during playback")}
-                    />
-                  </Box>
+                  {advancedSwitches.map(({ label, checked, onChange, aria }) => (
+                    <Box key={label} sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+                      <Typography sx={controlLabel}>{label}</Typography>
+                      <Switch
+                        size="small"
+                        checked={checked}
+                        onChange={(e) => onChange(e.target.checked)}
+                        sx={switchStyles.small}
+                        slotProps={switchInputSlot(aria)}
+                      />
+                    </Box>
+                  ))}
                 </Box>
               </Popover>
             </Box>
@@ -3295,80 +3214,29 @@ function Show3DVolume() {
               </Select>
             </Box>
           )}
-          <Box sx={controlPair}>
-            <Typography sx={controlLabel}>{renderMode === "isosurface" ? "Diff Iso" : "Diff Floor"}</Typography>
-            {renderMode === "isosurface" ? (
-              <LiveNumberSlider
-                value={diffIsoLevel ?? 0.25}
-                min={0.05}
-                max={0.95}
-                step={0.01}
-                ariaLabel="Diff isosurface level"
-                sx={{ ...sliderStyles.small, width: 48 }}
-                onLiveChange={(val) => {
-                  liveParamsRef.current.diffIsoLevel = val;
-                  scheduleRender(true);
-                }}
-                onCommit={(val) => {
-                  liveParamsRef.current.diffIsoLevel = val;
-                  setDiffIsoLevel(val);
-                  scheduleRender(false);
-                }}
-              />
-            ) : (
-              <LiveNumberSlider
-                value={diffFloor ?? 0.15}
-                min={0}
-                max={0.95}
-                step={0.01}
-                ariaLabel="Diff threshold floor"
-                sx={{ ...sliderStyles.small, width: 48 }}
-                onLiveChange={(val) => {
-                  liveParamsRef.current.diffFloor = val;
-                  scheduleRender(true);
-                }}
-                onCommit={(val) => {
-                  liveParamsRef.current.diffFloor = val;
-                  setDiffFloor(val);
-                  scheduleRender(false);
-                }}
-              />
-            )}
-          </Box>
-          {visiblePanelIndices.length > 2 && (
-            <>
-              <Box sx={controlPair}>
-                <Typography sx={controlLabel}>A</Typography>
-                <Select
-                  size="small"
-                  value={diffIdxA}
-                  onChange={(e) => setDiffPanels([Number(e.target.value), diffIdxB])}
-                  MenuProps={themedMenuProps}
-                  sx={{ ...denseSelect, minWidth: 70 }}
-                  inputProps={{ "aria-label": "Diff reference panel A" }}
-                >
-                  {visiblePanelIndices.map((idx) => (
-                    <MenuItem key={idx} value={idx}>{panelTitles?.[idx] || `Panel ${idx + 1}`}</MenuItem>
-                  ))}
-                </Select>
-              </Box>
-              <Box sx={controlPair}>
-                <Typography sx={controlLabel}>B</Typography>
-                <Select
-                  size="small"
-                  value={diffIdxB}
-                  onChange={(e) => setDiffPanels([diffIdxA, Number(e.target.value)])}
-                  MenuProps={themedMenuProps}
-                  sx={{ ...denseSelect, minWidth: 70 }}
-                  inputProps={{ "aria-label": "Diff comparison panel B" }}
-                >
-                  {visiblePanelIndices.map((idx) => (
-                    <MenuItem key={idx} value={idx}>{panelTitles?.[idx] || `Panel ${idx + 1}`}</MenuItem>
-                  ))}
-                </Select>
-              </Box>
-            </>
-          )}
+          {renderMode === "isosurface"
+            ? renderLiveParamSlider("Diff Iso", diffIsoLevel ?? 0.25, 0.05, 0.95, 0.01, 48, "Diff isosurface level", "diffIsoLevel", setDiffIsoLevel)
+            : renderLiveParamSlider("Diff Floor", diffFloor ?? 0.15, 0, 0.95, 0.01, 48, "Diff threshold floor", "diffFloor", setDiffFloor)}
+          {visiblePanelIndices.length > 2 && ([
+            { label: "A", value: diffIdxA, aria: "Diff reference panel A", onPick: (v: number) => setDiffPanels([v, diffIdxB]) },
+            { label: "B", value: diffIdxB, aria: "Diff comparison panel B", onPick: (v: number) => setDiffPanels([diffIdxA, v]) },
+          ] as const).map(({ label, value, aria, onPick }) => (
+            <Box key={label} sx={controlPair}>
+              <Typography sx={controlLabel}>{label}</Typography>
+              <Select
+                size="small"
+                value={value}
+                onChange={(e) => onPick(Number(e.target.value))}
+                MenuProps={themedMenuProps}
+                sx={{ ...denseSelect, minWidth: 70 }}
+                inputProps={{ "aria-label": aria }}
+              >
+                {visiblePanelIndices.map((idx) => (
+                  <MenuItem key={idx} value={idx}>{panelTitles?.[idx] || `Panel ${idx + 1}`}</MenuItem>
+                ))}
+              </Select>
+            </Box>
+          ))}
           <Button
             size="small"
             sx={{ ...compactButton, px: 0.5, color: themeColors.accent }}

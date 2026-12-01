@@ -119,12 +119,9 @@ fn reduce(@builtin(local_invocation_index) lane: u32) {
     finishPass.end();
   }
 
-  private ensureRangePipeline(): void {
-    if (this.rangePipeline) return;
-    // Two-pass parallel reduction: each workgroup reduces a chunk to one min/max pair.
-    // Output: array of [min, max] pairs (one per workgroup). JS reduces the partials.
-    const code = DISPLAY_NORMALIZE_WGSL + RANGE_REDUCE_WGSL + /* wgsl */ `
-@group(0) @binding(0) var<storage, read> data: array<f32>;
+  private buildRangePipeline(prelude: string, bindingDecl: string, readBody: string): GPUComputePipeline {
+    const code = `${prelude}${RANGE_REDUCE_WGSL}
+@group(0) @binding(0) var<storage, read> ${bindingDecl};
 @group(0) @binding(1) var<storage, read_write> out: array<f32>;
 @group(0) @binding(2) var<uniform> params: RangeParams;
 
@@ -140,18 +137,11 @@ fn reduce(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_i
   for (var step = 0u; step < steps; step = step + 1u) {
     let i = gid.x + step * stride;
     if (i >= params.count) { break; }
-    let value = data[i];
-    if (display_is_finite(value)) {
-      local_min = min(local_min, value);
-      local_max = max(local_max, value);
-    }
+${readBody}
   }
   sMin[lid.x] = local_min;
   sMax[lid.x] = local_max;
-
   workgroupBarrier();
-
-  // Tree reduction in shared memory
   for (var s = 128u; s > 0u; s >>= 1u) {
     if (lid.x < s) {
       sMin[lid.x] = min(sMin[lid.x], sMin[lid.x + s]);
@@ -159,62 +149,28 @@ fn reduce(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_i
     }
     workgroupBarrier();
   }
-
   if (lid.x == 0u) {
     out[wid.x * 2u] = sMin[0];
     out[wid.x * 2u + 1u] = sMax[0];
   }
-}
-`;
-    this.rangePipeline = computePipeline(this.device, code, "reduce");
+}`;
+    return computePipeline(this.device, code, "reduce");
+  }
+
+  private ensureRangePipeline(): void {
+    this.rangePipeline ??= this.buildRangePipeline(
+      DISPLAY_NORMALIZE_WGSL,
+      "data: array<f32>",
+      "    let value = data[i]; if (display_is_finite(value)) { local_min = min(local_min, value); local_max = max(local_max, value); }",
+    );
   }
 
   private ensureRangeUint8Pipeline(): void {
-    if (this.rangeUint8Pipeline) return;
-    const code = RANGE_REDUCE_WGSL + /* wgsl */ `
-@group(0) @binding(0) var<storage, read> packed_data: array<u32>;
-@group(0) @binding(1) var<storage, read_write> out: array<f32>;
-@group(0) @binding(2) var<uniform> params: RangeParams;
-
-var<workgroup> sMin: array<f32, 256>;
-var<workgroup> sMax: array<f32, 256>;
-
-fn read_u8(index: u32) -> f32 {
-  let word = packed_data[index >> 2u];
-  let shift = (index & 3u) * 8u;
-  return f32((word >> shift) & 255u);
-}
-
-@compute @workgroup_size(256)
-fn reduce(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
-  var local_min = 3.4e38;
-  var local_max = -3.4e38;
-  let stride = range_stride();
-  let steps = range_steps(stride);
-  for (var step = 0u; step < steps; step = step + 1u) {
-    let i = gid.x + step * stride;
-    if (i >= params.count) { break; }
-    let value = read_u8(i);
-    local_min = min(local_min, value);
-    local_max = max(local_max, value);
-  }
-  sMin[lid.x] = local_min;
-  sMax[lid.x] = local_max;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid.x < s) {
-      sMin[lid.x] = min(sMin[lid.x], sMin[lid.x + s]);
-      sMax[lid.x] = max(sMax[lid.x], sMax[lid.x + s]);
-    }
-    workgroupBarrier();
-  }
-  if (lid.x == 0u) {
-    out[wid.x * 2u] = sMin[0];
-    out[wid.x * 2u + 1u] = sMax[0];
-  }
-}
-`;
-    this.rangeUint8Pipeline = computePipeline(this.device, code, "reduce");
+    this.rangeUint8Pipeline ??= this.buildRangePipeline(
+      "fn read_u8_byte(w: u32, idx: u32) -> f32 { return f32((w >> ((idx & 3u) * 8u)) & 255u); }\n",
+      "packed_data: array<u32>",
+      "    let value = read_u8_byte(packed_data[i >> 2u], i); local_min = min(local_min, value); local_max = max(local_max, value);",
+    );
   }
 
   /**

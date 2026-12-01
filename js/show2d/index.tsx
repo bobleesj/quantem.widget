@@ -40,8 +40,6 @@ import {
   extractFloat32,
   formatNumber,
   preserveRestoredWidgetModelsOnSave,
-  standaloneHtmlWithCurrentWidgetState,
-  standaloneWidgetStaticHtmlFromDocument,
 } from "../format";
 import { useHideStaticFallback } from "../staticFallback";
 import { findDataRange, applyLogScale, signedLog1p, sliderRange, computeStats, computeHistogramFromBytes } from "../display/stats";
@@ -80,7 +78,7 @@ import { KeyboardShortcuts } from "../shared/KeyboardShortcuts";
 import { useMobileViewport } from "../shared/useMobileViewport";
 import { usePageNavigation } from "../shared/pageNavigation";
 import { formatEstimatedHtmlSize, formatSavedBytes, isAbortLikeError } from "../shared/exportFormat";
-import { HTML_PICKER_TYPE, type PendingSave, type SaveFileHandle, type SavePickerWindow, pickSaveHandle, useSaveExportPayload } from "../shared/exportSave";
+import { downloadStandaloneHtml, type PendingSave, requestHtmlExport, type SaveFileHandle, type SavePickerWindow, useSaveExportPayload } from "../shared/exportSave";
 import { pointToSegmentDistance, panGestureStart, pinchGestureStart, touchDistance, touchMidpoint } from "../shared/geometry";
 import { shouldIgnoreWidgetShortcut } from "../shared/widgetShortcuts";
 import { type RichTitleSpan, renderRichTitle, richTitlePlainText } from "../shared/latexTitle";
@@ -1061,34 +1059,25 @@ function Show2D() {
   const standaloneHtmlLabel = offline ? "This page as HTML (uint8)" : "This page as HTML (exact float32)";
 
   const handleStandaloneHtmlDownload = () => {
-    setExportAnchor(null);
-    const filename = makeHtmlExportFilename(title, nImages, height, width, offline ? "uint8" : "full");
-    try {
-      const html = `<!doctype html>\n${standaloneHtmlWithCurrentWidgetState(
-        model,
-        standaloneWidgetStaticHtmlFromDocument(),
-        SHOW2D_STANDALONE_VIEW_STATE_KEYS,
-      )}`;
-      const blob = new Blob([html], { type: "text/html;charset=utf-8" });
-      downloadBlob(blob, filename);
-      setLocalExportStatus(`Saved ${filename} (${formatSavedBytes(blob.size)})`);
-    } catch (err) {
-      setLocalExportStatus(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    downloadStandaloneHtml({
+      model,
+      keys: SHOW2D_STANDALONE_VIEW_STATE_KEYS,
+      filename: makeHtmlExportFilename(title, nImages, height, width, offline ? "uint8" : "full"),
+      setStatus: setLocalExportStatus,
+      closeMenu: () => setExportAnchor(null),
+    });
   };
 
-  const handleHtmlExportSelect = async (encoding: "full" | "uint8") => {
-    setExportAnchor(null);
-    const filename = makeHtmlExportFilename(title, nImages, height, width, encoding);
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    setExportBusy(true);
-    setLocalExportStatus("Choose export location...");
-    const handle = await pickSaveHandle(filename, HTML_PICKER_TYPE, setExportBusy, setLocalExportStatus);
-    if (handle === undefined) return;
-    pendingHtmlExportRef.current = { id, filename, handle };
-    setLocalExportStatus(`Preparing ${filename}...`);
-    setExportRequest(JSON.stringify({ encoding, id, filename, download: true }));
-  };
+  const handleHtmlExportSelect = (encoding: "full" | "uint8") =>
+    requestHtmlExport({
+      filename: makeHtmlExportFilename(title, nImages, height, width, encoding),
+      pendingRef: pendingHtmlExportRef,
+      setExportRequest,
+      setBusy: setExportBusy,
+      setStatus: setLocalExportStatus,
+      payload: { encoding },
+      closeMenu: () => setExportAnchor(null),
+    });
 
   useSaveExportPayload(pendingHtmlExportRef, exportPayload, exportPayloadId, exportPayloadFilename, setExportRequest, setExportBusy, setLocalExportStatus);
 
@@ -8214,6 +8203,110 @@ function Show2D() {
     </Box>
   );
 
+  const htmlMenuItems = (
+    <>
+      {exportEnabled && <MenuItem onClick={() => handleHtmlExportSelect("full")} sx={{ fontSize: 12 }}>HTML exact float32 ({exactHtmlSize})</MenuItem>}
+      {exportEnabled && <MenuItem onClick={() => handleHtmlExportSelect("uint8")} sx={{ fontSize: 12 }}>HTML quantized uint8 ({quantizedHtmlSize})</MenuItem>}
+      {canDownloadCurrentHtml && <MenuItem onClick={handleStandaloneHtmlDownload} sx={{ fontSize: 12 }}>{standaloneHtmlLabel}</MenuItem>}
+    </>
+  );
+
+  const withHistFlip = (
+    histFlip: boolean,
+    rawHandlers: ReturnType<typeof histogramRangeHandlers>,
+  ) => (
+    histFlip
+      ? {
+          onRangeChange: (min: number, max: number) => {
+            const [sMin, sMax] = storedClipPercent(min, max, true);
+            rawHandlers.onRangeChange(sMin, sMax);
+          },
+          onRangePreview: (min: number, max: number) => {
+            const [sMin, sMax] = storedClipPercent(min, max, true);
+            rawHandlers.onRangePreview(sMin, sMax);
+          },
+          onRangeCommit: (min: number, max: number) => {
+            const [sMin, sMax] = storedClipPercent(min, max, true);
+            rawHandlers.onRangeCommit(sMin, sMax);
+          },
+        }
+      : rawHandlers
+  );
+
+  const renderMainCanvases = (i: number, single: boolean) => (
+    <>
+      <canvas
+        data-quantem-scientific-output={`show2d-image-${i}`}
+        data-show2d-main-canvas={i}
+        ref={(el) => { if (el && canvasRefs.current[i] !== el) { canvasRefs.current[i] = el; setCanvasReady(count => count + 1); } }}
+        width={canvasW} height={canvasH}
+        style={responsiveCanvasStyle}
+      />
+      <canvas
+        data-show2d-gpu-canvas={i}
+        ref={(el) => { gpuPanelCanvasRefs.current[i] = el; }}
+        width={canvasW} height={canvasH}
+        style={{ ...responsiveCanvasStyle, opacity: 0, pointerEvents: "none" }}
+        aria-hidden="true"
+      />
+      <canvas
+        ref={(el) => { overlayRefs.current[i] = el; }}
+        width={Math.round(canvasW * DPR)} height={Math.round(canvasH * DPR)}
+        style={responsiveOverlayStyle}
+      />
+      {single && (
+        <canvas
+          ref={lensCanvasRef}
+          width={Math.round(canvasW * DPR)} height={Math.round(canvasH * DPR)}
+          style={responsiveOverlayStyle}
+        />
+      )}
+      <Box
+        ref={(el: HTMLDivElement | null) => { cursorBoxRefs.current[i] = el; }}
+        style={{ display: "none" }}
+        sx={{ position: "absolute", top: single ? 3 : 28, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right", ...(single ? {} : { zIndex: 2 }) }}
+      >
+        <Typography ref={(el) => { cursorTextRefs.current[i] = el; }} sx={{ fontSize: 9, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }} />
+      </Box>
+      {renderInsetHoverReadout(i)}
+      {renderPanelAnnotations(i)}
+    </>
+  );
+
+  const renderFftZoomBadge = (zoomLabel: string, ariaLabel: string, attrVal: number | "single") => (
+    <Box
+      className="quantem-fft-zoom-label"
+      data-show2d-fft-zoom-indicator={attrVal}
+      data-fft-zoom={zoomLabel}
+      aria-label={ariaLabel}
+      sx={{
+        position: "absolute",
+        left: 12,
+        bottom: 7,
+        color: "white",
+        fontFamily: SYSTEM_FONT,
+        fontSize: 16,
+        fontWeight: 400,
+        fontVariantNumeric: "tabular-nums",
+        lineHeight: 1,
+        textShadow: "1px 1px 2px rgba(0,0,0,0.85)",
+        pointerEvents: "none",
+        userSelect: "none",
+        zIndex: 4,
+      }}
+    >
+      {zoomLabel}
+    </Box>
+  );
+
+  const renderFftLoading = (label: string, fontSize: number) => (
+    <Box sx={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", bgcolor: "rgba(0,0,0,0.6)", pointerEvents: "none" }}>
+      <Typography sx={{ fontSize, color: "#aaa", fontFamily: WIDGET_UI_FONT, "@keyframes pulse": { "0%,100%": { opacity: 0.4 }, "50%": { opacity: 1 } }, animation: "pulse 1.2s ease-in-out infinite" }}>
+        {label}
+      </Typography>
+    </Box>
+  );
+
   return (
     <Box
       className="show2d-root"
@@ -8390,9 +8483,7 @@ function Show2D() {
                   {exportBusy ? "Exporting" : "Export"}
                 </Button>
                 <Menu anchorEl={exportAnchor} open={Boolean(exportAnchor)} onClose={() => setExportAnchor(null)} anchorOrigin={{ vertical: "bottom", horizontal: "right" }} transformOrigin={{ vertical: "top", horizontal: "right" }} {...themedTopMenuProps}>
-                  {exportEnabled && <MenuItem onClick={() => handleHtmlExportSelect("full")} sx={{ fontSize: 12 }}>HTML exact float32 ({exactHtmlSize})</MenuItem>}
-                  {exportEnabled && <MenuItem onClick={() => handleHtmlExportSelect("uint8")} sx={{ fontSize: 12 }}>HTML quantized uint8 ({quantizedHtmlSize})</MenuItem>}
-                  {canDownloadCurrentHtml && <MenuItem onClick={handleStandaloneHtmlDownload} sx={{ fontSize: 12 }}>{standaloneHtmlLabel}</MenuItem>}
+                  {htmlMenuItems}
                 </Menu>
               </>
             )}
@@ -8994,9 +9085,7 @@ function Show2D() {
                 {svgExportAvailable && !svgPreview && <MenuItem onClick={() => handleSvgPreview(3)} sx={{ fontSize: 12 }}>Preview SVG</MenuItem>}
                 {svgPreview && <MenuItem onClick={() => { setExportAnchor(null); clearSvgPreview(); setLocalExportStatus("Exited SVG preview"); }} sx={{ fontSize: 12 }}>Exit SVG preview</MenuItem>}
                 {svgExportAvailable && <MenuItem onClick={() => handleSvgExport(3)} sx={{ fontSize: 12 }}>SVG</MenuItem>}
-                {exportEnabled && <MenuItem onClick={() => handleHtmlExportSelect("full")} sx={{ fontSize: 12 }}>HTML exact float32 ({exactHtmlSize})</MenuItem>}
-                {exportEnabled && <MenuItem onClick={() => handleHtmlExportSelect("uint8")} sx={{ fontSize: 12 }}>HTML quantized uint8 ({quantizedHtmlSize})</MenuItem>}
-                {canDownloadCurrentHtml && <MenuItem onClick={handleStandaloneHtmlDownload} sx={{ fontSize: 12 }}>{standaloneHtmlLabel}</MenuItem>}
+                {htmlMenuItems}
               </Menu>
               {(localExportStatus || exportStatus) && (
                 <Typography
@@ -9195,34 +9284,7 @@ function Show2D() {
                         }}
                       />
                     ))}
-                    <canvas
-                      data-quantem-scientific-output={`show2d-image-${i}`}
-                      data-show2d-main-canvas={i}
-                      ref={(el) => { if (el && canvasRefs.current[i] !== el) { canvasRefs.current[i] = el; setCanvasReady(count => count + 1); } }}
-                      width={canvasW} height={canvasH}
-                      style={responsiveCanvasStyle}
-                    />
-                    <canvas
-                      data-show2d-gpu-canvas={i}
-                      ref={(el) => { gpuPanelCanvasRefs.current[i] = el; }}
-                      width={canvasW} height={canvasH}
-                      style={{ ...responsiveCanvasStyle, opacity: 0, pointerEvents: "none" }}
-                      aria-hidden="true"
-                    />
-                    <canvas
-                      ref={(el) => { overlayRefs.current[i] = el; }}
-                      width={Math.round(canvasW * DPR)} height={Math.round(canvasH * DPR)}
-                      style={responsiveOverlayStyle}
-                    />
-                    <Box
-                      ref={(el: HTMLDivElement | null) => { cursorBoxRefs.current[i] = el; }}
-                      style={{ display: "none" }}
-                      sx={{ position: "absolute", top: 28, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right", zIndex: 2 }}
-                    >
-                      <Typography ref={(el) => { cursorTextRefs.current[i] = el; }} sx={{ fontSize: 9, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }} />
-                    </Box>
-                    {renderInsetHoverReadout(i)}
-                    {renderPanelAnnotations(i)}
+                    {renderMainCanvases(i, false)}
                     {showPanelTitles !== false && (
                       <Box
                         data-show2d-panel-title={i}
@@ -9386,29 +9448,11 @@ function Show2D() {
                         style={responsiveCanvasStyle}
                       />
                       {frequencyRingOverlayForPanel(i)}
-                      <Box
-                        className="quantem-fft-zoom-label"
-                        data-show2d-fft-zoom-indicator={i}
-                        data-fft-zoom={formatZoomLabel(getGalleryFftState(i).zoom)}
-                        aria-label={`FFT zoom for ${panelLabel(i)}: ${formatZoomLabel(getGalleryFftState(i).zoom)}`}
-                        sx={{
-                          position: "absolute",
-                          left: 12,
-                          bottom: 7,
-                          color: "white",
-                          fontFamily: SYSTEM_FONT,
-                          fontSize: 16,
-                          fontWeight: 400,
-                          fontVariantNumeric: "tabular-nums",
-                          lineHeight: 1,
-                          textShadow: "1px 1px 2px rgba(0,0,0,0.85)",
-                          pointerEvents: "none",
-                          userSelect: "none",
-                          zIndex: 4,
-                        }}
-                      >
-                        {formatZoomLabel(getGalleryFftState(i).zoom)}
-                      </Box>
+                      {renderFftZoomBadge(
+                        formatZoomLabel(getGalleryFftState(i).zoom),
+                        `FFT zoom for ${panelLabel(i)}: ${formatZoomLabel(getGalleryFftState(i).zoom)}`,
+                        i,
+                      )}
                       {(showPanelTitles !== false || (fftMetricsEnabled && galleryFftQuality[i]) || galleryFftBinning > 1) && (
                         <Box
                           className="quantem-fft-panel-label-stack"
@@ -9478,11 +9522,7 @@ function Show2D() {
                           )}
                         </Box>
                       )}
-                      {fftComputing && !fftOffscreensRef.current[i] && (
-                        <Box sx={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", bgcolor: "rgba(0,0,0,0.6)", pointerEvents: "none" }}>
-                          <Typography sx={{ fontSize: 10, color: "#aaa", fontFamily: WIDGET_UI_FONT, "@keyframes pulse": { "0%,100%": { opacity: 0.4 }, "50%": { opacity: 1 } }, animation: "pulse 1.2s ease-in-out infinite" }}>FFT…</Typography>
-                        </Box>
-                      )}
+                      {fftComputing && !fftOffscreensRef.current[i] && renderFftLoading("FFT…", 10)}
                       {showResizeControls && (
                         <Box
                           onPointerDown={(e: React.PointerEvent) => {
@@ -9562,39 +9602,7 @@ function Show2D() {
               onTouchEnd={(e) => handleTouchEnd(e, 0)}
               onTouchCancel={(e) => handleTouchEnd(e, 0)}
             >
-            <canvas
-              data-quantem-scientific-output="show2d-image-0"
-              data-show2d-main-canvas={0}
-              ref={(el) => { if (el && canvasRefs.current[0] !== el) { canvasRefs.current[0] = el; setCanvasReady(count => count + 1); } }}
-                width={canvasW} height={canvasH}
-                style={responsiveCanvasStyle}
-              />
-              <canvas
-                data-show2d-gpu-canvas={0}
-                ref={(el) => { gpuPanelCanvasRefs.current[0] = el; }}
-                width={canvasW} height={canvasH}
-                style={{ ...responsiveCanvasStyle, opacity: 0, pointerEvents: "none" }}
-                aria-hidden="true"
-              />
-              <canvas
-                ref={(el) => { overlayRefs.current[0] = el; }}
-                width={Math.round(canvasW * DPR)} height={Math.round(canvasH * DPR)}
-                style={responsiveOverlayStyle}
-              />
-              <canvas
-                ref={lensCanvasRef}
-                width={Math.round(canvasW * DPR)} height={Math.round(canvasH * DPR)}
-                style={responsiveOverlayStyle}
-              />
-              <Box
-                ref={(el: HTMLDivElement | null) => { cursorBoxRefs.current[0] = el; }}
-                style={{ display: "none" }}
-                sx={{ position: "absolute", top: 3, right: 3, bgcolor: "rgba(0,0,0,0.35)", px: 0.5, py: 0.15, pointerEvents: "none", minWidth: 100, textAlign: "right" }}
-              >
-                <Typography ref={(el) => { cursorTextRefs.current[0] = el; }} sx={{ fontSize: 9, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: "rgba(255,255,255,0.7)", whiteSpace: "nowrap", lineHeight: 1.2 }} />
-              </Box>
-              {renderInsetHoverReadout(0)}
-              {renderPanelAnnotations(0)}
+              {renderMainCanvases(0, true)}
               {renderPanelFrameControls(0)}
               {showResizeControls && (
                 <Box onPointerDown={handleCanvasResizeStart} title="Resize image" sx={resizeGripSx} />
@@ -9854,23 +9862,7 @@ function Show2D() {
                             contrast.vmaxPct,
                             histFlip,
                           );
-                          const rawHandlers = histogramRangeHandlers(i);
-                          const histHandlers = histFlip
-                            ? {
-                                onRangeChange: (min: number, max: number) => {
-                                  const [sMin, sMax] = storedClipPercent(min, max, true);
-                                  rawHandlers.onRangeChange(sMin, sMax);
-                                },
-                                onRangePreview: (min: number, max: number) => {
-                                  const [sMin, sMax] = storedClipPercent(min, max, true);
-                                  rawHandlers.onRangePreview(sMin, sMax);
-                                },
-                                onRangeCommit: (min: number, max: number) => {
-                                  const [sMin, sMax] = storedClipPercent(min, max, true);
-                                  rawHandlers.onRangeCommit(sMin, sMax);
-                                },
-                              }
-                            : rawHandlers;
+                          const histHandlers = withHistFlip(histFlip, histogramRangeHandlers(i));
                           return (
                             /* RGB panels bypass the contrast pipeline: grey out their histogram */
                             <Box key={i} sx={isRgbPanel(i) ? { opacity: 0.35, pointerEvents: "none" } : undefined}
@@ -9890,23 +9882,7 @@ function Show2D() {
                       const rawHistMax = traitVmin != null && traitVmax != null ? displayValue(traitVmax, logScale) : imageDataRange.max;
                       const shownBins = shownHistogramBins(imageHistogramBins, histFlip);
                       const histWin = shownHistogramWindow(rawHistMin, rawHistMax, imageVminPct, imageVmaxPct, histFlip);
-                      const rawHandlers = histogramRangeHandlers(activeContrastIdx);
-                      const histHandlers = histFlip
-                        ? {
-                            onRangeChange: (min: number, max: number) => {
-                              const [sMin, sMax] = storedClipPercent(min, max, true);
-                              rawHandlers.onRangeChange(sMin, sMax);
-                            },
-                            onRangePreview: (min: number, max: number) => {
-                              const [sMin, sMax] = storedClipPercent(min, max, true);
-                              rawHandlers.onRangePreview(sMin, sMax);
-                            },
-                            onRangeCommit: (min: number, max: number) => {
-                              const [sMin, sMax] = storedClipPercent(min, max, true);
-                              rawHandlers.onRangeCommit(sMin, sMax);
-                            },
-                          }
-                        : rawHandlers;
+                      const histHandlers = withHistFlip(histFlip, histogramRangeHandlers(activeContrastIdx));
                       return (
                         <Histogram bins={shownBins} vminPct={histWin.vminPct} vmaxPct={histWin.vmaxPct} {...histHandlers} width={110} height={58} theme={themeInfo.theme === "dark" ? "dark" : "light"} dataMin={histWin.dataMin} dataMax={histWin.dataMax} />
                       );
@@ -10166,29 +10142,7 @@ function Show2D() {
               />
               <canvas ref={fftOverlayRef} width={Math.round(canvasW * DPR)} height={Math.round(canvasH * DPR)} style={responsiveOverlayStyle} />
               {frequencyRingOverlayForPanel(0)}
-              <Box
-                className="quantem-fft-zoom-label"
-                data-show2d-fft-zoom-indicator="single"
-                data-fft-zoom={formatZoomLabel(fftZoom)}
-                aria-label={`FFT zoom: ${formatZoomLabel(fftZoom)}`}
-                sx={{
-                  position: "absolute",
-                  left: 12,
-                  bottom: 7,
-                  color: "white",
-                  fontFamily: SYSTEM_FONT,
-                  fontSize: 16,
-                  fontWeight: 400,
-                  fontVariantNumeric: "tabular-nums",
-                  lineHeight: 1,
-                  textShadow: "1px 1px 2px rgba(0,0,0,0.85)",
-                  pointerEvents: "none",
-                  userSelect: "none",
-                  zIndex: 4,
-                }}
-              >
-                {formatZoomLabel(fftZoom)}
-              </Box>
+              {renderFftZoomBadge(formatZoomLabel(fftZoom), `FFT zoom: ${formatZoomLabel(fftZoom)}`, "single")}
               {fftMetricsEnabled && fftQuality && (
                 <Box
                   className="quantem-fft-quality-label"
@@ -10220,13 +10174,7 @@ function Show2D() {
                   {formatFftQualityLabel(fftQuality)}
                 </Box>
               )}
-              {fftComputing && !fftOffscreenRef.current && !fftGpuActive && (
-                <Box sx={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", bgcolor: "rgba(0,0,0,0.6)", pointerEvents: "none" }}>
-                  <Typography sx={{ fontSize: 11, color: "#aaa", fontFamily: WIDGET_UI_FONT, "@keyframes pulse": { "0%,100%": { opacity: 0.4 }, "50%": { opacity: 1 } }, animation: "pulse 1.2s ease-in-out infinite" }}>
-                    {fftProgress || "Computing FFT…"}
-                  </Typography>
-                </Box>
-              )}
+              {fftComputing && !fftOffscreenRef.current && !fftGpuActive && renderFftLoading(fftProgress || "Computing FFT…", 11)}
               {showResizeControls && (
                 <Box onPointerDown={handleCanvasResizeStart} title="Resize image" sx={resizeGripSx} />
               )}
