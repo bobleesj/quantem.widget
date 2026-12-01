@@ -65,6 +65,7 @@ const {
 } = await import("../show3dslices/webgpu-volume");
 const { detectAtoms3D, estimateAutoVacuumFloor } = await import("./atomDetect");
 const { computeVolumeDiff, getDiffColormapLut } = await import("./diff");
+const { ANIMATION_PRESETS, evaluateAnimationPreset } = await import("./animations");
 const { default: show3dvolume } = await import("./index");
 
 function makeAtomicLatticeVolume(
@@ -158,6 +159,7 @@ class MockModel {
       view_state: {},
       turntable: false,
       turntable_speed: 1.0,
+      animation_preset: "orbit",
       markers: [],
       show_markers: false,
       marker_size: 4.5,
@@ -690,4 +692,63 @@ it("emits download:true in export_request and rotates orbit in rolled screen coo
   const after = (model.get("view_state") as { camera: { yaw: number; pitch: number } }).camera;
   expect(Math.abs(after.yaw - before.yaw)).toBeLessThan(1e-4);
   expect(Math.abs(after.pitch - before.pitch)).toBeGreaterThan(0.1);
+});
+
+it("evaluates all 6 seamless preset choreographies and auto-plays when selecting an animation preset", async () => {
+  expect(ANIMATION_PRESETS.length).toBe(6);
+  const base = {
+    camera: { ...DEFAULT_CAMERA, yaw: 0.55, pitch: 0.48, distance: 1.5 },
+    clipMin: [0, 0, 0] as const,
+    clipMax: [1, 1, 1] as const,
+    isoLevel: 0.35,
+    thresholdFloor: 0.12,
+  };
+
+  for (const meta of ANIMATION_PRESETS) {
+    const f0 = evaluateAnimationPreset(meta.value, 0, base);
+    const fQtr = evaluateAnimationPreset(meta.value, 0.25, base);
+    const fMid = evaluateAnimationPreset(meta.value, 0.5, base);
+    const f1 = evaluateAnimationPreset(meta.value, 1, base);
+    expect(f1.clipMin).toEqual(f0.clipMin);
+    expect(f1.clipMax).toEqual(f0.clipMax);
+    expect(f1.isoLevel).toBeCloseTo(f0.isoLevel, 5);
+    expect(f1.camera.distance).toBeCloseTo(f0.camera.distance, 5);
+    const motionDelta =
+      Math.abs(fQtr.camera.yaw - f0.camera.yaw) +
+      Math.abs(fMid.camera.yaw - f0.camera.yaw) +
+      Math.abs(fMid.clipMax[0] - f0.clipMax[0]) +
+      Math.abs(fMid.isoLevel - f0.isoLevel);
+    expect(motionDelta).toBeGreaterThan(0.05);
+  }
+
+  // Specific preset signatures
+  expect(evaluateAnimationPreset("slice_sweep", 0.48, base).clipMax[0]).toBeLessThan(0.25);
+  const cut = evaluateAnimationPreset("cutaway", 0.55, base);
+  expect(cut.clipMax[0]).toBeLessThan(0.6);
+  expect(cut.clipMin[1]).toBeGreaterThan(0.3);
+  expect(evaluateAnimationPreset("iso_sculpt", 0.5, base).isoLevel).toBeGreaterThan(0.6);
+  expect(Math.abs(evaluateAnimationPreset("rock", 0.25, base).camera.yaw - base.camera.yaw)).toBeCloseTo(0.52, 4);
+
+  // Selecting "Z-Slice Sweep" in UI updates animation_preset and starts playback
+  const model = new MockModel();
+  act(() => {
+    cleanup = show3dvolume.render({ model, el: container } as never) as (() => void) | undefined;
+  });
+  await flushMicrotasks();
+
+  const animCombo = container.querySelector('[aria-label="Animation preset"]') as HTMLElement;
+  expect(animCombo).toBeTruthy();
+  await act(async () => {
+    animCombo.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  });
+  const sweepOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+    (el) => el.textContent?.includes("Z-Slice Sweep"),
+  ) as HTMLElement | undefined;
+  expect(sweepOpt).toBeTruthy();
+  await act(async () => {
+    sweepOpt!.click();
+  });
+  await flushMicrotasks();
+  expect(model.get("animation_preset")).toBe("slice_sweep");
+  expect(model.get("turntable")).toBe(true);
 });

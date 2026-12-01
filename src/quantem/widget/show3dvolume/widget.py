@@ -37,6 +37,7 @@ from quantem.widget.utils.ui import PANEL_WIDTHS, resolve_panel_width, validate_
 
 _RENDER_MODES = frozenset({"alpha", "mip", "isosurface"})
 _VIEWS = frozenset({"tilted", "top", "side"})
+_ANIMATION_PRESETS = frozenset({"orbit", "rock", "slice_sweep", "cutaway", "iso_sculpt", "showcase"})
 _DIFF_MODES = frozenset({"signed", "abs"})
 _DIFF_ALIGNS = frozenset({"raw", "zero-mean", "gain-offset"})
 _DIFF_CMAPS = VALID_CMAPS | {"icefire"}
@@ -365,6 +366,7 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     view_state = traitlets.Dict(default_value={}).tag(sync=True)
     turntable = traitlets.Bool(False).tag(sync=True)
     turntable_speed = traitlets.Float(1.0).tag(sync=True)
+    animation_preset = traitlets.Unicode("orbit").tag(sync=True)
 
     markers = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
     show_markers = traitlets.Bool(False).tag(sync=True)
@@ -386,9 +388,9 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         "iso_level", "orthographic", "show_colorbar", "show_axes", "show_clip_box",
         "show_scale_bar", "show_controls", "controls_collapsed", "clip_z", "clip_row",
         "clip_col", "voxel_size_A", "slice_stretch", "view", "size", "panel_width_px",
-        "view_state", "turntable", "turntable_speed", "markers", "show_markers",
-        "marker_size", "dim_labels", "show_diff", "diff_mode", "diff_align", "diff_cmap",
-        "diff_panels", "diff_floor", "diff_iso_level",
+        "view_state", "turntable", "turntable_speed", "animation_preset", "markers",
+        "show_markers", "marker_size", "dim_labels", "show_diff", "diff_mode",
+        "diff_align", "diff_cmap", "diff_panels", "diff_floor", "diff_iso_level",
     )
 
     @traitlets.validate("cmap")
@@ -410,6 +412,15 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         value = str(proposal["value"] or "tilted").strip().lower()
         if value not in _VIEWS:
             raise traitlets.TraitError(f"view must be one of {sorted(_VIEWS)}, got {proposal['value']!r}")
+        return value
+
+    @traitlets.validate("animation_preset")
+    def _validate_animation_preset(self, proposal: dict) -> str:
+        value = str(proposal["value"] or "orbit").strip().lower()
+        if value not in _ANIMATION_PRESETS:
+            raise traitlets.TraitError(
+                f"animation_preset must be one of {sorted(_ANIMATION_PRESETS)}, got {proposal['value']!r}"
+            )
         return value
 
     @traitlets.validate("slice_stretch")

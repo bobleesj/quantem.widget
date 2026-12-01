@@ -82,6 +82,14 @@ import {
   type VolumeDiffClipBounds,
   type VolumeDiffMode,
 } from "./diff";
+import {
+  ANIMATION_PRESETS,
+  type AnimationBaseState,
+  type AnimationFrameState,
+  type AnimationPreset,
+  evaluateAnimationPreset,
+  getAnimationPresetMeta,
+} from "./animations";
 
 const VOLUME_VIEW_PRESETS = [
   { value: "tilted" as const, label: "Tilt", description: "tilted view, slab tipped toward you" },
@@ -179,7 +187,7 @@ const SHOW3DVOLUME_STANDALONE_KEYS = [
   "iso_level", "orthographic", "show_colorbar", "show_axes", "show_clip_box",
   "show_scale_bar", "show_controls", "controls_collapsed", "clip_z", "clip_row",
   "clip_col", "voxel_size_A", "slice_stretch", "view", "size", "panel_width_px",
-  "view_state", "turntable", "turntable_speed", "markers", "show_markers",
+  "view_state", "turntable", "turntable_speed", "animation_preset", "markers", "show_markers",
   "marker_size", "dim_labels", "show_diff", "diff_mode", "diff_align", "diff_cmap",
   "diff_panels", "diff_floor", "diff_iso_level",
 ] as const;
@@ -421,6 +429,8 @@ function Show3DVolume() {
   const [viewState, setViewState] = useModelState<Record<string, unknown>>("view_state");
   const [turntable, setTurntable] = useModelState<boolean>("turntable");
   const [turntableSpeed, setTurntableSpeed] = useModelState<number>("turntable_speed");
+  const [animationPreset, setAnimationPreset] = useModelState<AnimationPreset>("animation_preset");
+  const resolvedAnimPreset: AnimationPreset = getAnimationPresetMeta(animationPreset || "orbit").value;
 
   // 3D markers traits
   const [markers, setMarkers] = useModelState<VolumeMarker[]>("markers");
@@ -1212,19 +1222,49 @@ function Show3DVolume() {
     return () => { observers.forEach((obs) => obs.disconnect()); };
   }, [visiblePanelIndices.join(","), diffActive]);
 
-  // Turntable 60 fps animation loop (commits fresh viewStateRef on pause/unmount)
+  const animPhaseRef = React.useRef<number>(0);
+  const animBaseRef = React.useRef<AnimationBaseState | null>(null);
+
+  // 60 fps preset choreography loop (live WebGPU camera, clip planes & contour sculpting)
   React.useEffect(() => {
     if (!turntable) return;
+    if (!animBaseRef.current) {
+      animBaseRef.current = {
+        camera: { ...cameraRef.current },
+        clipMin: [liveParamsRef.current.clipMin[0], liveParamsRef.current.clipMin[1], liveParamsRef.current.clipMin[2]],
+        clipMax: [liveParamsRef.current.clipMax[0], liveParamsRef.current.clipMax[1], liveParamsRef.current.clipMax[2]],
+        isoLevel: liveParamsRef.current.isoLevel,
+        thresholdFloor: liveParamsRef.current.thresholdFloor,
+      };
+    } else {
+      // Restore base clip & transfer state when switching preset cleanly
+      const b = animBaseRef.current;
+      cameraRef.current = { ...b.camera };
+      liveParamsRef.current.clipMin = [b.clipMin[0], b.clipMin[1], b.clipMin[2]];
+      liveParamsRef.current.clipMax = [b.clipMax[0], b.clipMax[1], b.clipMax[2]];
+      liveParamsRef.current.isoLevel = b.isoLevel;
+      liveParamsRef.current.thresholdFloor = b.thresholdFloor;
+      setLiveClipZ([b.clipMin[0], b.clipMax[0]]);
+      setLiveClipRow([b.clipMin[1], b.clipMax[1]]);
+      setLiveClipCol([b.clipMin[2], b.clipMax[2]]);
+    }
+    const base = animBaseRef.current;
+    const presetMeta = getAnimationPresetMeta(resolvedAnimPreset);
+    animPhaseRef.current = 0;
+
     let rafId = 0;
     let lastTime = performance.now();
     const dir = turntableReverse ? -1 : 1;
     const tick = (now: number) => {
       const dt = Math.min(0.1, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
-      cameraRef.current = {
-        ...cameraRef.current,
-        yaw: cameraRef.current.yaw + dir * dt * 0.65 * (turntableSpeed || 1),
-      };
+      animPhaseRef.current = ((animPhaseRef.current + (dir * dt * (turntableSpeed || 1)) / presetMeta.cycleSec) % 1 + 1) % 1;
+      const frame = evaluateAnimationPreset(resolvedAnimPreset, animPhaseRef.current, base);
+      cameraRef.current = frame.camera;
+      liveParamsRef.current.clipMin = frame.clipMin;
+      liveParamsRef.current.clipMax = frame.clipMax;
+      liveParamsRef.current.isoLevel = frame.isoLevel;
+      liveParamsRef.current.thresholdFloor = frame.thresholdFloor;
       renderAllPanelsRef.current(false);
       rafId = window.requestAnimationFrame(tick);
     };
@@ -1232,9 +1272,12 @@ function Show3DVolume() {
     return () => {
       window.cancelAnimationFrame(rafId);
       setCameraChanged(true);
+      setLiveClipZ([liveParamsRef.current.clipMin[0], liveParamsRef.current.clipMax[0]]);
+      setLiveClipRow([liveParamsRef.current.clipMin[1], liveParamsRef.current.clipMax[1]]);
+      setLiveClipCol([liveParamsRef.current.clipMin[2], liveParamsRef.current.clipMax[2]]);
       setViewState({ ...(viewStateRef.current || {}), camera: { ...cameraRef.current } });
     };
-  }, [turntable, turntableSpeed, turntableReverse, setViewState]);
+  }, [turntable, turntableSpeed, turntableReverse, resolvedAnimPreset, setViewState]);
 
   const handleVolumeResizeStart = React.useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -1537,10 +1580,26 @@ function Show3DVolume() {
     };
   }, [visiblePanelIndices.join(","), diffActive, gpuReadyCount, turntable, setTurntable, scheduleRender, scheduleDebouncedCameraCommit]);
 
+  const handleSelectAnimationPreset = React.useCallback((nextPreset: AnimationPreset) => {
+    setAnimationPreset(nextPreset);
+    setTurntable(true);
+  }, [setAnimationPreset, setTurntable]);
+
   const applyViewPreset = React.useCallback((preset: VolumeView) => {
     setTurntable(false);
     setView(preset);
     setCameraChanged(false);
+    if (animBaseRef.current) {
+      const b = animBaseRef.current;
+      liveParamsRef.current.clipMin = [b.clipMin[0], b.clipMin[1], b.clipMin[2]];
+      liveParamsRef.current.clipMax = [b.clipMax[0], b.clipMax[1], b.clipMax[2]];
+      liveParamsRef.current.isoLevel = b.isoLevel;
+      liveParamsRef.current.thresholdFloor = b.thresholdFloor;
+      setLiveClipZ([b.clipMin[0], b.clipMax[0]]);
+      setLiveClipRow([b.clipMin[1], b.clipMax[1]]);
+      setLiveClipCol([b.clipMin[2], b.clipMax[2]]);
+      animBaseRef.current = null;
+    }
     const aspectRatio = computePhysicalAspect(numCols, numRows, numSlices, voxelSizeA, liveParamsRef.current.sliceStretch);
     cameraRef.current = viewCamera(preset, aspectRatio, orthographic ?? true);
     scheduleRender(false);
@@ -1552,6 +1611,7 @@ function Show3DVolume() {
   }, [applyViewPreset, view]);
 
   const handleResetClip = React.useCallback(() => {
+    animBaseRef.current = null;
     const full: [number, number] = [0, 1];
     liveParamsRef.current.clipMin = [0, 0, 0];
     liveParamsRef.current.clipMax = [1, 1, 1];
@@ -1659,13 +1719,18 @@ function Show3DVolume() {
     setDetectStatus(`Exported ${list.length} sites`);
   }, [markers, title]);
 
-  // Helper to capture one full multi-panel composite at a given camera state
+  // Helper to capture one full multi-panel composite at a given camera state & optional animation frame overrides
   const captureCompositeAtCamera = React.useCallback(async (
     cam: CameraState,
     widthPx?: number,
     heightPx?: number,
+    frameOverride?: Partial<Pick<AnimationFrameState, "clipMin" | "clipMax" | "isoLevel" | "thresholdFloor">>,
   ): Promise<HTMLCanvasElement | null> => {
     const live = liveParamsRef.current;
+    const effClipMin = frameOverride?.clipMin ?? live.clipMin;
+    const effClipMax = frameOverride?.clipMax ?? live.clipMax;
+    const effIso = frameOverride?.isoLevel ?? live.isoLevel;
+    const effFloor = frameOverride?.thresholdFloor ?? live.thresholdFloor;
     const aspectRatio = computePhysicalAspect(numCols, numRows, numSlices, voxelSizeA, live.sliceStretch);
     const captures: CompositePanelCapture[] = [];
     for (const pIdx of visiblePanelIndices) {
@@ -1688,11 +1753,11 @@ function Show3DVolume() {
         vmin: nVmin,
         vmax: nVmax,
         renderMode,
-        thresholdFloor: live.thresholdFloor,
+        thresholdFloor: effFloor,
         gamma: live.gamma,
-        isoLevel: live.isoLevel,
-        clipMin: live.clipMin,
-        clipMax: live.clipMax,
+        isoLevel: effIso,
+        clipMin: effClipMin,
+        clipMax: effClipMax,
       };
       const rgba = await renderer.captureRgba(
         params,
@@ -1715,8 +1780,8 @@ function Show3DVolume() {
         aspectRatio,
         camera: cam,
         orthographic,
-        clipMin: live.clipMin,
-        clipMax: live.clipMax,
+        clipMin: effClipMin,
+        clipMax: effClipMax,
         showClipBox,
         showAxes,
         showScaleBar,
@@ -1769,8 +1834,8 @@ function Show3DVolume() {
         thresholdFloor: live.diffFloor,
         gamma: live.gamma,
         isoLevel: live.diffIsoLevel,
-        clipMin: live.clipMin,
-        clipMax: live.clipMax,
+        clipMin: effClipMin,
+        clipMax: effClipMax,
         signedDiff: isSigned,
       };
       const diffRgba = await diffRendererRef.current.captureRgba(
@@ -1793,8 +1858,8 @@ function Show3DVolume() {
             aspectRatio,
             camera: cam,
             orthographic,
-            clipMin: live.clipMin,
-            clipMax: live.clipMax,
+            clipMin: effClipMin,
+            clipMax: effClipMax,
             showClipBox,
             showAxes,
             showScaleBar,
@@ -1857,7 +1922,13 @@ function Show3DVolume() {
     setExportMenuAnchor(null);
     setExportBusy(true);
     const nFrames = 36;
-    const baseCam = { ...cameraRef.current };
+    const baseState: AnimationBaseState = animBaseRef.current ?? {
+      camera: { ...cameraRef.current },
+      clipMin: [liveParamsRef.current.clipMin[0], liveParamsRef.current.clipMin[1], liveParamsRef.current.clipMin[2]],
+      clipMax: [liveParamsRef.current.clipMax[0], liveParamsRef.current.clipMax[1], liveParamsRef.current.clipMax[2]],
+      isoLevel: liveParamsRef.current.isoLevel,
+      thresholdFloor: liveParamsRef.current.thresholdFloor,
+    };
     try {
       const frames: Uint8Array[] = [];
       let gifW = 0;
@@ -1865,8 +1936,13 @@ function Show3DVolume() {
       const targetSize = visiblePanelIndices.length + (diffActive ? 1 : 0) > 1 ? 340 : 420;
       for (let i = 0; i < nFrames; i++) {
         setLocalExportStatus(`Encoding GIF ${i + 1}/${nFrames}...`);
-        const cam = { ...baseCam, yaw: baseCam.yaw + (i / nFrames) * Math.PI * 2 };
-        const composite = await captureCompositeAtCamera(cam, targetSize, targetSize);
+        const frame = evaluateAnimationPreset(resolvedAnimPreset, i / nFrames, baseState);
+        const composite = await captureCompositeAtCamera(frame.camera, targetSize, targetSize, {
+          clipMin: frame.clipMin,
+          clipMax: frame.clipMax,
+          isoLevel: frame.isoLevel,
+          thresholdFloor: frame.thresholdFloor,
+        });
         if (!composite) break;
         gifW = composite.width;
         gifH = composite.height;
@@ -1883,14 +1959,14 @@ function Show3DVolume() {
       const gifBytes = encodeIndexedGif(gifW, gifH, frames, 6);
       const blob = new Blob([gifBytes as BlobPart], { type: "image/gif" });
       const slug = exportTitleSlug(title, "show3dvolume");
-      downloadBlob(blob, `${slug}_orbit.gif`);
+      downloadBlob(blob, `${slug}_${resolvedAnimPreset}.gif`);
       setLocalExportStatus(`Saved GIF (${formatSavedBytes(blob.size)})`);
     } catch (err) {
       setLocalExportStatus(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setExportBusy(false);
     }
-  }, [visiblePanelIndices.length, diffActive, captureCompositeAtCamera, title]);
+  }, [visiblePanelIndices.length, diffActive, captureCompositeAtCamera, title, resolvedAnimPreset]);
 
   const handleExportVideo = React.useCallback(async () => {
     setExportMenuAnchor(null);
@@ -1901,11 +1977,23 @@ function Show3DVolume() {
     }
     setExportBusy(true);
     const nFrames = 60;
-    const baseCam = { ...cameraRef.current };
+    const baseState: AnimationBaseState = animBaseRef.current ?? {
+      camera: { ...cameraRef.current },
+      clipMin: [liveParamsRef.current.clipMin[0], liveParamsRef.current.clipMin[1], liveParamsRef.current.clipMin[2]],
+      clipMax: [liveParamsRef.current.clipMax[0], liveParamsRef.current.clipMax[1], liveParamsRef.current.clipMax[2]],
+      isoLevel: liveParamsRef.current.isoLevel,
+      thresholdFloor: liveParamsRef.current.thresholdFloor,
+    };
     try {
       const targetSize = visiblePanelIndices.length + (diffActive ? 1 : 0) > 1 ? 420 : 512;
       const streamCanvas = document.createElement("canvas");
-      const first = await captureCompositeAtCamera(baseCam, targetSize, targetSize);
+      const frame0 = evaluateAnimationPreset(resolvedAnimPreset, 0, baseState);
+      const first = await captureCompositeAtCamera(frame0.camera, targetSize, targetSize, {
+        clipMin: frame0.clipMin,
+        clipMax: frame0.clipMax,
+        isoLevel: frame0.isoLevel,
+        thresholdFloor: frame0.thresholdFloor,
+      });
       if (!first) {
         setLocalExportStatus("Export failed: WebGPU unavailable");
         setExportBusy(false);
@@ -1928,8 +2016,13 @@ function Show3DVolume() {
 
       for (let i = 0; i < nFrames; i++) {
         setLocalExportStatus(`Recording video ${i + 1}/${nFrames}...`);
-        const cam = { ...baseCam, yaw: baseCam.yaw + (i / nFrames) * Math.PI * 2 };
-        const frameCanvas = i === 0 ? first : await captureCompositeAtCamera(cam, targetSize, targetSize);
+        const frame = evaluateAnimationPreset(resolvedAnimPreset, i / nFrames, baseState);
+        const frameCanvas = i === 0 ? first : await captureCompositeAtCamera(frame.camera, targetSize, targetSize, {
+          clipMin: frame.clipMin,
+          clipMax: frame.clipMax,
+          isoLevel: frame.isoLevel,
+          thresholdFloor: frame.thresholdFloor,
+        });
         if (frameCanvas) {
           sCtx.clearRect(0, 0, streamCanvas.width, streamCanvas.height);
           sCtx.drawImage(frameCanvas, 0, 0);
@@ -1941,14 +2034,14 @@ function Show3DVolume() {
       const ext = mime.includes("mp4") ? "mp4" : "webm";
       const blob = new Blob(chunks, { type: mime });
       const slug = exportTitleSlug(title, "show3dvolume");
-      downloadBlob(blob, `${slug}_orbit.${ext}`);
+      downloadBlob(blob, `${slug}_${resolvedAnimPreset}.${ext}`);
       setLocalExportStatus(`Saved ${ext.toUpperCase()} (${formatSavedBytes(blob.size)})`);
     } catch (err) {
       setLocalExportStatus(`Video failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setExportBusy(false);
     }
-  }, [visiblePanelIndices.length, diffActive, captureCompositeAtCamera, title]);
+  }, [visiblePanelIndices.length, diffActive, captureCompositeAtCamera, title, resolvedAnimPreset]);
 
   const handleExportHtml = React.useCallback(async (encoding: "full" | "uint8") => {
     setExportMenuAnchor(null);
@@ -2252,8 +2345,12 @@ function Show3DVolume() {
             {...themedMenuProps}
           >
             <MenuItem onClick={handleExportPng} disabled={!webgpuSupported}>Snapshot PNG</MenuItem>
-            <MenuItem onClick={handleExportGif} disabled={!webgpuSupported}>Turntable GIF (360°)</MenuItem>
-            <MenuItem onClick={handleExportVideo} disabled={!webgpuSupported}>Turntable Video (MP4/WebM)</MenuItem>
+            <MenuItem onClick={handleExportGif} disabled={!webgpuSupported} title={`Export active ${getAnimationPresetMeta(resolvedAnimPreset).label} preset as GIF`}>
+              Animation GIF ({getAnimationPresetMeta(resolvedAnimPreset).label})
+            </MenuItem>
+            <MenuItem onClick={handleExportVideo} disabled={!webgpuSupported} title={`Export active ${getAnimationPresetMeta(resolvedAnimPreset).label} preset as Video`}>
+              Animation Video (MP4/WebM)
+            </MenuItem>
             {exportEnabled && <MenuItem onClick={() => handleExportHtml("full")}>Exact float32 ({exactHtmlEstimate})</MenuItem>}
             {exportEnabled && <MenuItem onClick={() => handleExportHtml("uint8")}>Quantized uint8 ({quantizedHtmlEstimate})</MenuItem>}
             {canDownloadCurrentHtml && <MenuItem onClick={handleStandaloneHtmlDownload}>Download Current HTML</MenuItem>}
@@ -2589,16 +2686,30 @@ function Show3DVolume() {
               onClick={() => setTurntable(!turntable)}
               sx={{ color: themeColors.accent, p: 0.25 }}
               aria-label={turntable ? "Pause turntable" : "Play turntable"}
-              title={turntable ? "Pause turntable (Space)" : "Play turntable (Space)"}
+              title={turntable ? "Pause animation (Space)" : "Play animation preset (Space)"}
             >
               {turntable ? <PauseIcon sx={{ fontSize: 18 }} /> : <PlayArrowIcon sx={{ fontSize: 18 }} />}
             </IconButton>
           </Stack>
           <Select
             size="small"
+            value={resolvedAnimPreset}
+            onChange={(e) => handleSelectAnimationPreset(e.target.value as AnimationPreset)}
+            inputProps={{ "aria-label": "Animation preset" }}
+            MenuProps={themedMenuProps}
+            sx={{ ...denseSelect, minWidth: 102 }}
+          >
+            {ANIMATION_PRESETS.map((preset) => (
+              <MenuItem key={preset.value} value={preset.value} title={preset.tip}>
+                {preset.label}
+              </MenuItem>
+            ))}
+          </Select>
+          <Select
+            size="small"
             value={String(turntableSpeed || 1)}
             onChange={(e) => setTurntableSpeed(Number(e.target.value))}
-            aria-label="Turntable speed"
+            inputProps={{ "aria-label": "Turntable speed" }}
             MenuProps={themedMenuProps}
             sx={{ ...denseSelect, minWidth: 46 }}
           >
