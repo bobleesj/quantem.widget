@@ -32,7 +32,7 @@ import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import { PANEL_WIDTHS, useTheme, WIDGET_TYPOGRAPHY as typography, WIDGET_UI_FONT } from "../theme";
 import { SPACING, controlRow, compactButton, switchStyles, sliderStyles, upwardMenuProps, reorderBadgeSx, panelStarButtonSx } from "../controlStyles";
 import { useCanvasRepaintSignal } from "../canvasLifecycle";
-import { type ScaleBarOptions, drawColorbar, drawScaleBarInRegion, formatZoomLabel, roundToNiceValue, scaleBarGeometry, strokePeakMarker } from "../figure";
+import { drawColorbar, drawScaleBarInRegion, formatZoomLabel, roundToNiceValue, scaleBarGeometry, strokePeakMarker } from "../figure";
 import { angstromsPerUnit, unitSymbol } from "../units";
 import {
   applyStandaloneWidgetViewState,
@@ -79,12 +79,12 @@ import { RenderPathBadge } from "../shared/RenderPathBadge";
 import { KeyboardShortcuts } from "../shared/KeyboardShortcuts";
 import { useMobileViewport } from "../shared/useMobileViewport";
 import { usePageNavigation } from "../shared/pageNavigation";
-import { exportTitleSlug, formatEstimatedHtmlSize, formatSavedBytes, isAbortLikeError } from "../shared/exportFormat";
+import { formatEstimatedHtmlSize, formatSavedBytes, isAbortLikeError } from "../shared/exportFormat";
 import { HTML_PICKER_TYPE, type PendingSave, type SaveFileHandle, type SavePickerWindow, pickSaveHandle, useSaveExportPayload } from "../shared/exportSave";
 import { pointToSegmentDistance, panGestureStart, pinchGestureStart, touchDistance, touchMidpoint } from "../shared/geometry";
 import { shouldIgnoreWidgetShortcut } from "../shared/widgetShortcuts";
 import { type RichTitleSpan, renderRichTitle, richTitlePlainText } from "../shared/latexTitle";
-import { type PanelAnnotationSpec, type PanelOverlaySpec, type OverlaySelection, type OverlayDragState, styleNumber, styleString, annotationAnchorTransform, panelAnnotationSx, drawROI, drawPanelOverlays, panelOverlayHit, updateOverlayFromDrag, drawPanelOverlaySelection, normalizeHiddenPageSlots, clonePanelOverlays, renderPanelAnnotation, sameNumberArray, useHiddenPageSlots } from "../shared/panelOverlays";
+import { type PanelAnnotationSpec, type PanelOverlaySpec, type OverlaySelection, type OverlayDragState, styleNumber, styleString, panelAnnotationSx, drawROI, drawPanelOverlays, panelOverlayHit, updateOverlayFromDrag, drawPanelOverlaySelection, normalizeHiddenPageSlots, clonePanelOverlays, renderPanelAnnotation, sameNumberArray, useHiddenPageSlots } from "../shared/panelOverlays";
 import { Histogram } from "../shared/Histogram";
 import {
   GALLERY_FFT_CACHE_MAX_BYTES,
@@ -148,377 +148,41 @@ import {
   storedClipPercent,
 } from "../show3d/flipSign";
 
-export const SHOW2D_STANDALONE_VIEW_STATE_KEYS = [
-  "auto_contrast",
-  "cmap",
-  "col_markers",
-  "contrast_preset",
-  "controls_collapsed",
-  "denoise",
-  "denoise_bin",
-  "denoise_bins",
-  "denoise_enabled",
-  "denoise_modes",
-  "denoise_scope",
-  "denoise_sigma",
-  "denoise_sigmas",
-  "diff_mode",
-  "diff_reference",
-  "fft_metrics",
-  "fft_window",
-  "frequency_filter",
-  "frequency_filter_center",
-  "frequency_filter_centers",
-  "frequency_filter_cutoff",
-  "frequency_filter_cutoffs",
-  "frequency_filter_enabled",
-  "frequency_filter_modes",
-  "frequency_filter_scope",
-  "frequency_filter_width",
-  "frequency_filter_widths",
-  "gallery_outer_border_color",
-  "gallery_outer_border_px",
-  "hidden_page_slots",
-  "hidden_panels",
-  "image_flips_horizontal",
-  "image_flips_vertical",
-  "image_rotations",
-  "initial_zoom",
-  "inter_panel_gap_color",
-  "inset_plots",
-  "link_contrast",
-  "link_pan",
-  "link_zoom",
-  "log_scale",
-  "marker_colors",
-  "marker_style",
-  "columns",
-  "page_idx",
-  "panel_annotations",
-  "panel_cmaps",
-  "panel_frame_indices",
-  "panel_gap_px",
-  "panel_inner_border_color",
-  "panel_inner_border_px",
-  "panel_order",
-  "panel_overlays",
-  "panel_playback_fps",
-  "panel_title_font_size",
-  "panel_title_spans",
-  "panel_title_style",
-  "profile_line",
-  "roi_active",
-  "roi_list",
-  "roi_selected_idx",
-  "rotation_scope",
-  "row_markers",
-  "scale_bar_label",
-  "scale_bar_length",
-  "scale_bar_panels",
-  "scale_bar_position",
-  "scale_bar_style",
-  "show_scale_bar",
-  "selected_idx",
-  "selected_panels",
-  "show_controls",
-  "show_denoise",
-  "show_fft",
-  "show_frequency_filter",
-  "show_inset_plots",
-  "show_panel_titles",
-  "show_stats",
-  "show_title",
-  "show_zoom_indicator",
-  "smooth",
-  "starred",
-  "value_flip",
-  "view_box",
-  "vmax",
-  "vmaxs",
-  "vmin",
-  "vmins",
-  "zoom_col",
-  "zoom_row",
-] as const;
+import {
+  SHOW2D_STANDALONE_VIEW_STATE_KEYS,
+  PAGE_PLAY_FPS_OPTIONS,
+  CONTRAST_PRESETS,
+  IDENTITY_PALETTE,
+  GPU_PREVIEW_MAX_SOURCE_PIXELS,
+  GPU_PANEL_RETAIN_MS,
+  MIN_ZOOM,
+  MAX_ZOOM,
+  type PanelTitleStyle,
+  type ScaleBarStyle,
+  type MarkerMap,
+  type AnnotationSelection,
+  type AnnotationDragState,
+  type Show2DSvgExport,
+  type Show2DSvgPreview,
+} from "./constants";
+import {
+  renderScaledPanelBitmaps,
+  panelTitleChromeSx,
+  draggableAnnotationSpec,
+  updateAnnotationFromDrag,
+  validIndexSet,
+  quarterTurns,
+  makeHtmlExportFilename,
+  makeSvgExportFilename,
+  scaledCanvasPngDataUrl,
+  show2dScaleBarOptions,
+  scaleBarFontFamily,
+  scaleBarFontSize,
+} from "./helpers";
 
-type PanelTitleStyle = Record<string, unknown>;
-type ScaleBarStyle = Record<string, unknown>;
-type MarkerMap = Record<string, string>;
-type AnnotationSelection = { panel: number; annotation: number };
-type AnnotationDragState = {
-  panel: number;
-  annotation: number;
-  startClientX: number;
-  startClientY: number;
-  panelWidth: number;
-  panelHeight: number;
-  original: PanelAnnotationSpec;
-};
-type Show2DSvgExport = {
-  svg: string;
-  width: number;
-  height: number;
-  filename: string;
-  scale: number;
-};
-type Show2DSvgPreview = Show2DSvgExport & {
-  url: string;
-  size: number;
-};
+export { SHOW2D_STANDALONE_VIEW_STATE_KEYS };
 
-/**
- * One colormapped bitmap per panel, each in its own colormap and at its
- * offscreen's size, through the engine's scaled pass. That pass reads packed
- * uint8 slots with the uint8 shader and resamples to the offscreen (packed
- * folder frames are drawn at canvas size), so it serves uint8 folder previews
- * and galleries with mixed panel colormaps; the settled paint and the live
- * contrast preview both use it, so a histogram drag shows what its release paints.
- */
-function renderScaledPanelBitmaps(
-  engine: DisplayColormapEngine,
-  panels: number[],
-  ranges: { vmin: number; vmax: number }[],
-  logScale: boolean,
-  cmapNames: string[],
-  offscreens: (HTMLCanvasElement | null | undefined)[],
-  flipSign = false,
-  isRgbFlags?: boolean[] | null,
-): Promise<(ImageBitmap | null)[]> {
-  return Promise.all(panels.map((panel, k) => {
-    const offscreen = offscreens[panel];
-    const name = cmapNames[panel];
-    const flipPanel = Boolean(flipSign) && !(isRgbFlags?.[panel]);
-    const { name: lutName, lut } = displayColormap(name, flipPanel);
-    return offscreen
-      ? engine.renderSlotScaledToImageBitmapAsync(panel, ranges[k] || { vmin: 0, vmax: 1 }, logScale, offscreen.width, offscreen.height, lutName, lut)
-      : Promise.resolve(null);
-  }));
-}
-
-function panelTitleChromeSx(
-  style: PanelTitleStyle | undefined,
-  defaults: Record<string, unknown> = {},
-): Record<string, unknown> {
-  const titleStyle = style || {};
-  const borderWidth = Math.max(0, styleNumber(titleStyle.border_width, 0));
-  const background = styleString(titleStyle.bg);
-  const align = styleString(titleStyle.align, String(defaults.textAlign || "center"));
-  const maxWidth = titleStyle.max_width;
-  const mode = typeof maxWidth === "string" ? maxWidth : "";
-  const sx: Record<string, unknown> = {
-    ...defaults,
-    color: styleString(titleStyle.fg, String(defaults.color || "rgba(255,255,255,0.95)")),
-    bgcolor: background || defaults.bgcolor,
-    border: borderWidth > 0 ? `${borderWidth}px solid ${styleString(titleStyle.border_color, "rgba(255,255,255,0.35)")}` : defaults.border,
-    borderRadius: titleStyle.radius != null ? `${Math.max(0, styleNumber(titleStyle.radius, 0))}px` : defaults.borderRadius,
-    px: titleStyle.pad_x != null ? `${Math.max(0, styleNumber(titleStyle.pad_x, 0))}px` : defaults.px,
-    py: titleStyle.pad_y != null ? `${Math.max(0, styleNumber(titleStyle.pad_y, 0))}px` : defaults.py,
-    fontWeight: titleStyle.font_weight != null ? titleStyle.font_weight : defaults.fontWeight,
-    fontFamily: styleString(titleStyle.font_family, String(defaults.fontFamily || SYSTEM_FONT)),
-    opacity: titleStyle.opacity != null ? Math.max(0, Math.min(1, styleNumber(titleStyle.opacity, 1))) : defaults.opacity,
-    textAlign: align,
-    WebkitTextStroke: styleNumber(titleStyle.outline_width, 0) > 0 ? `${styleNumber(titleStyle.outline_width, 0)}px ${styleString(titleStyle.outline_color, "rgba(0,0,0,0.85)")}` : undefined,
-    paintOrder: styleNumber(titleStyle.outline_width, 0) > 0 ? "stroke fill" : undefined,
-    maxWidth: mode && mode !== "panel" && mode !== "hug" ? mode : defaults.maxWidth,
-    width: mode === "panel" ? (defaults.width || "calc(100% - 56px)") : defaults.width,
-    boxSizing: "border-box",
-  };
-  if (mode === "hug") {
-    sx.left = defaults.left != null && defaults.width != null
-      ? `calc(${String(defaults.left)} + (${String(defaults.width)}) / 2)`
-      : "50%";
-    sx.right = "auto";
-    sx.width = "fit-content";
-    sx.maxWidth = "calc(100% - 16px)";
-    sx.transform = defaults.transform
-      ? `${String(defaults.transform)} translateX(-50%)`
-      : "translateX(-50%)";
-  }
-  if (Number.isFinite(Number(titleStyle.x)) || Number.isFinite(Number(titleStyle.y))) {
-    const offset = Array.isArray(titleStyle.offset) ? titleStyle.offset.map(Number) : [0, 0];
-    const left = Number.isFinite(Number(titleStyle.x)) ? Number(titleStyle.x) * 100 : 50;
-    const top = Number.isFinite(Number(titleStyle.y)) ? Number(titleStyle.y) * 100 : 0;
-    sx.left = `calc(${left}% + ${Number(offset[0] || 0)}px)`;
-    sx.top = `calc(${top}% + ${Number(offset[1] || 0)}px)`;
-    sx.right = "auto";
-    sx.bottom = "auto";
-    sx.width = mode === "panel" ? sx.width : "fit-content";
-    sx.maxWidth = sx.maxWidth || "calc(100% - 16px)";
-    sx.transform = annotationAnchorTransform(styleString(titleStyle.anchor, "top-center"));
-  }
-  return sx;
-}
-
-
-function annotationAnchorFractions(anchor: string | undefined): [number, number] {
-  const value = anchor || "top-left";
-  const x = value.endsWith("right") ? 1 : value.endsWith("center") || value === "center" ? 0.5 : 0;
-  const y = value.startsWith("bottom") ? 1 : value.startsWith("center") || value === "center" ? 0.5 : 0;
-  return [x, y];
-}
-
-function draggableAnnotationSpec(
-  spec: PanelAnnotationSpec,
-  element: HTMLElement,
-  container: HTMLElement,
-): PanelAnnotationSpec {
-  if (Array.isArray(spec.box) && spec.box.length === 4) return { ...spec };
-  if (Number.isFinite(spec.x) && Number.isFinite(spec.y)) return { ...spec };
-  const containerRect = container.getBoundingClientRect();
-  const elementRect = element.getBoundingClientRect();
-  const anchor = spec.anchor || spec.position || "top-left";
-  const [anchorFracX, anchorFracY] = annotationAnchorFractions(anchor);
-  const panelWidth = Math.max(1, containerRect.width);
-  const panelHeight = Math.max(1, containerRect.height);
-  return {
-    ...spec,
-    anchor,
-    x: Math.max(0, Math.min(1, (elementRect.left - containerRect.left + elementRect.width * anchorFracX) / panelWidth)),
-    y: Math.max(0, Math.min(1, (elementRect.top - containerRect.top + elementRect.height * anchorFracY) / panelHeight)),
-  };
-}
-
-function updateAnnotationFromDrag(drag: AnnotationDragState, clientX: number, clientY: number): PanelAnnotationSpec {
-  const dx = (clientX - drag.startClientX) / Math.max(1, drag.panelWidth);
-  const dy = (clientY - drag.startClientY) / Math.max(1, drag.panelHeight);
-  const next = { ...drag.original };
-  if (Array.isArray(next.box) && next.box.length === 4) {
-    const [left, top, boxW, boxH] = next.box;
-    next.box = [
-      Math.max(0, Math.min(1 - Math.max(0, boxW), left + dx)),
-      Math.max(0, Math.min(1 - Math.max(0, boxH), top + dy)),
-      boxW,
-      boxH,
-    ];
-    return next;
-  }
-  next.x = Math.max(0, Math.min(1, styleNumber(next.x, 0) + dx));
-  next.y = Math.max(0, Math.min(1, styleNumber(next.y, 0) + dy));
-  return next;
-}
-
-
-// Page galleries are normally used as a quick visual sweep, rather than as a
-// slow slide show. Keep 2 fps available for careful inspection, but make the
-// first-play experience responsive on cached local panels.
-const PAGE_PLAY_FPS_OPTIONS = [1, 2, 4, 8, 12] as const;
-const CONTRAST_PRESETS = [
-  { value: "manual", label: "Manual", low: 0, high: 100 },
-  { value: "0.5-99.5", label: "0.5–99.5", low: 0.5, high: 99.5 },
-  { value: "1-99", label: "1–99", low: 1, high: 99 },
-  { value: "2-98", label: "2–98", low: 2, high: 98 },
-  { value: "3-97", label: "3–97", low: 3, high: 97 },
-  { value: "5-95", label: "5–95", low: 5, high: 95 },
-  { value: "10-90", label: "10–90", low: 10, high: 90 },
-] as const;
-const IDENTITY_PALETTE = ["#2e7d32", "#c62828", "#d81b60", "#1565c0", "#f9a825", "#6a1b9a"] as const;
-
-/**
- * The entries of a synced index list that fall in [0, count), as a Set. Hidden
- * panel lists round and hidden page-slot lists truncate, matching how each list
- * is written, so `snap` picks which; out-of-range or non-finite entries are
- * dropped rather than hiding a panel that does not exist.
- */
-function validIndexSet(values: number[] | undefined, count: number, snap: (value: number) => number): Set<number> {
-  const indices = new Set<number>();
-  for (const value of values || []) {
-    const index = snap(Number(value));
-    if (Number.isFinite(index) && index >= 0 && index < count) indices.add(index);
-  }
-  return indices;
-}
-
-/** A rotation as 0 to 3 counter-clockwise quarter turns, the unit image_rotations holds. */
-function quarterTurns(rotation: number): number {
-  return ((Math.round(rotation) % 4) + 4) % 4;
-}
-
-// Source pixels a contrast drag may colormap on WebGPU per tick: a 147-panel sheet of 256 px
-// frames (9.6 M) or four 1.7k images. Larger previews (a single 4096^2 frame) recolor only the
-// canvas pixels on screen instead of allocating a full-resolution bitmap per tick.
-const GPU_PREVIEW_MAX_SOURCE_PIXELS = 12_000_000;
-// A WebGPU gallery frame is copied to the panel's 2D canvas once its panel has not been redrawn
-// for this long, so a drag, wheel or pan never pays the copy per move.
-const GPU_PANEL_RETAIN_MS = 150;
-const MIN_ZOOM = 0.5;
-const MAX_ZOOM = 20;
 const DPR = window.devicePixelRatio || 1;
-
-function makeHtmlExportFilename(title: string, nImages: number, height: number, width: number, encoding: "full" | "uint8"): string {
-  const slug = exportTitleSlug(title, "show2d");
-  const shape = nImages > 1 ? `${nImages}x${height}x${width}` : `${height}x${width}`;
-  const suffix = encoding === "uint8" ? "quantized" : "exact";
-  return `${slug}_${shape}_${suffix}.html`;
-}
-
-function makeSvgExportFilename(title: string, nImages: number, height: number, width: number, scale: number): string {
-  const slug = exportTitleSlug(title, "show2d");
-  const shape = nImages > 1 ? `${nImages}x${height}x${width}` : `${height}x${width}`;
-  return `${slug}_${shape}_svg_${scale}x.svg`;
-}
-
-function scaledCanvasPngDataUrl(canvas: HTMLCanvasElement, scale: number, smooth: boolean): string {
-  const exportScale = Math.max(1, Math.min(8, Number.isFinite(scale) ? scale : 2));
-  const out = document.createElement("canvas");
-  out.width = Math.max(1, Math.round(canvas.width * exportScale));
-  out.height = Math.max(1, Math.round(canvas.height * exportScale));
-  const ctx = out.getContext("2d");
-  if (!ctx) return canvas.toDataURL("image/png");
-  ctx.imageSmoothingEnabled = smooth;
-  ctx.drawImage(canvas, 0, 0, out.width, out.height);
-  return out.toDataURL("image/png");
-}
-
-/** Map the scale_bar_* traits onto the shared scale bar options. The label is
- *  lifted with a hard 1 px offset copy (not a blurred canvas shadow) so the SVG
- *  export, which has no canvas shadow, matches the on-screen bar. */
-function show2dScaleBarOptions(
-  position: string,
-  requestedPhysical: number | null | undefined,
-  requestedLabel: string | null | undefined,
-  style: ScaleBarStyle | null | undefined,
-  showZoomIndicator: boolean,
-): ScaleBarOptions {
-  const shadowColor = styleString(style?.shadow_color, "rgba(0,0,0,0.85)");
-  return {
-    position: position === "bottom-left" ? "bottom-left" : "bottom-right",
-    showZoomIndicator,
-    physicalLength: requestedPhysical,
-    label: requestedLabel,
-    offset: scaleBarOffset(style),
-    barThickness: Math.max(0.5, styleNumber(style?.bar_height, 5)),
-    labelGap: styleNumber(style?.label_gap, 4),
-    font: scaleBarCanvasFont(style),
-    color: styleString(style?.color, "#fff"),
-    textShadow: { kind: "offset", color: shadowColor },
-    barShadowColor: style?.shadow_color == null ? null : shadowColor,
-    outline: { color: styleString(style?.outline_color, "rgba(0,0,0,0.85)"), width: Math.max(0, styleNumber(style?.outline_width, 0)) },
-    // The zoom label sits on the default bar's baseline even when bar_height changes.
-    zoomIndicatorGap: 7,
-  };
-}
-
-function scaleBarOffset(style?: ScaleBarStyle | null): [number, number] {
-  const raw = style?.offset;
-  if (!Array.isArray(raw) || raw.length < 2) return [0, 0];
-  const x = Number(raw[0]);
-  const y = Number(raw[1]);
-  return [Number.isFinite(x) ? x : 0, Number.isFinite(y) ? y : 0];
-}
-
-function scaleBarFontFamily(style?: ScaleBarStyle | null): string {
-  return styleString(style?.font_family, SYSTEM_FONT);
-}
-
-function scaleBarFontSize(style?: ScaleBarStyle | null): number {
-  return Math.max(1, styleNumber(style?.font_size, 16));
-}
-
-function scaleBarCanvasFont(style?: ScaleBarStyle | null): string {
-  const weight = style?.font_weight;
-  const weightText = weight !== undefined && weight !== null && String(weight).trim() ? `${String(weight).trim()} ` : "";
-  return `${weightText}${scaleBarFontSize(style)}px ${scaleBarFontFamily(style)}`;
-}
 
 function scaleBarSvgFontAttrs(style?: ScaleBarStyle | null): string {
   const weight = style?.font_weight;

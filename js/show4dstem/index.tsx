@@ -112,65 +112,44 @@ import {
   createLiveRows, floatValues, liveImageAvailable, liveInfo, liveShownImage, sameLiveInfo, sampledValues,
   type LiveFrame, type LiveInfo, type RowsMessage,
 } from "./liveRows";
-
-// A .qem viewer URL ends in the exported file name, which also names a granted local file.
-const qemFileName = (url: string): string => url.slice(url.lastIndexOf("/") + 1);
-
-// The exported page reduces the 4D counts on WebGPU (no JavaScript reducer);
-// without an adapter the saved views stay visible and the page says why.
-const OFFLINE_NEEDS_WEBGPU =
-  "Needs WebGPU: this page computes virtual images and diffraction patterns from the 4D data on WebGPU, " +
-  "which this browser does not provide. The images shown were saved at export and do not follow the detector. " +
-  "Open the page in a browser with WebGPU (Chrome, Edge or Safari 26) to explore.";
-
-function viSourceLabel(source: string): string {
-  if (source === "roi") return "ROI";
-  if (source === "DPC_row") return "DPC row";
-  if (source === "DPC_col") return "DPC col";
-  if (source === "COM_row") return "CoM_r";
-  if (source === "COM_col") return "CoM_c";
-  if (source === "iDPC") return "iDPC";
-  if (source === "Direct") return "Direct ptycho";
-  return source;
-}
-
-const VI_GPU_SLOT = 41;
-const COMPARE_GPU_SLOT_BASE = 60;   // per-panel compare slots: 60, 61, 62, ...
-type DpcGpuSource = "DPC_row" | "DPC_col" | "iDPC";
-type ViGpuSource = "roi" | DpcGpuSource;
-type ViGpuRangeMode = "cpu" | "gpu";
-/** The per-image values of the virtual-image stats bar and histogram. */
-type ViDisplayValues = {
-  stats: number[];
-  dataMin: number;
-  dataMax: number;
-  histogramData: Float32Array | null;
-  histogramBins: Float32Array | null;
-};
-type ViGpuImage = {
-  source: ViGpuSource;
-  slot: number;
-  width: number;
-  height: number;
-  rangeMode: ViGpuRangeMode;
-  rawVersionAfter: number;
-};
-
-// DPC products are signed center-of-mass shifts: they share the WebGPU DPC
-// path and display on a range symmetric about zero.
-function isDpcGpuSource(source: string): source is DpcGpuSource {
-  return source === "DPC_row" || source === "DPC_col" || source === "iDPC";
-}
+import {
+  qemFileName,
+  OFFLINE_NEEDS_WEBGPU,
+  viSourceLabel,
+  VI_GPU_SLOT,
+  COMPARE_GPU_SLOT_BASE,
+  type DpcGpuSource,
+  type ViGpuSource,
+  type ViDisplayValues,
+  type ViGpuImage,
+  isDpcGpuSource,
+  HOVER_PRESETS,
+  type HoverPreset,
+  type HoverPrefix,
+  isHoverPreset,
+  MIN_ZOOM,
+  MAX_ZOOM,
+  container,
+  sliderStyles,
+  CANVAS_SIZE,
+  DP_DEFAULT_SIZE,
+  MIN_CANVAS_SIZE,
+  SIDE_BY_SIDE_MIN,
+  keepWheelFromPage,
+  PANEL_GAP,
+  LIVE_STATE_MS,
+  LIVE_RANGE_MS,
+  LIVE_RANGE_SAMPLES,
+  savedImageUnder,
+  COMPARE_GRID_DEFAULT_WIDTH,
+  MIN_COMPARE_GRID_WIDTH,
+} from "./constants";
+import {
+  viProductFrameView,
+  viProductStackForIndices,
+} from "./viProducts";
 
 type Show4DSTEMModel = ReturnType<typeof useModel>;
-
-const HOVER_PRESETS = ["bf", "abf", "adf"] as const;
-type HoverPreset = typeof HOVER_PRESETS[number];
-type HoverPrefix = { source: string; scan: string; start: number; stop: number; at?: boolean; total?: number };
-
-function isHoverPreset(source: string | null): source is HoverPreset {
-  return HOVER_PRESETS.some(preset => preset === source);
-}
 
 /** One read-only preset reduction at a time, scoped to this view and hover. */
 function usePresetPreview(
@@ -256,98 +235,6 @@ function usePresetPreview(
   return context && preview?.context === context ? preview.bytes : null;
 }
 
-type ViProductMaps = { bytes: DataView; productIndex: number; frames: number; pixels: number };
-
-/**
- * Locate the precomputed product maps (DPC, iDPC, direct ptychography) Python sent for one VI
- * source: vi_product_maps_bytes holds float32 [label, frame, scan row, scan col].
- * Null when that source has no map, so the caller falls back to the ROI image.
- */
-function viProductStreamed(model: Show4DSTEMModel): string[] {
-  const streamed = model.get("vi_product_streamed");
-  return Array.isArray(streamed) ? streamed as string[] : [];
-}
-
-/** One scan's image of a label the kernel streams one scan at a time (`vi_product_streamed`), blank when that
- *  scan has none; null for a label that travels in the stack. */
-function viStreamedFrameView(model: Show4DSTEMModel, source: string, frame: number, scanRows: number, scanCols: number): DataView | null {
-  if (!viProductStreamed(model).includes(source)) return null;
-  const ids = model.get("_stream_source_ids");
-  const id = Array.isArray(ids) ? String(ids[frame] ?? "") : "";
-  const image = streamedProductsOf(model).image(source, id, scanRows, scanCols);
-  return new DataView(image.buffer, image.byteOffset, image.byteLength);
-}
-
-function viProductMaps(model: Show4DSTEMModel, source: string, scanRows: number, scanCols: number): ViProductMaps | null {
-  const streamed = viProductStreamed(model);
-  const labels = (Array.isArray(model.get("vi_product_labels")) ? model.get("vi_product_labels") as string[] : [])
-    .filter((label) => !streamed.includes(label));
-  const productIndex = labels.indexOf(source);
-  if (productIndex < 0) return null;
-  const bytes = model.get("vi_product_maps_bytes") as DataView | undefined;
-  if (!bytes || bytes.byteLength === 0) return null;
-  const frames = Math.max(1, Math.round(Number(model.get("vi_product_map_frames") || 1)));
-  return { bytes, productIndex, frames, pixels: Math.max(1, scanRows * scanCols) };
-}
-
-/** Byte offset of one frame's map (frame clamped to the stored frames), or null when the payload is too short. */
-function viProductMapOffset(maps: ViProductMaps, frame: number): number | null {
-  const clampedFrame = maps.frames <= 1 ? 0 : Math.max(0, Math.min(maps.frames - 1, frame));
-  const start = ((maps.productIndex * maps.frames + clampedFrame) * maps.pixels) * 4;
-  return start + maps.pixels * 4 > maps.bytes.byteLength ? null : start;
-}
-
-/** The current frame's product map for the active (or given) VI source, as a view into the shared payload. */
-function viProductFrameView(
-  model: Show4DSTEMModel,
-  scanRows: number,
-  scanCols: number,
-  sourceOverride?: string,
-): DataView | null {
-  // Python writes the canonical source names (roi, DPC_row, DPC_col, iDPC, direct ptychography) back to the model.
-  const source = sourceOverride ?? model.get("vi_source");
-  if (source === "roi") return null;
-  const streamedView = viStreamedFrameView(model, source, Math.round(Number(model.get("frame_idx") || 0)), scanRows, scanCols);
-  if (streamedView) return streamedView;
-  const maps = viProductMaps(model, source, scanRows, scanCols);
-  if (!maps) return null;
-  const start = viProductMapOffset(maps, Math.round(Number(model.get("frame_idx") || 0)));
-  if (start === null) return null;
-  return new DataView(maps.bytes.buffer, maps.bytes.byteOffset + start, maps.pixels * 4);
-}
-
-/** The active source's product maps for several frames, stacked in panel order for the compare grid. */
-function viProductStackForIndices(
-  model: Show4DSTEMModel,
-  indices: number[],
-  scanRows: number,
-  scanCols: number,
-): DataView | null {
-  const source = model.get("vi_source");
-  if (source === "roi" || indices.length === 0) return null;
-  if (viProductStreamed(model).includes(source)) {
-    const pixels = Math.max(1, scanRows * scanCols);
-    const stack = new Float32Array(indices.length * pixels);
-    for (let slot = 0; slot < indices.length; slot++) {
-      const view = viStreamedFrameView(model, source, Math.round(Number(indices[slot]) || 0), scanRows, scanCols)!;
-      stack.set(new Float32Array(view.buffer, view.byteOffset, pixels), slot * pixels);
-    }
-    return new DataView(stack.buffer);
-  }
-  const maps = viProductMaps(model, source, scanRows, scanCols);
-  if (!maps) return null;
-  const stack = new Float32Array(indices.length * maps.pixels);
-  for (let slot = 0; slot < indices.length; slot++) {
-    const start = viProductMapOffset(maps, Math.round(Number(indices[slot]) || 0));
-    if (start === null) return null;
-    stack.set(new Float32Array(maps.bytes.buffer, maps.bytes.byteOffset + start, maps.pixels), slot * maps.pixels);
-  }
-  return new DataView(stack.buffer);
-}
-
-const MIN_ZOOM = 0.5;
-const MAX_ZOOM = 10;
-
 // Every colormap the display paths paint, as the other widgets offer them.
 const COLORMAP_OPTIONS = COLORMAP_NAMES.map((name) => (
   <MenuItem key={name} value={name}>{name.charAt(0).toUpperCase() + name.slice(1)}</MenuItem>
@@ -368,50 +255,6 @@ function useDevicePixelRatio(): number {
   }, [ratio]);
   return ratio;
 }
-
-// ============================================================================
-// UI Styles - component styling helpers
-// ============================================================================
-
-const container = {
-  root: { p: 2, bgcolor: "transparent", color: "inherit", fontFamily: SHOW4DSTEM_UI_FONT, overflow: "visible" },
-  imageBox: { bgcolor: "#000", border: "1px solid #444", overflow: "hidden", position: "relative" as const },
-};
-
-const sliderStyles = {
-  small: {
-    "& .MuiSlider-thumb": { width: 12, height: 12 },
-    "& .MuiSlider-rail": { height: 3 },
-    "& .MuiSlider-track": { height: 3 },
-  },
-};
-
-// ============================================================================
-// Layout Constants
-// ============================================================================
-
-const CANVAS_SIZE = 480;  // Both DP and VI canvases
-const DP_DEFAULT_SIZE = 300;  // the diffraction pattern unless sized; the image or scan grid fills the rest of the row
-const MIN_CANVAS_SIZE = 240;
-const SIDE_BY_SIDE_MIN = 160;  // panels shrink this far to stay side by side in a narrow notebook
-/** A wheel event over a zooming canvas stays there: the page behind it does not scroll. */
-function keepWheelFromPage(event: WheelEvent) { event.preventDefault(); }
-
-const PANEL_GAP = 4;  // between the diffraction pattern, the image or scan grid and the FFT
-// While a scan arrives the component's state (stats, histogram, the pattern's values) follows this often; the
-// pattern and the image themselves are drawn on every animation frame without a render.
-const LIVE_STATE_MS = 250;
-// The contrast range of an arriving image is read again this often, from at most this many of its values.
-const LIVE_RANGE_MS = 250;
-const LIVE_RANGE_SAMPLES = 65536;
-
-/** The saved scan's image, to start a new scan's detector image on when it is the same size (not on black). */
-function savedImageUnder(model: { get: (name: string) => unknown }, positions: number): Float32Array | null {
-  const bytes = model.get("virtual_image_bytes") as DataView | undefined;
-  if (!bytes || bytes.byteLength !== positions * 4 || bytes.byteOffset % 4 !== 0) return null;
-  return new Float32Array(bytes.buffer, bytes.byteOffset, positions);
-}
-const COMPARE_GRID_DEFAULT_WIDTH = 980;
 
 /** Linear or log display, one small button that says which (11-16: the operator wanted the diffraction pattern
  *  smaller, so its controls had to fit under it; the "Scale" label and its menu took half a row). */
@@ -493,7 +336,6 @@ function ScaleToggle({ value, onChange, name }: { value: string; onChange: (mode
       sx={{ ...compactButton, px: 0.75, lineHeight: 1.4 }}>{log ? "log" : "lin"}</Button>
   );
 }
-const MIN_COMPARE_GRID_WIDTH = 320;
 type Show4DSTEMWindow = SavePickerWindow & {
   showDirectoryPicker?: (options?: { mode?: "read" | "readwrite"; startIn?: string }) => Promise<unknown>;
 };
