@@ -3,6 +3,7 @@ import Box from "@mui/material/Box";
 import Slider from "./Slider";
 import Typography from "@mui/material/Typography";
 import { computeHistogramFromBytes } from "../display/stats";
+import { histogramBarHeights } from "../showptycho/histogram";
 import { formatNumber } from "../format";
 import { WIDGET_UI_FONT } from "../theme";
 
@@ -37,6 +38,16 @@ export interface HistogramProps {
   sliderInset?: number;
   /** Canvas background in the dark theme; widgets with a bluer palette override it. */
   darkBackground?: string;
+  /** Optional log1p bar-count scaling (used by FFT histograms). */
+  logCounts?: boolean;
+  /** Finite sample count when logCounts is enabled. */
+  finiteCount?: number;
+  /** Optional double-click handler on the histogram canvas (e.g. reset clip). */
+  onDoubleClick?: () => void;
+  /** Optional custom formatter for endpoint labels and slider tooltips. */
+  formatTick?: (value: number) => string;
+  /** Optional custom bar/background/border palette overriding the light/dark defaults. */
+  palette?: { bg: string; barActive: string; barInactive: string; border: string };
 }
 
 /**
@@ -58,6 +69,11 @@ export const Histogram = React.memo(function Histogram({
   labelFontFamily = WIDGET_UI_FONT,
   sliderInset = 4,
   darkBackground = "#1a1a1a",
+  logCounts = false,
+  finiteCount,
+  onDoubleClick,
+  formatTick,
+  palette,
 }: HistogramProps) {
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
   const sliderRef = React.useRef<HTMLDivElement | null>(null);
@@ -79,14 +95,15 @@ export const Histogram = React.memo(function Histogram({
         : new Array<number>(256).fill(0),
     [precomputedBins, data, pinBinsToRange, dataMin, dataMax],
   );
-  const colors = React.useMemo(() => theme === "dark"
+  const colors = React.useMemo(() => palette ?? (theme === "dark"
     ? { bg: darkBackground, barActive: "#888", barInactive: "#444", border: "#333" }
-    : { bg: "#f0f0f0", barActive: "#666", barInactive: "#bbb", border: "#ccc" },
-  [theme, darkBackground]);
+    : { bg: "#f0f0f0", barActive: "#666", barInactive: "#bbb", border: "#ccc" }),
+  [palette, theme, darkBackground]);
   const formatValue = React.useCallback((pct: number) => {
     const value = dataMin + (pct / 100) * (dataMax - dataMin);
+    if (formatTick) return formatTick(value);
     return value >= 1000 ? value.toExponential(valueDecimals) : value.toFixed(valueDecimals);
-  }, [dataMax, dataMin, valueDecimals]);
+  }, [dataMax, dataMin, formatTick, valueDecimals]);
   const drawHistogram = React.useCallback((loPct: number, hiPct: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -102,23 +119,28 @@ export const Histogram = React.memo(function Histogram({
     ctx.fillStyle = colors.bg;
     ctx.fillRect(0, 0, width, height);
     const displayBins = 64;
-    const binRatio = Math.max(1, Math.floor(bins.length / displayBins));
-    const reducedBins: number[] = [];
-    for (let i = 0; i < displayBins; i++) {
-      let sum = 0;
-      for (let j = 0; j < binRatio; j++) sum += bins[i * binRatio + j] || 0;
-      reducedBins.push(sum / binRatio);
-    }
-    const maxVal = Math.max(...reducedBins, 0.001);
+    const heights = logCounts
+      ? histogramBarHeights(bins, displayBins, "log", finiteCount ?? data?.length ?? 0)
+      : (() => {
+          const binRatio = Math.max(1, Math.floor(bins.length / displayBins));
+          const reduced: number[] = [];
+          for (let i = 0; i < displayBins; i++) {
+            let sum = 0;
+            for (let j = 0; j < binRatio; j++) sum += bins[i * binRatio + j] || 0;
+            reduced.push(sum / binRatio);
+          }
+          const maxVal = Math.max(...reduced, 0.001);
+          return reduced.map((v) => v / maxVal);
+        })();
     const barWidth = width / displayBins;
     const vminBin = Math.floor((loPct / 100) * displayBins);
     const vmaxBin = Math.floor((hiPct / 100) * displayBins);
     for (let i = 0; i < displayBins; i++) {
-      const barHeight = (reducedBins[i] / maxVal) * (height - 2);
+      const barHeight = heights[i] * (height - 2);
       ctx.fillStyle = i >= vminBin && i <= vmaxBin ? colors.barActive : colors.barInactive;
       ctx.fillRect(i * barWidth + 0.5, height - barHeight, Math.max(1, barWidth - 1), barHeight);
     }
-  }, [bins, colors, height, width]);
+  }, [bins, colors, data, finiteCount, height, logCounts, width]);
   const applyRangePreview = React.useCallback((next: [number, number]) => {
     const [lo, hi] = next;
     const slider = sliderRef.current?.querySelector(".MuiSlider-root") as HTMLElement | null;
@@ -263,6 +285,7 @@ export const Histogram = React.memo(function Histogram({
             event.preventDefault();
             beginRangeDrag(event, rect.width, liveVminPct, liveVmaxPct, handle, pct);
           }}
+          onDoubleClick={onDoubleClick}
           style={{ width, height, touchAction: "none", cursor: "ew-resize", border: `1px solid ${colors.border}`, display: "block" }}
           role={ariaHidden ? undefined : "img"}
           aria-hidden={ariaHidden ? "true" : undefined}

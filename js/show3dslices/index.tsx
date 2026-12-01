@@ -15,7 +15,7 @@ import {
   sliderStyles,
   SPACING,
   switchStyles,
-  upwardMenuProps,
+  themedMenuProps as createThemedMenuProps,
 } from "../controlStyles";
 import { createRender, useModel, useModelState } from "@anywidget/react";
 import Box from "@mui/material/Box";
@@ -338,6 +338,16 @@ type TopSliceControlHandle = {
   setLiveSlice: (value: number) => void;
 };
 
+function useTrackSliderRef() {
+  const ref = React.useRef<(() => void) | null>(null);
+  const clear = React.useCallback(() => {
+    ref.current?.();
+    ref.current = null;
+  }, []);
+  React.useEffect(() => clear, [clear]);
+  return { ref, clear };
+}
+
 interface TopSliceControlProps {
   axisLabel: string;
   sliceIndex: number;
@@ -364,17 +374,10 @@ const TopSliceControl = React.memo(React.forwardRef<TopSliceControlHandle, TopSl
   const [localLoopStart, setLocalLoopStart] = React.useState(loopStart);
   const [localLoopEnd, setLocalLoopEnd] = React.useState(loopEnd);
   const localLoopRef = React.useRef({ start: loopStart, end: loopEnd });
-  const trackCleanupRef = React.useRef<(() => void) | null>(null);
-  React.useEffect(() => () => {
-    trackCleanupRef.current?.();
-    trackCleanupRef.current = null;
-  }, []);
+  const { ref: trackCleanupRef, clear: clearTrack } = useTrackSliderRef();
   React.useEffect(() => {
-    if (!loop) {
-      trackCleanupRef.current?.();
-      trackCleanupRef.current = null;
-    }
-  }, [loop]);
+    if (!loop) clearTrack();
+  }, [loop, clearTrack]);
   React.useEffect(() => { setLocalSlice(sliceIndex); }, [sliceIndex]);
   React.useEffect(() => {
     localLoopRef.current = { start: loopStart, end: loopEnd };
@@ -508,7 +511,7 @@ const ObliqueControlsPanel = React.memo(React.forwardRef<ObliqueControlsHandle, 
   }));
   const stateRef = React.useRef(local);
   const draggingRef = React.useRef<"angle" | "position" | null>(null);
-  const trackCleanupRef = React.useRef<(() => void) | null>(null);
+  const { ref: trackCleanupRef, clear: clearTrack } = useTrackSliderRef();
   const posBasisRef = React.useRef<{
     angleDeg: number;
     currentOffset: number;
@@ -519,11 +522,10 @@ const ObliqueControlsPanel = React.memo(React.forwardRef<ObliqueControlsHandle, 
   } | null>(null);
 
   React.useEffect(() => () => {
-    trackCleanupRef.current?.();
-    trackCleanupRef.current = null;
+    clearTrack();
     draggingRef.current = null;
     posBasisRef.current = null;
-  }, []);
+  }, [clearTrack]);
 
   React.useEffect(() => {
     if (draggingRef.current) return;
@@ -895,10 +897,10 @@ function Show3DSlices() {
     "&:hover .MuiOutlinedInput-notchedOutline": { borderColor: themeColors.accent },
   };
 
-  const themedMenuProps = {
-    ...upwardMenuProps,
-    slotProps: { paper: { sx: { borderRadius: "4px", fontFamily: WIDGET_UI_FONT, bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } } },
-  };
+  const themedMenuProps = createThemedMenuProps(themeColors, {
+    upward: true,
+    paperSx: { borderRadius: "4px", fontFamily: WIDGET_UI_FONT },
+  });
 
   const [volumeShape] = useModelState<number[]>("volume_shape");
   const [numSlices, numRows, numCols] = volumeShape;
@@ -5583,58 +5585,47 @@ function Show3DSlices() {
               </Box>
               {alignmentActive && (
                 <>
-                  <Box sx={controlPair}>
-                    <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>Row</Typography>
-                    <LiveNumberSlider
-                      value={liveRowShift}
-                      min={-alignmentShiftLimit}
-                      max={alignmentShiftLimit}
-                      step={0.05}
-                      onLiveChange={(value) => {
-                        stageManualSliceAlignment(value, liveColShift);
-                      }}
-                      onCommit={(value) => commitManualSliceAlignment(value, liveColShift)}
-                      sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
-                      ariaLabel={`Row shift per slice ${liveRowShift.toFixed(3)} px`}
-                    />
-                    <NumberCommitInput
-                      value={liveRowShift}
-                      min={-alignmentShiftLimit}
-                      max={alignmentShiftLimit}
-                      step={0.05}
-                      onLiveChange={(value) => {
-                        stageManualSliceAlignment(value, liveColShift);
-                      }}
-                      onCommit={(value) => commitManualSliceAlignment(value, liveColShift)}
-                      ariaLabel="Edit row shift per slice"
-                    />
-                  </Box>
-                  <Box sx={controlPair}>
-                    <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>Col</Typography>
-                    <LiveNumberSlider
-                      value={liveColShift}
-                      min={-alignmentShiftLimit}
-                      max={alignmentShiftLimit}
-                      step={0.05}
-                      onLiveChange={(value) => {
-                        stageManualSliceAlignment(liveRowShift, value);
-                      }}
-                      onCommit={(value) => commitManualSliceAlignment(liveRowShift, value)}
-                      sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
-                      ariaLabel={`Column shift per slice ${liveColShift.toFixed(3)} px`}
-                    />
-                    <NumberCommitInput
-                      value={liveColShift}
-                      min={-alignmentShiftLimit}
-                      max={alignmentShiftLimit}
-                      step={0.05}
-                      onLiveChange={(value) => {
-                        stageManualSliceAlignment(liveRowShift, value);
-                      }}
-                      onCommit={(value) => commitManualSliceAlignment(liveRowShift, value)}
-                      ariaLabel="Edit column shift per slice"
-                    />
-                  </Box>
+                  {([
+                    {
+                      axis: "Row",
+                      val: liveRowShift,
+                      ariaSlider: `Row shift per slice ${liveRowShift.toFixed(3)} px`,
+                      ariaInput: "Edit row shift per slice",
+                      onLive: (v: number) => stageManualSliceAlignment(v, liveColShift),
+                      onCommit: (v: number) => commitManualSliceAlignment(v, liveColShift),
+                    },
+                    {
+                      axis: "Col",
+                      val: liveColShift,
+                      ariaSlider: `Column shift per slice ${liveColShift.toFixed(3)} px`,
+                      ariaInput: "Edit column shift per slice",
+                      onLive: (v: number) => stageManualSliceAlignment(liveRowShift, v),
+                      onCommit: (v: number) => commitManualSliceAlignment(liveRowShift, v),
+                    },
+                  ] as const).map(({ axis, val, ariaSlider, ariaInput, onLive, onCommit }) => (
+                    <Box key={axis} sx={controlPair}>
+                      <Typography sx={{ ...controlLabel, color: themeColors.textMuted }}>{axis}</Typography>
+                      <LiveNumberSlider
+                        value={val}
+                        min={-alignmentShiftLimit}
+                        max={alignmentShiftLimit}
+                        step={0.05}
+                        onLiveChange={onLive}
+                        onCommit={onCommit}
+                        sx={{ ...sliderStyles.small, width: 58, flexShrink: 0 }}
+                        ariaLabel={ariaSlider}
+                      />
+                      <NumberCommitInput
+                        value={val}
+                        min={-alignmentShiftLimit}
+                        max={alignmentShiftLimit}
+                        step={0.05}
+                        onLiveChange={onLive}
+                        onCommit={onCommit}
+                        ariaLabel={ariaInput}
+                      />
+                    </Box>
+                  ))}
                   <Button
                     size="small"
                     sx={{ ...compactButton, color: themeColors.accent }}

@@ -12,7 +12,7 @@ import Slider, { type SliderProps } from "@mui/material/Slider";
 import CircularProgress from "@mui/material/CircularProgress";
 import { alpha } from "@mui/material/styles";
 import { WIDGET_UI_FONT, useTheme } from "../theme";
-import { SPACING } from "../controlStyles";
+import { SPACING, themedMenuProps as createThemedMenuProps } from "../controlStyles";
 import { niceTicks } from "../shared/ticks";
 import { useHideStaticFallback } from "../staticFallback";
 import { COLORMAPS, renderToOffscreen, renderToOffscreenReuse } from "../display/colormaps";
@@ -2691,19 +2691,13 @@ function ShowPDFWidget() {
     "& .MuiOutlinedInput-notchedOutline": { borderColor: colors.border },
     "&:hover .MuiOutlinedInput-notchedOutline": { borderColor: colors.accent },
   };
-  const themedMenuProps = {
-    PaperProps: {
-      sx: {
-        bgcolor: colors.controlBg,
-        color: colors.text,
-        border: `1px solid ${colors.border}`,
-        "& .MuiMenuItem-root:hover, & .MuiMenuItem-root.Mui-selected, & .MuiMenuItem-root.Mui-focusVisible": {
-          bgcolor: colors.bg,
-        },
+  const themedMenuProps = createThemedMenuProps(colors, {
+    paperSx: {
+      "& .MuiMenuItem-root:hover, & .MuiMenuItem-root.Mui-selected, & .MuiMenuItem-root.Mui-focusVisible": {
+        bgcolor: colors.bg,
       },
     },
-    sx: { zIndex: 9999 },
-  };
+  });
 
   return (
     <Box

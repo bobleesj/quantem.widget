@@ -30,7 +30,7 @@ import VisibilityOffIcon from "@mui/icons-material/VisibilityOff";
 import DragIndicatorIcon from "@mui/icons-material/DragIndicator";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import { PANEL_WIDTHS, useTheme, WIDGET_TYPOGRAPHY as typography, WIDGET_UI_FONT } from "../theme";
-import { SPACING, controlRow, compactButton, switchStyles, sliderStyles, upwardMenuProps, reorderBadgeSx, panelStarButtonSx } from "../controlStyles";
+import { SPACING, controlRow, compactButton, switchStyles, sliderStyles, themedMenuProps as createThemedMenuProps, reorderBadgeSx, panelStarButtonSx } from "../controlStyles";
 import { useCanvasRepaintSignal } from "../canvasLifecycle";
 import { drawColorbar, drawScaleBarInRegion, formatZoomLabel, roundToNiceValue, scaleBarGeometry, strokePeakMarker } from "../figure";
 import { angstromsPerUnit, unitSymbol } from "../units";
@@ -84,6 +84,7 @@ import { shouldIgnoreWidgetShortcut } from "../shared/widgetShortcuts";
 import { type RichTitleSpan, renderRichTitle, richTitlePlainText } from "../shared/latexTitle";
 import { type PanelAnnotationSpec, type PanelOverlaySpec, type OverlaySelection, type OverlayDragState, styleNumber, styleString, panelAnnotationSx, drawROI, drawPanelOverlays, panelOverlayHit, updateOverlayFromDrag, drawPanelOverlaySelection, normalizeHiddenPageSlots, clonePanelOverlays, renderPanelAnnotation, sameNumberArray, useHiddenPageSlots } from "../shared/panelOverlays";
 import { Histogram } from "../shared/Histogram";
+import { ProfileSparkline } from "../shared/ProfileSparkline";
 import {
   GALLERY_FFT_CACHE_MAX_BYTES,
   GALLERY_FFT_CACHE_MAX_ENTRIES,
@@ -420,14 +421,8 @@ function Show2D() {
     "&:hover .MuiOutlinedInput-notchedOutline": { borderColor: themeColors.accent },
   };
 
-  const themedMenuProps = {
-    ...upwardMenuProps,
-    slotProps: { paper: { sx: { bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } } },
-  };
-  const themedTopMenuProps = {
-    slotProps: themedMenuProps.slotProps,
-    sx: { zIndex: 9999 },
-  };
+  const themedMenuProps = createThemedMenuProps(themeColors, { upward: true });
+  const themedTopMenuProps = createThemedMenuProps(themeColors);
 
   const [nImages] = useModelState<number>("n_images");
   const [folderWaiting] = useModelState<boolean>("folder_waiting");
@@ -1698,8 +1693,6 @@ function Show2D() {
 
   // Profile height resize
   const [profileHeight, setProfileHeight] = React.useState(76);
-  const [isResizingProfile, setIsResizingProfile] = React.useState(false);
-  const [profileResizeStart, setProfileResizeStart] = React.useState<{ y: number; height: number } | null>(null);
 
   // WebGPU FFT
   const gpuFFTRef = React.useRef<DisplayFFT | null>(null);
@@ -7747,26 +7740,6 @@ function Show2D() {
     };
   }, []);
 
-  // Profile height resize
-  React.useEffect(() => {
-    if (!isResizingProfile) return;
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!profileResizeStart) return;
-      const delta = e.clientY - profileResizeStart.y;
-      setProfileHeight(Math.max(40, Math.min(300, profileResizeStart.height + delta)));
-    };
-    const handleMouseUp = () => {
-      setIsResizingProfile(false);
-      setProfileResizeStart(null);
-    };
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", handleMouseUp);
-    return () => {
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", handleMouseUp);
-    };
-  }, [isResizingProfile, profileResizeStart]);
-
   // -------------------------------------------------------------------------
   // Keyboard shortcuts
   // -------------------------------------------------------------------------
@@ -8203,13 +8176,11 @@ function Show2D() {
     </Box>
   );
 
-  const htmlMenuItems = (
-    <>
-      {exportEnabled && <MenuItem onClick={() => handleHtmlExportSelect("full")} sx={{ fontSize: 12 }}>HTML exact float32 ({exactHtmlSize})</MenuItem>}
-      {exportEnabled && <MenuItem onClick={() => handleHtmlExportSelect("uint8")} sx={{ fontSize: 12 }}>HTML quantized uint8 ({quantizedHtmlSize})</MenuItem>}
-      {canDownloadCurrentHtml && <MenuItem onClick={handleStandaloneHtmlDownload} sx={{ fontSize: 12 }}>{standaloneHtmlLabel}</MenuItem>}
-    </>
-  );
+  const htmlMenuItems = [
+    exportEnabled ? <MenuItem key="full" onClick={() => handleHtmlExportSelect("full")} sx={{ fontSize: 12 }}>HTML exact float32 ({exactHtmlSize})</MenuItem> : null,
+    exportEnabled ? <MenuItem key="uint8" onClick={() => handleHtmlExportSelect("uint8")} sx={{ fontSize: 12 }}>HTML quantized uint8 ({quantizedHtmlSize})</MenuItem> : null,
+    canDownloadCurrentHtml ? <MenuItem key="current" onClick={handleStandaloneHtmlDownload} sx={{ fontSize: 12 }}>{standaloneHtmlLabel}</MenuItem> : null,
+  ].filter(Boolean);
 
   const withHistFlip = (
     histFlip: boolean,
@@ -9637,27 +9608,21 @@ function Show2D() {
             );
           })()}
 
-          {/* Line profile sparkline: always reserve space when profile is active */}
+          {/* Line profile sparkline */}
           {profileActive && (
-            <Box sx={{ mt: `${SPACING.XS}px`, width: "100%", maxWidth: profileCanvasWidth, boxSizing: "border-box" }}>
-              <canvas
-                ref={profileCanvasRef}
-                aria-label="Line intensity profile"
-                onMouseMove={handleProfileMouseMove}
-                onMouseLeave={handleProfileMouseLeave}
-                style={{ width: "100%", height: profileHeight, display: "block", border: `1px solid ${themeColors.border}`, borderBottom: "none", cursor: "crosshair" }}
-              />
-              {showResizeControls && (
-                <div
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    setIsResizingProfile(true);
-                    setProfileResizeStart({ y: e.clientY, height: profileHeight });
-                  }}
-                  style={{ width: "100%", height: 4, cursor: "ns-resize", borderLeft: `1px solid ${themeColors.border}`, borderRight: `1px solid ${themeColors.border}`, borderBottom: `1px solid ${themeColors.border}`, background: `linear-gradient(to bottom, ${themeColors.border}, transparent)` }}
-                />
-              )}
-            </Box>
+            <ProfileSparkline
+              canvasRef={profileCanvasRef}
+              maxWidth={profileCanvasWidth}
+              height={profileHeight}
+              onHeightChange={setProfileHeight}
+              borderColor={themeColors.border}
+              accentColor={themeColors.accent}
+              controlBg={themeColors.controlBg}
+              ariaLabel="Line intensity profile"
+              resizable={showResizeControls}
+              onMouseMove={handleProfileMouseMove}
+              onMouseLeave={handleProfileMouseLeave}
+            />
           )}
 
           {/* Controls: two rows left + histogram right, ROI below */}

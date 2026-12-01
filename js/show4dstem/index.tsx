@@ -39,7 +39,7 @@ import KeyboardArrowUpIcon from "@mui/icons-material/KeyboardArrowUp";
 import DragIndicatorIcon from "@mui/icons-material/DragIndicator";
 import VisibilityOffIcon from "@mui/icons-material/VisibilityOff";
 import { useTheme, WIDGET_UI_FONT as SHOW4DSTEM_UI_FONT, WIDGET_TYPOGRAPHY as typography } from "../theme";
-import { SPACING, controlRow, compactButton, switchStyles, upwardMenuProps, controlPanel, reorderBadgeSx, panelStarButtonSx } from "../controlStyles";
+import { SPACING, controlRow, compactButton, switchStyles, themedMenuProps as createThemedMenuProps, controlPanel, reorderBadgeSx, panelStarButtonSx } from "../controlStyles";
 import { COLORMAPS, COLORMAP_NAMES, GPUColormapEngine, applyColormap, reverseLut } from "../display/colormaps";
 import { DisplayFFT, getDisplayFFT, fft2dAsync, fftshift, computeMagnitude, autoEnhanceFFT, nextPow2, applyHannWindow2D, fftClickReadout, zeroPadTopLeft } from "../display/fft";
 import { GPUFftDisplayEngine, type FftDisplayOptions } from "../display/fftDisplay";
@@ -86,6 +86,7 @@ import { useModelCommLive } from "../shared/commLive";
 import { InfoTooltip } from "../shared/InfoTooltip";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
 import { KeyboardShortcuts } from "../shared/KeyboardShortcuts";
+import { ProfileSparkline } from "../shared/ProfileSparkline";
 import { HTML_EXPORT_OVERHEAD_BYTES, exportTitleSlug, formatEstimatedHtmlBytes, formatEstimatedHtmlSize } from "../shared/exportFormat";
 import { type PendingSave, requestHtmlExport, type SavePickerWindow, useSaveExportPayload } from "../shared/exportSave";
 import { pointToSegmentDistance, touchDistance, touchMidpoint } from "../shared/geometry";
@@ -5832,8 +5833,6 @@ function Show4DSTEM() {
   // Cleared by every new diffraction pattern without a profile line; an unchanged null must not re-render the widget.
   const [profileData, setProfileData] = useChangedState<Float32Array | null>(null);
   const [profileHeight, setProfileHeight] = React.useState(76);
-  const [isResizingProfile, setIsResizingProfile] = React.useState(false);
-  const profileResizeStart = React.useRef<{ startY: number; startHeight: number } | null>(null);
   const profileCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const profileBaseImageRef = React.useRef<ImageData | null>(null);
   const profileLayoutRef = React.useRef<ProfileLayout | null>(null);
@@ -5852,8 +5851,6 @@ function Show4DSTEM() {
   const [viProfileData, setViProfileData] = useChangedState<Float32Array | null>(null);
   const [viProfilePoints, setViProfilePoints] = React.useState<Array<{ row: number; col: number }>>([]);
   const [viProfileHeight, setViProfileHeight] = React.useState(76);
-  const [isResizingViProfile, setIsResizingViProfile] = React.useState(false);
-  const viProfileResizeStart = React.useRef<{ startY: number; startHeight: number } | null>(null);
   const viProfileCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const viProfileBaseImageRef = React.useRef<ImageData | null>(null);
   const viProfileLayoutRef = React.useRef<ProfileLayout | null>(null);
@@ -7620,29 +7617,6 @@ function Show4DSTEM() {
     restoreProfileBase(profileCanvasRef.current, profileBaseImageRef.current);
   }, []);
 
-  // DP Profile resize handlers
-  React.useEffect(() => {
-    if (!isResizingProfile) return;
-    const handleMouseMove = (event: MouseEvent) => {
-      if (!profileResizeStart.current) return;
-      const deltaY = event.clientY - profileResizeStart.current.startY;
-      const newHeight = Math.max(40, Math.min(300, profileResizeStart.current.startHeight + deltaY));
-      setProfileHeight(newHeight);
-    };
-    const handleMouseUp = () => {
-      setIsResizingProfile(false);
-      profileResizeStart.current = null;
-    };
-    document.addEventListener("pointermove", handleMouseMove);
-    document.addEventListener("pointerup", handleMouseUp);
-    document.addEventListener("pointercancel", handleMouseUp);
-    return () => {
-      document.removeEventListener("pointermove", handleMouseMove);
-      document.removeEventListener("pointerup", handleMouseUp);
-      document.removeEventListener("pointercancel", handleMouseUp);
-    };
-  }, [isResizingProfile]);
-
   // ── VI Profile sparkline rendering ──
   React.useEffect(() => {
     const canvas = viProfileCanvasRef.current;
@@ -7677,29 +7651,6 @@ function Show4DSTEM() {
   const handleViProfileMouseLeave = React.useCallback(() => {
     restoreProfileBase(viProfileCanvasRef.current, viProfileBaseImageRef.current);
   }, []);
-
-  // VI Profile resize handlers
-  React.useEffect(() => {
-    if (!isResizingViProfile) return;
-    const handleMouseMove = (event: MouseEvent) => {
-      if (!viProfileResizeStart.current) return;
-      const deltaY = event.clientY - viProfileResizeStart.current.startY;
-      const newHeight = Math.max(40, Math.min(300, viProfileResizeStart.current.startHeight + deltaY));
-      setViProfileHeight(newHeight);
-    };
-    const handleMouseUp = () => {
-      setIsResizingViProfile(false);
-      viProfileResizeStart.current = null;
-    };
-    document.addEventListener("pointermove", handleMouseMove);
-    document.addEventListener("pointerup", handleMouseUp);
-    document.addEventListener("pointercancel", handleMouseUp);
-    return () => {
-      document.removeEventListener("pointermove", handleMouseMove);
-      document.removeEventListener("pointerup", handleMouseUp);
-      document.removeEventListener("pointercancel", handleMouseUp);
-    };
-  }, [isResizingViProfile]);
 
   // Generic zoom handler
   const createZoomHandler = (
@@ -8824,10 +8775,10 @@ function Show4DSTEM() {
     "&:hover .MuiOutlinedInput-notchedOutline": { borderColor: themeColors.accent },
   }), [themeColors]);
 
-  const themedMenuProps = React.useMemo(() => ({
-    ...upwardMenuProps,
-    slotProps: { paper: { sx: { bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } } },
-  }), [themeColors]);
+  const themedMenuProps = React.useMemo(
+    () => createThemedMenuProps(themeColors, { upward: true }),
+    [themeColors],
+  );
   const statsBarSx = {
     mt: `${SPACING.XS}px`,
     px: 1,
@@ -10137,22 +10088,18 @@ function Show4DSTEM() {
 
           {/* Profile sparkline */}
           {profileActive && (
-            <Box sx={{ mt: `${SPACING.XS}px`, width: "100%", maxWidth: canvasSize, boxSizing: "border-box", ...mobileImageBoxSx }}>
-              <canvas
-                ref={profileCanvasRef}
-                onMouseMove={handleProfileMouseMove}
-                onMouseLeave={handleProfileMouseLeave}
-                style={{ width: "100%", height: profileHeight, display: "block", border: `1px solid ${themeColors.border}`, borderBottom: "none", cursor: "crosshair" }}
-              />
-              <Box
-                onPointerDown={(event) => {
-                  event.preventDefault();
-                  setIsResizingProfile(true);
-                  profileResizeStart.current = { startY: event.clientY, startHeight: profileHeight };
-                }}
-                sx={{ width: "100%", height: 4, cursor: "ns-resize", position: "relative", touchAction: "none", "@media (pointer: coarse)": { "&::before": { content: '""', position: "absolute", left: 0, right: 0, top: -20, bottom: -20 } }, borderTop: `1px solid ${themeColors.border}`, borderLeft: `1px solid ${themeColors.border}`, borderRight: `1px solid ${themeColors.border}`, borderBottom: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg, "&:hover": { bgcolor: themeColors.accent } }}
-              />
-            </Box>
+            <ProfileSparkline
+              canvasRef={profileCanvasRef}
+              maxWidth={canvasSize}
+              height={profileHeight}
+              onHeightChange={setProfileHeight}
+              borderColor={themeColors.border}
+              accentColor={themeColors.accent}
+              controlBg={themeColors.controlBg}
+              onMouseMove={handleProfileMouseMove}
+              onMouseLeave={handleProfileMouseLeave}
+              containerSx={mobileImageBoxSx}
+            />
           )}
 
           {/* DP Controls - two rows with histogram on right */}
@@ -10525,22 +10472,18 @@ function Show4DSTEM() {
 
           {/* VI Profile sparkline */}
           {!compareMode && viProfileActive && (
-            <Box sx={{ mt: `${SPACING.XS}px`, width: "100%", maxWidth: viCanvasWidth, boxSizing: "border-box", ...mobileImageBoxSx }}>
-              <canvas
-                ref={viProfileCanvasRef}
-                onMouseMove={handleViProfileMouseMove}
-                onMouseLeave={handleViProfileMouseLeave}
-                style={{ width: "100%", height: viProfileHeight, display: "block", border: `1px solid ${themeColors.border}`, borderBottom: "none", cursor: "crosshair" }}
-              />
-              <Box
-                onPointerDown={(event) => {
-                  event.preventDefault();
-                  setIsResizingViProfile(true);
-                  viProfileResizeStart.current = { startY: event.clientY, startHeight: viProfileHeight };
-                }}
-                sx={{ width: "100%", height: 4, cursor: "ns-resize", position: "relative", touchAction: "none", "@media (pointer: coarse)": { "&::before": { content: '""', position: "absolute", left: 0, right: 0, top: -20, bottom: -20 } }, borderTop: `1px solid ${themeColors.border}`, borderLeft: `1px solid ${themeColors.border}`, borderRight: `1px solid ${themeColors.border}`, borderBottom: `1px solid ${themeColors.border}`, bgcolor: themeColors.controlBg, "&:hover": { bgcolor: themeColors.accent } }}
-              />
-            </Box>
+            <ProfileSparkline
+              canvasRef={viProfileCanvasRef}
+              maxWidth={viCanvasWidth}
+              height={viProfileHeight}
+              onHeightChange={setViProfileHeight}
+              borderColor={themeColors.border}
+              accentColor={themeColors.accent}
+              controlBg={themeColors.controlBg}
+              onMouseMove={handleViProfileMouseMove}
+              onMouseLeave={handleViProfileMouseLeave}
+              containerSx={mobileImageBoxSx}
+            />
           )}
 
           {/* VI Controls - Two rows with histogram on right */}
@@ -10770,7 +10713,7 @@ function Show4DSTEM() {
                 style={{ position: "absolute", width: "100%", height: "100%", touchAction: "none", cursor: isDraggingFFT ? "grabbing" : "grab" }}
               />
               {fftPanelLoading && renderPanelLoadingOverlay("Loading FFT")}
-              {panelChromeVisible && <Box data-show4dstem-resize="vi" aria-label="Resize image panel" onPointerDown={event => handleCanvasResizeStart(event, "vi")} sx={{ position: "absolute", bottom: 0, right: 0, width: 16, height: 16, cursor: "nwse-resize", opacity: 0.6, touchAction: "none", "@media (pointer: coarse)": { opacity: 0.9, "&::before": { content: '""', position: "absolute", inset: -14 } }, background: `linear-gradient(135deg, transparent 50%, ${themeColors.accent} 50%)`, "&:hover": { opacity: 1 } }} />}
+              {renderCornerResize("vi", "Resize image panel")}
             </Box>
 
             {/* FFT Stats Bar */}

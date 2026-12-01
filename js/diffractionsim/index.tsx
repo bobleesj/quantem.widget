@@ -25,7 +25,7 @@ import { ThemeColors, WIDGET_UI_FONT, useTheme } from "../theme";
 import { COLORMAP_NAMES } from "../display/colormaps";
 import { downloadBlob, extractBytes, preserveRestoredWidgetModelsOnSave } from "../format";
 import { findDataRange, sliderRange } from "../display/stats";
-import { SPACING, compactButton as sharedCompactButton, sliderStyles } from "../controlStyles";
+import { SPACING, compactButton as sharedCompactButton, sliderStyles, themedMenuProps as createThemedMenuProps } from "../controlStyles";
 import { Histogram } from "../shared/Histogram";
 import { useCanvasRepaintSignal } from "../canvasLifecycle";
 import { useHideStaticFallback } from "../staticFallback";
@@ -689,10 +689,7 @@ function DiffSim() {
     "&:hover .MuiOutlinedInput-notchedOutline": { borderColor: colors.accent },
     "&.Mui-disabled": { color: colors.textMuted, "& .MuiSelect-select": { WebkitTextFillColor: colors.textMuted } },
   };
-  const themedMenuProps = {
-    ...downwardMenuProps,
-    PaperProps: { sx: { bgcolor: colors.controlBg, color: colors.text, border: `1px solid ${colors.border}` } },
-  };
+  const themedMenuProps = createThemedMenuProps(colors, { extra: downwardMenuProps });
   const toggleGroup = {
     "& .MuiToggleButton-root": {
       px: 1, py: 0.25, fontSize: 11, textTransform: "none", color: colors.text, borderColor: colors.border, bgcolor: colors.controlBg,

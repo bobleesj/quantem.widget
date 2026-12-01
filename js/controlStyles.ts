@@ -44,6 +44,25 @@ export const upwardMenuProps = {
   sx: { zIndex: 9999 },
 };
 
+/** Shared theme-aware Menu/Select paper props. */
+export function themedMenuProps(
+  colors: { controlBg: string; text: string; border: string; bg?: string },
+  options: {
+    upward?: boolean;
+    paperSx?: Record<string, unknown>;
+    extra?: Record<string, unknown>;
+  } = {},
+) {
+  const sx = {
+    bgcolor: colors.controlBg,
+    color: colors.text,
+    border: `1px solid ${colors.border}`,
+    ...options.paperSx,
+  };
+  const base = options.upward ? upwardMenuProps : { sx: { zIndex: 9999 } };
+  return { ...base, ...options.extra, slotProps: { paper: { sx } } };
+}
+
 export const controlPanel = {
   select: { minWidth: 90, fontFamily: WIDGET_UI_FONT, fontSize: 11, "& .MuiSelect-select": { py: 0.5 } },
 };

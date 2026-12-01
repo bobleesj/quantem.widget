@@ -38,11 +38,11 @@ import FileDownloadIcon from "@mui/icons-material/FileDownload";
 import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import { useTheme, WIDGET_UI_FONT, WIDGET_TYPOGRAPHY as typography, type ThemeColors } from "../theme";
-import { SPACING, switchStyles } from "../controlStyles";
+import { SPACING, switchStyles, themedMenuProps as createThemedMenuProps } from "../controlStyles";
 import { downloadBlob, extractFloat32, formatNumber } from "../format";
-import { computeHistogramFromBytes, percentileClip, percentileWindow } from "../display/stats";
+import { percentileClip, percentileWindow } from "../display/stats";
+import { Histogram as SharedHistogram } from "../shared/Histogram";
 import { DisplayStatsWorker, frameStats, type FrameStats } from "../display/displayStats";
-import { histogramBarHeights } from "./histogram";
 import { createPanelFrames, type PanelFrame } from "./panelFrames";
 import { useChangedState, useStoreValue, type ValueStore } from "../shared/valueStore";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
@@ -522,79 +522,27 @@ function Histogram({
   frame: frameStore, vminPct, vmaxPct, onRangeChange,
   width = 110, height = 40, logCounts = false, tc,
 }: HistogramProps) {
-  const canvasRef = React.useRef<HTMLCanvasElement>(null);
   const frame = useStoreValue(frameStore);
   const { min: dataMin, max: dataMax } = frame;
-  // The display worker bins each frame once; a frame painted without them is binned here.
-  const bins = React.useMemo(() => frame.displayBins ?? computeHistogramFromBytes(frame.data), [frame]);
-
-  React.useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = width * dpr;
-    canvas.height = height * dpr;
-    ctx.scale(dpr, dpr);
-    ctx.fillStyle = tc.bgAlt;
-    ctx.fillRect(0, 0, width, height);
-
-    const displayBins = 64;
-    const heights = histogramBarHeights(
-      bins, displayBins, logCounts ? "log" : "linear", frame.finiteCount ?? frame.data?.length ?? 0,
-    );
-    const barWidth = width / displayBins;
-    const vminBin = Math.floor((vminPct / 100) * displayBins);
-    const vmaxBin = Math.floor((vmaxPct / 100) * displayBins);
-
-    for (let i = 0; i < displayBins; i++) {
-      const barH = heights[i] * (height - 2);
-      const inRange = i >= vminBin && i <= vmaxBin;
-      ctx.fillStyle = inRange ? tc.textMuted : tc.border;
-      ctx.fillRect(i * barWidth + 0.5, height - barH, Math.max(1, barWidth - 1), barH);
-    }
-  }, [bins, frame.finiteCount, frame.data, logCounts, vminPct, vmaxPct, width, height, tc]);
-
   return (
-    <Box sx={{ display: "flex", flexDirection: "column", gap: 0.25 }}>
-      <canvas
-        ref={canvasRef}
-        role="img"
-        aria-label={logCounts ? "FFT intensity histogram with logarithmic counts" : "Intensity histogram with linear counts"}
-        onDoubleClick={() => onRangeChange(1, 99)}
-        style={{ width, height, border: `1px solid ${tc.border}`, cursor: "pointer" }}
-      />
-      <Slider
-        value={[vminPct, vmaxPct]}
-        disableSwap
-        onChange={(_, value) => {
-          const [lo, hi] = value as number[];
-          onRangeChange(Math.min(lo, hi - 1), Math.max(hi, lo + 1));
-        }}
-        min={0} max={100} size="small"
-        valueLabelDisplay="auto"
-        valueLabelFormat={(pct) => {
-          const val = dataMin + (pct / 100) * (dataMax - dataMin);
-          return formatStat(val);
-        }}
-        sx={{
-          width, py: 0,
-          "& .MuiSlider-thumb": { width: 8, height: 8 },
-          "& .MuiSlider-rail": { height: 2 },
-          "& .MuiSlider-track": { height: 2 },
-          "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px" },
-        }}
-      />
-      <Box sx={{ display: "flex", justifyContent: "space-between", width }}>
-        <Typography sx={{ fontSize: 8, fontFamily: "monospace", opacity: 0.6, lineHeight: 1 }}>
-          {formatStat(dataMin + (vminPct / 100) * (dataMax - dataMin))}
-        </Typography>
-        <Typography sx={{ fontSize: 8, fontFamily: "monospace", opacity: 0.6, lineHeight: 1 }}>
-          {formatStat(dataMin + (vmaxPct / 100) * (dataMax - dataMin))}
-        </Typography>
-      </Box>
-    </Box>
+    <SharedHistogram
+      bins={frame.displayBins}
+      data={frame.data}
+      vminPct={vminPct}
+      vmaxPct={vmaxPct}
+      onRangeChange={onRangeChange}
+      width={width}
+      height={height}
+      dataMin={dataMin}
+      dataMax={dataMax}
+      logCounts={logCounts}
+      finiteCount={frame.finiteCount ?? frame.data?.length ?? 0}
+      onDoubleClick={() => onRangeChange(1, 99)}
+      formatTick={formatStat}
+      labelFontFamily="monospace"
+      sliderInset={0}
+      palette={{ bg: tc.bgAlt, barActive: tc.textMuted, barInactive: tc.border, border: tc.border }}
+    />
   );
 }
 
@@ -4204,18 +4152,11 @@ function Explore() {
       alignItems: "center",
     },
   };
-  const themedMenuPaper = {
-    sx: {
-      bgcolor: tc.bgAlt,
-      color: tc.text,
-      border: `1px solid ${tc.border}`,
-      "& .MuiMenuItem-root": {
-        ...typography.label,
-        minHeight: 28,
-      },
-    },
-  };
-  const themedMenuProps = { slotProps: { paper: themedMenuPaper } };
+  const themedMenuProps = createThemedMenuProps(
+    { controlBg: tc.bgAlt, text: tc.text, border: tc.border },
+    { paperSx: { "& .MuiMenuItem-root": { ...typography.label, minHeight: 28 } } },
+  );
+  const themedMenuPaper = themedMenuProps.slotProps.paper;
   const rangeInputSx = {
     width: 66,
     height: 22,
@@ -4288,6 +4229,10 @@ function Explore() {
     onEnable: () => { setCropSelecting(false); setFFTPlacement("inset"); },
     closeSettings: () => setSettingsAnchor(null),
     available: !tuning || !localTiltJson || JSON.stringify(JSON.parse(localTiltJson).scan_shape) === JSON.stringify([scanRows, scanCols]) });
+  const sharedPanel = {
+    size: shownPanel, tc, showResize: showResize !== false, showScaleBar: showScaleBar !== false,
+    showPanelTitle: showPanelTitle !== false, onResizeStart: startResize,
+  };
 
   return (
     <Box
@@ -4555,9 +4500,9 @@ function Explore() {
       <Box data-showptycho-images sx={{display:localTiltEnabled?'grid':'flex',flexWrap:'wrap',gap:`${PANEL_GAP}px`,
         gridTemplateColumns:`repeat(${columns}, ${shownPanel+2}px)`,maxWidth:'100%'}}>
         <ImagePanel
-          offscreen={phaseOff} label={localTiltEnabled ? "Overview" : "Phase"} size={shownPanel} tc={tc}
+          {...sharedPanel}
+          offscreen={phaseOff} label={localTiltEnabled ? "Overview" : "Phase"}
           zoom={phaseZoom} onZoomChange={setPhaseZoom}
-          showResize={showResize !== false} showScaleBar={showScaleBar !== false} showPanelTitle={showPanelTitle !== false} onResizeStart={startResize}
           pixelSize={pixelSize} imageWidth={rawPhaseRef.current?.w}
           rawData={phaseFrameData}
           smooth={smooth}
@@ -4584,9 +4529,9 @@ function Explore() {
         />
         {extraRealViews.amp && (
           <ImagePanel
-            offscreen={ampOff} label="Amplitude" size={shownPanel} tc={tc}
+            {...sharedPanel}
+            offscreen={ampOff} label="Amplitude"
             zoom={ampZoom} onZoomChange={setAmpZoom}
-            showResize={showResize !== false} showScaleBar={showScaleBar !== false} showPanelTitle={showPanelTitle !== false} onResizeStart={startResize}
             pixelSize={pixelSize} imageWidth={rawPhaseRef.current?.w}
             rawData={ampFrameData}
             smooth={smooth}
@@ -4594,9 +4539,9 @@ function Explore() {
         )}
         {extraRealViews.complex && (
           <ImagePanel
-            offscreen={complexOff} label="Complex" size={shownPanel} tc={tc}
+            {...sharedPanel}
+            offscreen={complexOff} label="Complex"
             zoom={complexZoom} onZoomChange={setComplexZoom}
-            showResize={showResize !== false} showScaleBar={showScaleBar !== false} showPanelTitle={showPanelTitle !== false} onResizeStart={startResize}
             pixelSize={pixelSize} imageWidth={rawPhaseRef.current?.w}
             rawData={ampDataRef.current?.data}
             smooth={smooth}
@@ -4604,10 +4549,10 @@ function Explore() {
         )}
         {fftAsPanel && (
           <ImagePanel
-            offscreen={fftOff} label="FFT" size={shownPanel} tc={tc}
+            {...sharedPanel}
+            offscreen={fftOff} label="FFT"
             zoom={fftView} resetZoom={fftReset}
             onZoomChange={view => setFFTZoom({ ...view, zoom: view.zoom / fftAutoZoom })}
-            showResize={showResize !== false} showScaleBar={showScaleBar !== false} showPanelTitle={showPanelTitle !== false} onResizeStart={startResize}
             pixelSize={fftPixelSize} realSpacePixelSize={fftRealPixelSize}
             imageWidth={fftMagRef.current?.w} isFFT
             rawData={fftFrameData}

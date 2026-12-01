@@ -34,7 +34,7 @@ import {
   sliderStyles,
   SPACING,
   switchStyles,
-  upwardMenuProps,
+  themedMenuProps as createThemedMenuProps,
 } from "../controlStyles";
 import { useTheme, WIDGET_UI_FONT } from "../theme";
 import {
@@ -2237,12 +2237,10 @@ function Show3DVolume() {
   const histogramW = 110;
   const histogramH = controlRowHeight * 2 + SPACING.XS;
 
-  const themedMenuProps = {
-    ...upwardMenuProps,
-    slotProps: {
-      paper: { sx: { borderRadius: "4px", fontFamily: WIDGET_UI_FONT, bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } },
-    },
-  };
+  const themedMenuProps = createThemedMenuProps(themeColors, {
+    upward: true,
+    paperSx: { borderRadius: "4px", fontFamily: WIDGET_UI_FONT },
+  });
 
   const activeClipRangeSliderSx = {
     ...sliderStyles.small,

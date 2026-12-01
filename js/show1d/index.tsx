@@ -30,10 +30,10 @@ import { findDataRange, percentileClip } from "../display/stats";
 import { applyHannWindow2D, autoEnhanceFFT, getDisplayFFT, nextPow2, shiftedMagnitude } from "../display/fft";
 import { formatScaleLabel, roundToNiceValue } from "../figure";
 import { useTheme, WIDGET_UI_FONT } from "../theme";
-import { compactButton, controlRow, sliderStyles, switchStyles, controlPanel } from "../controlStyles";
+import { compactButton, controlRow, sliderStyles, switchStyles, controlPanel, themedMenuProps as createThemedMenuProps } from "../controlStyles";
 import { DEFAULT_TICK_FACTORS, niceTicks as sharedNiceTicks } from "../shared/ticks";
 import { exportTitleSlug, formatEstimatedHtmlSize, formatSavedBytes } from "../shared/exportFormat";
-import { HTML_PICKER_TYPE, type PendingSave, pickSaveHandle, useSaveExportPayload } from "../shared/exportSave";
+import { type PendingSave, requestHtmlExport, useSaveExportPayload } from "../shared/exportSave";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
 import { pointToSegmentDistance } from "../shared/geometry";
 import { columnStarts, indexTraces, pointWindow, traceToPath, yExtent } from "./traceIndex";
@@ -2709,20 +2709,10 @@ function Show1DWidget() {
     "& .MuiOutlinedInput-notchedOutline": { borderColor: themeColors.border },
     "&:hover .MuiOutlinedInput-notchedOutline": { borderColor: themeColors.accent },
   };
-  const themedTopMenuPaper = { sx: { bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } };
-  const snapshotControlMenuProps = {
-    slotProps: {
-      paper: {
-        sx: {
-          bgcolor: themeColors.controlBg,
-          color: themeColors.text,
-          border: "none",
-          boxShadow: "0 8px 24px rgba(15, 23, 42, 0.14)",
-        },
-      },
-    },
-    sx: { zIndex: 9999 },
-  };
+  const themedTopMenuPaper = createThemedMenuProps(themeColors).slotProps.paper;
+  const snapshotControlMenuProps = createThemedMenuProps(themeColors, {
+    paperSx: { border: "none", boxShadow: "0 8px 24px rgba(15, 23, 42, 0.14)" },
+  });
   const toolbarLabelSx = { ...typography.label, fontSize: 10, color: themeColors.textMuted };
   const selectedGroupRef = React.useRef(selectedGroup);
 
@@ -3787,15 +3777,14 @@ function Show1DWidget() {
       setLocalExportStatus("HTML export requires a live Python kernel");
       return;
     }
-    const filename = makeExportFilename(title, nTraces, nPoints, "html");
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    setExportBusy(true);
-    setLocalExportStatus("Choose export location...");
-    const handle = await pickSaveHandle(filename, HTML_PICKER_TYPE, setExportBusy, setLocalExportStatus);
-    if (handle === undefined) return;
-    pendingExportRef.current = { id, filename, handle };
-    setLocalExportStatus(`Preparing ${filename}...`);
-    setExportRequest(JSON.stringify({ id, filename, download: true }));
+    return requestHtmlExport({
+      filename: makeExportFilename(title, nTraces, nPoints, "html"),
+      pendingRef: pendingExportRef,
+      setExportRequest,
+      setBusy: setExportBusy,
+      setStatus: setLocalExportStatus,
+      payload: {},
+    });
   }, [exportEnabled, labels, nPoints, nTraces, setExportRequest, title, xData, xLabel, xUnit, yData, yLabel, yUnit]);
 
   const snapshotSliderMarks = React.useMemo(() => {

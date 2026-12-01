@@ -3,7 +3,7 @@
  * depth-cued clip-box wireframe, 3D orientation axes triad, orthographic Å/nm scale bar,
  * pinned inter-atomic distance measurement, and 0 px borderless multi-panel export.
  */
-import { type CameraState, computeVolumeViewProj } from "../show3dslices/webgpu-volume";
+import { type CameraState, computeVolumeViewProj, projectWorldWithMatrix } from "../show3dslices/webgpu-volume";
 import { formatScaleLabel, roundToNiceValue } from "../figure";
 import { formatNumber } from "../format";
 import { WIDGET_UI_FONT } from "../theme";
@@ -73,30 +73,6 @@ interface ProjectedPoint {
   y: number;
   depth: number;
   visible: boolean;
-}
-
-function projectWorldWithMatrix(
-  viewProj: Float32Array,
-  wx: number,
-  wy: number,
-  wz: number,
-  widthCss: number,
-  heightCss: number,
-): ProjectedPoint {
-  const cx = viewProj[0] * wx + viewProj[4] * wy + viewProj[8] * wz + viewProj[12];
-  const cy = viewProj[1] * wx + viewProj[5] * wy + viewProj[9] * wz + viewProj[13];
-  const cz = viewProj[2] * wx + viewProj[6] * wy + viewProj[10] * wz + viewProj[14];
-  const cw = viewProj[3] * wx + viewProj[7] * wy + viewProj[11] * wz + viewProj[15];
-  if (cw <= 1e-5) {
-    return { x: 0, y: 0, depth: 1, visible: false };
-  }
-  const ndcX = cx / cw;
-  const ndcY = cy / cw;
-  const ndcZ = cz / cw;
-  const x = (ndcX * 0.5 + 0.5) * widthCss;
-  const y = (0.5 - ndcY * 0.5) * heightCss;
-  const visible = ndcZ >= -1.2 && ndcZ <= 1.2 && x >= -64 && x <= widthCss + 64 && y >= -64 && y <= heightCss + 64;
-  return { x, y, depth: ndcZ, visible };
 }
 
 function projectVoxelWithMatrix(
