@@ -27,7 +27,15 @@ import Stack from "@mui/material/Stack";
 import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 import PauseIcon from "@mui/icons-material/Pause";
 import FastRewindIcon from "@mui/icons-material/FastRewind";
-import { sliderStyles, SPACING, switchStyles, upwardMenuProps } from "../controlStyles";
+import {
+  compactButton as sharedCompactButton,
+  controlPanel as sharedControlPanel,
+  controlRow as sharedControlRow,
+  sliderStyles,
+  SPACING,
+  switchStyles,
+  upwardMenuProps,
+} from "../controlStyles";
 import { useTheme, WIDGET_UI_FONT } from "../theme";
 import {
   CameraState,
@@ -98,15 +106,10 @@ const VOLUME_VIEW_PRESETS = [
 ] as const;
 
 const compactButton = {
-  borderRadius: 0,
-  fontSize: 10,
-  textTransform: "none" as const,
+  ...sharedCompactButton,
+  fontFamily: WIDGET_UI_FONT,
   letterSpacing: 0,
   whiteSpace: "nowrap" as const,
-  py: 0.25,
-  px: 1,
-  minWidth: 0,
-  "&.Mui-disabled": { color: "#666", borderColor: "#444" },
 };
 
 const planeToggleButtonSx = {
@@ -114,9 +117,9 @@ const planeToggleButtonSx = {
   height: 18,
   px: 0.7,
   py: 0.1,
+  fontFamily: WIDGET_UI_FONT,
   fontSize: 10,
   lineHeight: 1,
-  borderRadius: 0,
   color: "primary.main",
   borderColor: "divider",
   textTransform: "none",
@@ -129,21 +132,15 @@ const planeToggleButtonSx = {
   "&:hover": { bgcolor: "action.hover" },
 } as const;
 
-const controlRow = {
-  display: "flex",
-  alignItems: "center",
-  gap: `${SPACING.SM}px`,
-  px: 1,
-  py: 0.5,
-  width: "fit-content",
-  whiteSpace: "nowrap" as const,
-};
+const controlRow = sharedControlRow;
 
 const controlPanel = {
+  ...sharedControlPanel,
   select: {
+    ...sharedControlPanel.select,
     minWidth: 96,
     flexShrink: 0,
-    fontSize: 11,
+    fontFamily: WIDGET_UI_FONT,
     "& .MuiSelect-select": { py: 0.5, textOverflow: "clip", overflow: "visible" },
   },
 };
@@ -2201,13 +2198,13 @@ function Show3DVolume() {
   };
   const denseSelect = {
     ...controlPanel.select,
-    borderRadius: 0,
     bgcolor: themeColors.controlBg,
     color: themeColors.text,
     height: 22,
+    fontFamily: WIDGET_UI_FONT,
     fontSize: 10,
     "& .MuiSelect-select": { py: 0.25, px: 1 },
-    "& .MuiOutlinedInput-notchedOutline": { borderRadius: 0, borderColor: themeColors.border },
+    "& .MuiOutlinedInput-notchedOutline": { borderColor: themeColors.border },
     "&:hover .MuiOutlinedInput-notchedOutline": { borderColor: themeColors.accent },
   };
   const resizeHandleSx = {
@@ -2249,7 +2246,7 @@ function Show3DVolume() {
   const themedMenuProps = {
     ...upwardMenuProps,
     slotProps: {
-      paper: { sx: { borderRadius: 0, bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } },
+      paper: { sx: { borderRadius: "4px", fontFamily: WIDGET_UI_FONT, bgcolor: themeColors.controlBg, color: themeColors.text, border: `1px solid ${themeColors.border}` } },
     },
   };
 
@@ -2258,7 +2255,7 @@ function Show3DVolume() {
     width: 76,
     minWidth: 56,
     flexShrink: 0,
-    "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px", borderRadius: 0 },
+    "& .MuiSlider-valueLabel": { fontFamily: WIDGET_UI_FONT, fontSize: 10, padding: "2px 4px", borderRadius: "3px" },
   };
 
   return (
@@ -2270,6 +2267,7 @@ function Show3DVolume() {
       onKeyDown={handleKeyDown}
       sx={{
         p: { xs: 0.75, sm: 1 },
+        borderRadius: "2px",
         bgcolor: themeColors.bg,
         color: themeColors.text,
         fontFamily: WIDGET_UI_FONT,
@@ -2347,7 +2345,7 @@ function Show3DVolume() {
 
         <Box sx={{ ...controlRow, py: 0, px: 0, minHeight: 22, flexWrap: "wrap", maxWidth: "100%" }}>
           {statusMessage && (
-            <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
+            <Typography sx={{ fontSize: 10, fontFamily: "inherit", fontVariantNumeric: "tabular-nums", color: themeColors.textMuted }}>
               {statusMessage}
             </Typography>
           )}
@@ -2560,19 +2558,23 @@ function Show3DVolume() {
           onPointerLeave={() => setStageHovered(false)}
           sx={{ position: "relative", display: "flex", flexWrap: "nowrap", alignItems: "flex-start", gap: 0, width: "fit-content", maxWidth: "100%" }}
         >
-          {chromeHidden && showControls && (
+          {chromeHidden && showControls && (() => {
+            const hasPanelHeader = diffActive || visiblePanelIndices.some((pIdx) => Boolean(panelTitles?.[pIdx] ?? (multiPanel ? `Panel ${pIdx + 1}` : "")));
+            return (
             <Box
               data-testid="floating-stage-controls"
               sx={{
                 position: "absolute",
-                top: 6,
-                right: 6,
+                top: hasPanelHeader ? 24 : 8,
+                left: "50%",
+                transform: "translateX(-50%)",
                 zIndex: 12,
                 display: "flex",
                 alignItems: "center",
                 gap: 0.5,
                 px: 0.75,
                 py: 0.25,
+                borderRadius: "3px",
                 bgcolor: "rgba(11, 13, 18, 0.78)",
                 backdropFilter: "blur(6px)",
                 border: "1px solid rgba(255, 255, 255, 0.16)",
@@ -2584,7 +2586,7 @@ function Show3DVolume() {
               }}
             >
               {turntable && (
-                <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.accent, whiteSpace: "nowrap" }}>
+                <Typography sx={{ fontSize: 10, fontVariantNumeric: "tabular-nums", color: themeColors.accent, whiteSpace: "nowrap" }}>
                   {getAnimationPresetMeta(resolvedAnimPreset).label}
                 </Typography>
               )}
@@ -2617,7 +2619,8 @@ function Show3DVolume() {
                 Controls
               </Button>
             </Box>
-          )}
+            );
+          })()}
           {visiblePanelIndices.map((pIdx, slotIdx) => {
             const pTitle = panelTitles?.[pIdx] ?? (multiPanel ? `Panel ${pIdx + 1}` : "");
             const panelMarkerCount = (markers || []).filter((m) => m.panel === undefined || m.panel === null || m.panel === pIdx).length;
@@ -2631,7 +2634,7 @@ function Show3DVolume() {
                       {pTitle}
                     </Typography>
                     {panelMarkerCount > 0 && showMarkers && (
-                      <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted, whiteSpace: "nowrap", flexShrink: 0 }}>
+                      <Typography sx={{ fontSize: 10, fontFamily: "inherit", fontVariantNumeric: "tabular-nums", color: themeColors.textMuted, whiteSpace: "nowrap", flexShrink: 0 }}>
                         {panelMarkerCount} sites
                       </Typography>
                     )}
@@ -2683,10 +2686,11 @@ function Show3DVolume() {
                         left: 4,
                         px: 0.75,
                         py: 0.25,
+                        borderRadius: "3px",
                         bgcolor: "rgba(0, 0, 0, 0.78)",
                         color: "#fff",
                         fontSize: 10,
-                        fontFamily: "monospace",
+                        fontVariantNumeric: "tabular-nums",
                         pointerEvents: "none",
                       }}
                     >
@@ -2711,7 +2715,7 @@ function Show3DVolume() {
                   {resolvedDiffMode === "signed" ? "Diff" : "|B−A|"}
                 </Typography>
                 {diffResult && (
-                  <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted, whiteSpace: "nowrap", flexShrink: 0 }}>
+                  <Typography sx={{ fontSize: 10, fontFamily: "inherit", fontVariantNumeric: "tabular-nums", color: themeColors.textMuted, whiteSpace: "nowrap", flexShrink: 0 }}>
                     RMSE {formatPlainDecimal(diffResult.rmse, 3)} · r={diffResult.pearsonR.toFixed(3)}
                   </Typography>
                 )}
@@ -2915,10 +2919,11 @@ function Show3DVolume() {
                 slotProps={{
                   paper: {
                     sx: {
-                      borderRadius: 0,
+                      borderRadius: "4px",
                       p: 1.25,
                       width: 210,
                       maxWidth: "92vw",
+                      fontFamily: WIDGET_UI_FONT,
                       bgcolor: themeColors.controlBg,
                       color: themeColors.text,
                       border: `1px solid ${themeColors.border}`,
@@ -2991,7 +2996,7 @@ function Show3DVolume() {
                   max={20}
                   step={0.02}
                   ariaLabel="Physical Z slice stretch"
-                  sx={{ ...sliderStyles.small, width: 72, "& .MuiSlider-valueLabel": { fontSize: 10, padding: "2px 4px", borderRadius: 0 } }}
+                  sx={{ ...sliderStyles.small, width: 72, "& .MuiSlider-valueLabel": { fontFamily: WIDGET_UI_FONT, fontSize: 10, padding: "2px 4px", borderRadius: "3px" } }}
                   onLiveChange={(val) => {
                     liveParamsRef.current.sliceStretch = val;
                     scheduleRender(true);
@@ -3076,10 +3081,11 @@ function Show3DVolume() {
                 slotProps={{
                   paper: {
                     sx: {
-                      borderRadius: 0,
+                      borderRadius: "4px",
                       p: 1.25,
                       width: 260,
                       maxWidth: "92vw",
+                      fontFamily: WIDGET_UI_FONT,
                       bgcolor: themeColors.controlBg,
                       color: themeColors.text,
                       border: `1px solid ${themeColors.border}`,
@@ -3116,7 +3122,7 @@ function Show3DVolume() {
                     </Button>
                   </Box>
                   {detectStatus && (
-                    <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
+                    <Typography sx={{ fontSize: 10, fontFamily: "inherit", fontVariantNumeric: "tabular-nums", color: themeColors.textMuted }}>
                       {detectStatus}
                     </Typography>
                   )}
@@ -3155,7 +3161,7 @@ function Show3DVolume() {
                   <Box>
                     <Box sx={{ display: "flex", justifyContent: "space-between" }}>
                       <Typography sx={controlLabel}>Sensitivity</Typography>
-                      <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{Math.round(detectSensitivity * 100)}%</Typography>
+                      <Typography sx={{ fontSize: 10, fontFamily: "inherit", fontVariantNumeric: "tabular-nums" }}>{Math.round(detectSensitivity * 100)}%</Typography>
                     </Box>
                     <Slider
                       size="small"
@@ -3183,7 +3189,7 @@ function Show3DVolume() {
                     <Box>
                       <Box sx={{ display: "flex", justifyContent: "space-between" }}>
                         <Typography sx={controlLabel}>Min spacing (vx)</Typography>
-                        <Typography sx={{ fontSize: 10, fontFamily: "monospace" }}>{detectMinSpacing.toFixed(1)}</Typography>
+                        <Typography sx={{ fontSize: 10, fontFamily: "inherit", fontVariantNumeric: "tabular-nums" }}>{detectMinSpacing.toFixed(1)}</Typography>
                       </Box>
                       <Slider
                         size="small"
@@ -3255,6 +3261,7 @@ function Show3DVolume() {
             theme={themeInfo.theme}
             width={histogramW}
             height={histogramH}
+            labelFontFamily={WIDGET_UI_FONT}
             onRangePreview={(lo, hi) => {
               liveParamsRef.current.vminPct = lo;
               liveParamsRef.current.vmaxPct = hi;
@@ -3418,7 +3425,7 @@ function Show3DVolume() {
           >
             A↔B
           </Button>
-          <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
+          <Typography sx={{ fontSize: 10, fontFamily: "inherit", fontVariantNumeric: "tabular-nums", color: themeColors.textMuted }}>
             RMSE {formatPlainDecimal(diffResult.rmse, 4)} · MAE {formatPlainDecimal(diffResult.mae, 4)} · r={diffResult.pearsonR.toFixed(4)}
           </Typography>
         </Box>
@@ -3463,7 +3470,7 @@ function Show3DVolume() {
                     scheduleRender(false);
                   }}
                 />
-                <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.textMuted }}>
+                <Typography sx={{ fontSize: 10, fontFamily: "inherit", fontVariantNumeric: "tabular-nums", color: themeColors.textMuted }}>
                   {i0}–{i1}/{axis.total}
                 </Typography>
               </Box>

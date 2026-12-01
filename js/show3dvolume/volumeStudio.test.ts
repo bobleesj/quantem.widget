@@ -814,6 +814,16 @@ it("collapses all chrome on Hide and auto-hides controls during automatic showca
     await flushMicrotasks();
     expect(model.get("turntable")).toBe(false);
     expect(container.querySelector('button[aria-label="View tilted"]')).toBeTruthy();
+
+    // Regression guard: single WIDGET_UI_FONT everywhere (zero inline monospace)
+    const rootEl = container.querySelector(".show3dvolume-root") as HTMLElement;
+    expect(rootEl).toBeTruthy();
+    expect(getComputedStyle(rootEl).fontFamily).toContain("Segoe UI");
+    const monoNodes = Array.from(rootEl.querySelectorAll("*")).filter((node) => {
+      const ff = (node as HTMLElement).style?.fontFamily || "";
+      return ff.toLowerCase().includes("monospace");
+    });
+    expect(monoNodes.length).toBe(0);
   } finally {
     vi.useRealTimers();
   }

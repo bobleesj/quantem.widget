@@ -6,8 +6,31 @@
 import { type CameraState, computeVolumeViewProj } from "../show3dslices/webgpu-volume";
 import { formatScaleLabel, roundToNiceValue } from "../figure";
 import { formatNumber } from "../format";
+import { WIDGET_UI_FONT } from "../theme";
 import type { VolumeMarker } from "./atomDetect";
 import { getDiffColormapLut } from "./diff";
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+): void {
+  const r = Math.max(0, Math.min(radius, w * 0.5, h * 0.5));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.arcTo(x + w, y, x + w, y + r, r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+  ctx.lineTo(x + r, y + h);
+  ctx.arcTo(x, y + h, x, y + h - r, r);
+  ctx.lineTo(x, y + r);
+  ctx.arcTo(x, y, x + r, y, r);
+  ctx.closePath();
+}
 
 export interface OverlayDrawOptions {
   volumeShape: readonly [number, number, number];
@@ -289,7 +312,7 @@ function drawOrientationTriad(
   rawAxes.sort((a, b) => b.depth - a.depth);
 
   ctx.save();
-  ctx.font = "bold 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = `bold 9px ${WIDGET_UI_FONT}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   for (const ax of rawAxes) {
@@ -349,17 +372,19 @@ function drawScaleBarAndStretchBadge(
   if (Math.abs(stretch - 1) > 0.05 && widthCss >= 120 && heightCss >= 90) {
     const label = `Z×${Number(stretch.toFixed(1))}`;
     ctx.save();
-    ctx.font = "bold 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = `bold 9px ${WIDGET_UI_FONT}`;
     const tw = ctx.measureText(label).width;
     const pw = tw + 8;
     const ph = 14;
     const bx = widthCss - pw - 8;
     const by = 8;
     ctx.fillStyle = opts.darkTheme ? "rgba(11, 13, 18, 0.68)" : "rgba(255, 255, 255, 0.78)";
-    ctx.fillRect(bx, by, pw, ph);
+    drawRoundedRectPath(ctx, bx, by, pw, ph, 3);
+    ctx.fill();
     ctx.strokeStyle = opts.darkTheme ? "rgba(255, 255, 255, 0.22)" : "rgba(0, 0, 0, 0.22)";
     ctx.lineWidth = 0.8;
-    ctx.strokeRect(bx + 0.5, by + 0.5, pw - 1, ph - 1);
+    drawRoundedRectPath(ctx, bx + 0.5, by + 0.5, pw - 1, ph - 1, 3);
+    ctx.stroke();
     ctx.fillStyle = opts.darkTheme ? "#c8d0dc" : "#222";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -405,7 +430,7 @@ function drawScaleBarAndStretchBadge(
   const barY = heightCss - 15;
 
   ctx.save();
-  ctx.font = "bold 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = `bold 11px ${WIDGET_UI_FONT}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "bottom";
 
@@ -455,7 +480,7 @@ function drawCanvasColorbar(
 
   const minLabel = formatNumber(opts.colorbarMin ?? 0, 2);
   const maxLabel = formatNumber(opts.colorbarMax ?? 1, 2);
-  ctx.font = "9px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = `9px ${WIDGET_UI_FONT}`;
   ctx.textBaseline = "top";
   const labelY = y0 + barH + 3;
   const textFill = opts.darkTheme ? "#e0e0e0" : "#1e1e1e";
@@ -538,7 +563,7 @@ function drawOverlayLayer(
 
   const selectedSet = opts.selectedMarkerIndices ?? [];
   ctx.save();
-  ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = `10px ${WIDGET_UI_FONT}`;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   for (const pm of projected) {
@@ -598,13 +623,15 @@ function drawOverlayLayer(
 
         const mx = 0.5 * (pA.x + pB.x);
         const my = 0.5 * (pA.y + pB.y);
-        ctx.font = "bold 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.font = `bold 10px ${WIDGET_UI_FONT}`;
         const tw = ctx.measureText(distLabel).width;
         ctx.fillStyle = "rgba(8, 12, 18, 0.85)";
-        ctx.fillRect(mx - tw * 0.5 - 4, my - 8, tw + 8, 16);
+        drawRoundedRectPath(ctx, mx - tw * 0.5 - 4, my - 8, tw + 8, 16, 3);
+        ctx.fill();
         ctx.strokeStyle = "rgba(0, 229, 255, 0.7)";
         ctx.lineWidth = 0.9;
-        ctx.strokeRect(mx - tw * 0.5 - 4, my - 8, tw + 8, 16);
+        drawRoundedRectPath(ctx, mx - tw * 0.5 - 4, my - 8, tw + 8, 16, 3);
+        ctx.stroke();
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillStyle = "#00e5ff";
@@ -732,7 +759,7 @@ export function renderCompositeExportCanvas(
 
     if (panel.title) {
       ctx.fillStyle = textCss;
-      ctx.font = `bold ${Math.round(13 * overlayScale)}px system-ui, -apple-system, sans-serif`;
+      ctx.font = `bold ${Math.round(13 * overlayScale)}px ${WIDGET_UI_FONT}`;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillText(panel.title, ox + Math.round(6 * overlayScale), oy + titleH / 2);
