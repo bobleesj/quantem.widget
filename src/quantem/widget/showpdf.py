@@ -329,79 +329,57 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
     Parameters
     ----------
     data : PairDistributionFunction, Dataset4dstem, Dataset2d, or array-like
-        A prepared ``PairDistributionFunction``, or data it is built from with
-        ``PairDistributionFunction.from_data``. Arrays must be 4D
-        ``(scan_row, scan_col, det_row, det_col)`` or a single 2D pattern.
+        Prepared ``PairDistributionFunction`` or 4D/2D diffraction data.
     nav_image : array-like, optional
-        Navigation image of shape ``(scan_row, scan_col)``. Defaults to a
-        bright-field virtual image of the input data.
+        Navigation image ``(scan_row, scan_col)`` (defaults to BF virtual image).
     title : str, optional
-        Widget title. Defaults to the dataset name, else ``"PDF"``.
+        Widget title (defaults to dataset name or ``"PDF"``).
     k_min_fit, k_max_fit : float, default 0.0
-        k range (1/Å) of the background fit. 0 means the full data range.
+        Background fit k range (1/Å); 0 uses the full range.
     k_min_window, k_max_window : float, default 0.0
-        k range (1/Å) of the window applied to F(k) before the transform.
-        0 (or less) means "follow the fit range", as ``None`` in ``calculate_Gr``.
+        Window k range (1/Å); <= 0 follows the fit range.
     k_lowpass, k_highpass : float, default 0.0
-        Gaussian low-pass and high-pass filter widths on F(k), in 1/Å. 0 disables.
+        Gaussian filter widths on F(k) in 1/Å (0 disables).
     r_max, r_step : float, default 20.0, 0.02
-        Real-space grid (Å) of G(r) and g(r), which always starts at r = 0.
+        Real-space r grid in Å starting at 0.
     damp_origin_oscillations : bool, default False
-        Apply the low-r correction of ``PairDistributionFunction.damp_origin_oscillations``,
-        which forces G(r) onto -4π ρ₀ r on [0, r_cut]. Needs ``density_value``.
-    r_cut : float, default 0.8
-        Upper end r (Å) of the low-r correction. Set it below the nearest-neighbour
-        distance.
-    max_iter : int, default 6
-        Maximum number of iterations of the low-r correction.
+        Apply low-r damping on ``[0, r_cut]`` (requires ``density_value``).
+    r_cut, max_iter : float, int, default 0.8, 6
+        Low-r damping cutoff (Å) and maximum iterations.
     density_value : float, default 0.0
-        Atomic number density ρ₀ (atoms/Å³) used for g(r) and the damping.
-        0 means "not set": g(r) is left empty and damping is skipped.
+        Number density (atoms/Å³) for ``g(r)`` and low-r damping.
     analysis_mode : {"mask", "probe", "line"}, default "mask"
-        How scan positions are selected.
+        Scan-position selection mode.
     probe_row, probe_col : int, optional
-        Probe centre (row, col). Defaults to the scan centre.
+        Probe center (defaults to scan center), with square side ``2 * probe_size - 1``.
     probe_size : int, default 1
-        The probe selects a square of side ``2 * probe_size - 1`` positions.
+        Probe half-width in scan pixels.
     line_row0, line_col0, line_row1, line_col1 : float, default 0.0
-        Line endpoints (row, col) in scan pixels; equal endpoints mean no line.
-    line_width : int, default 3
-        Width of the line band, an odd number of scan pixels (1, 3, 5, ...).
-        A horizontal or vertical band of width w covers exactly w rows or
-        columns (clipped at the scan edge).
+        Line endpoints in scan pixels; ``line_width`` is an odd integer.
+    line_width, linescan_max_bins, waterfall_count : int, default 3, 256, 10
+        Line band width, max binned samples along line, and waterfall curve count.
     line_mode : {"averaged", "linescan"}, default "averaged"
-        One PDF from the whole band, or one PDF per position along the line.
+        Averaged band PDF or per-position line-scan stack.
     line_perpendicular : bool, default False
-        Sample along the perpendicular bisector of the drawn line instead.
-    linescan_max_bins : int, default 256
-        Maximum number of positions along the line in line-scan mode. The
-        positions are evenly spaced, one per whole scan-pixel step along the
-        line's longer axis, unless this cap is lower.
+        Sample along the perpendicular bisector instead of the segment.
     linescan_view : {"heatmap", "waterfall"}, default "heatmap"
-        Rendering of the line-scan stack.
-    waterfall_count : int, default 10
-        Number of curves shown in the waterfall view, evenly spaced along the
-        line and ending at its tip; the shown count is the closest to this that
-        keeps the spacing exact.
+        Line-scan display view.
     plot_mode : {"Ik", "Fk", "Gr", "gr"}, default "Gr"
-        Curve shown in the right panel.
+        Active curve in the right panel.
     show_background, cmap, log_scale, auto_contrast, show_stats, show_controls
         Display options.
     find_origin, origin_row, origin_col, num_annular_bins, radial_min, radial_max, radial_step, two_fold_rotation_symmetry
-        Passed to ``PairDistributionFunction.from_data`` when ``data`` is not
-        already a ``PairDistributionFunction``.
+        Forwarded to ``PairDistributionFunction.from_data`` when ``data`` is raw.
     device : str, optional
-        Torch device of the PDF computation. Defaults to ``"cpu"``.
+        Torch device for PDF calculation (defaults to ``"cpu"``).
     pixel_size : float, optional
-        Scan pixel size in Å for the scale bar; overrides the dataset calibration.
+        Scan pixel size in Å for the navigation scale bar.
     save_state : bool, default False
-        Keep the scan image, mask and line-scan stack in a saved notebook, so that it
-        reopens interactive without a kernel. By default a saved notebook keeps a static
-        picture of the widget instead.
+        Embed full state in notebooks (default stores static preview).
     state : dict, str, or pathlib.Path, optional
-        State dictionary, or a file written by :meth:`save`, to restore.
+        Saved state dict or file to restore.
     **kwargs
-        Other widget traits. Unknown keywords raise ``TypeError``.
+        Additional traits (unknown keywords raise ``TypeError``).
     """
 
     _esm = pathlib.Path(__file__).parent / "static" / "showpdf.js"

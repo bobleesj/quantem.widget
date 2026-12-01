@@ -164,155 +164,70 @@ def quantem_colormap_luts() -> dict[str, list[int]]:
 
 
 class DiffractionSim(SavedStateMixin, StaticFallbackMixin, HtmlExportMixin, anywidget.AnyWidget):
-    """Interactive unit cell and diffraction pattern simulator.
+    """Interactive crystal and diffraction simulator (3D unit cell + live nanobeam/CBED/Kikuchi pattern).
 
-    The left panel draws the unit cell, the right panel the diffraction
-    pattern of the same orientation. Dragging either panel tilts the crystal.
-    Kinematical and Bloch wave intensities, CBED disks and Kikuchi lines are
-    computed in the browser from a reflection list prepared in Python.
-
-    Requires quantem 0.1.10 or later (``quantem.diffraction.Crystal`` and
-    ``bloch``), which brings ASE and spglib.
+    Requires quantem >= 0.1.10 (``quantem.diffraction.Crystal`` and ``bloch``).
 
     Parameters
     ----------
     crystal : Crystal, ase.Atoms, str, pathlib.Path or None, optional
-        A quantem ``Crystal``, an ASE ``Atoms`` object, a CIF path, or the
-        name of a preset (see :meth:`presets_available`). ``None`` starts with
-        silicon, or with the preset named in ``state``.
+        Crystal, ASE Atoms, CIF path, or preset name (default Si / ``state["preset"]``).
     zone_axis : sequence of 3 float, optional
-        Initial zone axis [uvw] along the beam. ``None`` keeps the identity
-        orientation (c axis along the beam).
+        Initial zone axis ``[uvw]`` along the beam.
     voltage_kV : float, default 200
-        Accelerating voltage in kV (the beam energy in keV), above 0 and up to 1000. Changing it recomputes the
-        reflection list.
+        Accelerating voltage in kV ``(0, 1000]``.
     k_max_inv_A : float, default 4
-        Largest scattering vector of the reflection list, in 1/Å, from 0.2
-        to 8. Changing it recomputes the reflection list.
+        Maximum scattering vector in 1/Å ``[0.2, 8]``.
     pattern_range_inv_A : float, optional
-        Scattering vector at the edge of the nanobeam and CBED panel, in 1/Å,
-        from 0.2 to ``k_max_inv_A``. ``None`` uses 3, or ``k_max_inv_A`` when
-        that is smaller.
+        Pattern half-width in 1/Å ``[0.2, k_max_inv_A]``.
     mode : {"nanobeam", "cbed", "kikuchi"}, default "nanobeam"
-        Nanobeam spots, convergent-beam disks, or the wide-angle Kikuchi
-        pattern. ``"kossel"``, the earlier name of ``"kikuchi"``, is accepted
-        and stored as ``"kikuchi"``.
+        Simulation mode (``"kossel"`` aliases ``"kikuchi"``).
     render : {"markers", "disks", "pixels"}, default "markers"
-        Nanobeam: markers sized by intensity, disks of the convergence
-        semiangle with brightness by intensity, or a pixelated pattern.
-        Kikuchi: vector lines (``"markers"``), or the pixel lookup of the
-        reference pattern (``"pixels"``, see :meth:`compute_kossel_reference`).
+        Rendering style for nanobeam / Kikuchi modes.
     dynamical : bool, default True
-        Bloch wave intensities; ``False`` uses kinematical ``|F|^2`` with a
-        Gaussian excitation envelope of width ``sigma_excitation_inv_A``.
+        Use Bloch wave intensities (``False`` uses kinematical envelope).
     thickness_A : float, default 500
-        Specimen thickness in Å, above 0 and up to 10,000.
+        Specimen thickness in Å ``(0, 10000]``.
     semiangle_mrad : float, default 2
-        Convergence semiangle in mrad (CBED disks and nanobeam disk radius),
-        above 0 and up to 50.
+        Convergence semiangle in mrad ``(0, 50]``.
     precession_deg : float, default 0
-        Precession half angle in degrees, 0 to 10. Intensities are averaged
-        over ``n_precession`` incident tilts on the precession ring.
+        Precession half-angle in degrees ``[0, 10]`` over ``n_precession`` tilts.
     n_precession : int, default 24
-        Incident tilts on the precession ring (half as many while dragging),
-        3 to 360.
-    sigma_excitation_inv_A : float, default 0.02
-        Width of the kinematical excitation envelope, in 1/Å.
-    sg_max_inv_A : float, default 0.05
-        Excitation error cutoff selecting the Bloch beams, in 1/Å.
-        Reflections outside it take thin-slab intensities.
+        Azimuthal precession tilts ``[3, 360]``.
+    sigma_excitation_inv_A, sg_max_inv_A : float, default 0.02, 0.05
+        Kinematical excitation width and Bloch beam excitation cutoff (1/Å).
     quality : {"fast", "medium", "fine"}, default "medium"
         Bloch beam cap and CBED tilt sampling.
     field_mrad : float, default 50
-        Half angle of the Kikuchi pattern field of view, in mrad.
+        Half-angle field of view of the Kikuchi pattern (mrad).
     show_kikuchi : bool, default False
-        Overlay the Kikuchi line pairs on the nanobeam and CBED patterns.
+        Overlay Kikuchi line pairs on nanobeam/CBED patterns.
     view_from : {"detector", "gun"}, default "detector"
-        Viewpoint shared by both panels (no UI control). ``"detector"`` looks
-        up the column from the detector side: the exit face of the cell is
-        nearest you and tilts together with the Laue circle and the Kikuchi
-        pattern. ``"gun"`` is the operator's view down the column; the
-        entrance face is nearest and tilts opposite to the pattern.
+        Viewpoint along column (looking from detector vs down from gun).
     scaling : {"linear", "power", "log"}, default "linear"
-        Intensity scaling of the pixel renderings.
-    power : float, default 0.5
-        Exponent of the ``"power"`` scaling, 0.05 to 1.
-    marker_power : float, default 0.5
-        Marker area scales as ``intensity**marker_power`` (0.5: square root
-        of the intensity), 0.05 to 1. For nanobeam disks, the brightness
-        exponent.
-    marker_size_px : float, default 20
-        Radius in CSS pixels of the strongest marker at a panel width of 420.
+        Intensity scaling for pixel renderings (with ``power`` in ``[0.05, 1]``).
+    marker_power, marker_size_px : float, default 0.5, 20
+        Marker intensity exponent and max radius (CSS px at 420 px width).
     cmap : str, default "inferno"
-        Colormap of the pixel renderings: a name of the shared widget set
-        (``"inferno"``, ``"turbo"``, ``"gray"``, ...), the same name with a
-        ``"_r"`` suffix to reverse it, or ``"turbo_black"`` and
-        ``"turbo_black_r"``, imported from quantem.
+        Colormap name (frontend set, ``_r`` reversed, or ``turbo_black[_r]``).
     vmin_pct, vmax_pct : float, default 0, 100
-        Contrast window of the pixel renderings, in percent of the displayed
-        intensity range.
-    show_labels : bool, default True
-        Label the cell axes a, b, c.
-    show_hkl : bool, default True
-        Label the strongest reflections (or Kikuchi lines) with their hkl.
-    show_cell_axes : bool, default True
-        Draw the cell axes.
+        Intensity contrast percentiles.
+    show_labels, show_hkl, show_cell_axes, show_ewald : bool, default True
+        Toggle axis labels, hkl labels, cell axes, and Ewald sphere side view.
     n_cells : sequence of 3 int, default (1, 1, 1)
-        Block of cells drawn in the left panel, 1 to 6 along each of a, b, c.
+        Unit-cell superblock counts along ``(a, b, c)``, each 1 to 6.
     polyhedra : bool, default False
-        Draw coordination polyhedra around every species except the most
-        numerous one; around every atom of an elemental crystal.
-    show_ewald : bool, default True
-        Side view of the Ewald sphere below the cell: the reciprocal lattice
-        points near the x-z plane, the sphere through the origin (z
-        stretched), and the excited reflections in green.
-    rotation_step_deg : float, default 15
-        Step of the x, y, z rotation buttons, in degrees.
-    rotation_speed_deg_per_s : float, default 6
-        Speed of the continuous rotation buttons, in degrees per second.
+        Draw coordination polyhedra around minority species (or all atoms if elemental).
+    rotation_step_deg, rotation_speed_deg_per_s : float, default 15, 6
+        Button rotation step (deg) and continuous spin speed (deg/s).
     panel_width_px : int, default 420
-        Width of the pattern panel in CSS pixels, 220 to 2000. The frontend
-        shrinks it to fit a narrower container.
+        Pattern panel width in CSS pixels ``[220, 2000]``.
     title : str, default "Diffraction Simulator"
         Heading above the panels.
     save_state : bool, default False
-        Embed the full interactive state, including the Kikuchi reference
-        pattern, in a saved notebook. By default the reference pattern is
-        left out and a PNG of both panels, captured by the frontend, is saved
-        for viewing the notebook without a kernel.
+        Embed full interactive state in saved notebooks (default stores static PNG fallback).
     state : dict, str or pathlib.Path, optional
-        Settings from :meth:`state_dict` or a file written by :meth:`save`,
-        applied after the other arguments. Its ``preset`` loads that crystal
-        unless ``crystal`` is given.
-
-    Attributes
-    ----------
-    orientation : list of 4 float
-        Crystal orientation as a unit quaternion (w, x, y, z).
-    preset : str
-        Name of the loaded preset, or ``""`` for other crystals. Setting it
-        loads that preset.
-    cmap_luts : dict
-        Read-only. Lookup tables of the colormaps imported from quantem.
-    status : str
-        Progress message shown under the panels.
-    export_status : str
-        Result of the last HTML export.
-
-    Notes
-    -----
-    Bloch couplings are absorptive Weickenmeier-Kohl factors when every
-    element has tabulated factors, and the elastic couplings
-    ``gamma F_g / pi`` otherwise; the info line under the panels says
-    "absorptive" only in the first case.
-
-    Examples
-    --------
-    >>> from quantem.widget import DiffractionSim
-    >>> sim = DiffractionSim("Si (diamond cubic)", zone_axis=[1, 1, 0], mode="cbed")
-    >>> sim.thickness_A = 800
-    >>> sim.save("si_110.json")
-    >>> sim.export_html("si_110.html")
+        Saved state dict or JSON path to restore after constructor kwargs.
     """
 
     _esm = _STATIC

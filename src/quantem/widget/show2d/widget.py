@@ -441,52 +441,23 @@ class Show2D(
     center : (row, col), optional
         Image point the initial view is centered on, in full-resolution pixels.
     display_bin : int or "auto", default 1
-        Mean-bin factor (a positive integer) of the preview sent to the browser; full-res detail
-        streams on zoom either way. The default 1 sends native pixels. An
-        integer above 1 bins by that factor. ``"auto"`` picks the smallest
-        factor that keeps the gallery under 2.5 GB of browser GPU buffers
-        (float32 + RGBA + readback per panel) and each float32 panel under
-        16 MiB of initial payload. Any active bin prints one line.
+        Preview mean-bin factor (full-res detail streams on zoom); ``"auto"`` keeps GPU buffers <= 2.5 GB and panels <= 16 MiB.
     offline : bool, default False
-        Quantize each panel to uint8 over its own range (256 levels) for a
-        small standalone page, and print one line saying so.
+        Quantize each panel to uint8 for compact standalone HTML.
     panel_frame_indices : list of int, optional
-        Initial frame per stack panel (negative indices count from the end).
+        Initial frame per stack panel.
     panel_playback_fps : float, default 10
-        Playback rate for stack panels.
-    starred : list of int or str, optional
-        Panels (index or label) to star.
-    marker_colors : list of str, optional
-        One identity color per panel, drawn as a bar (``marker_style="left"``)
-        or a frame (``"around"``).
-    row_markers, col_markers : dict, optional
-        ``{row_index: color}`` / ``{col_index: color}`` frames around gallery
-        rows or columns.
+        Stack panel playback rate.
+    starred, marker_colors, row_markers, col_markers : optional
+        Panel curation stars, per-panel bar/frame colors (``marker_style``), and row/col frames.
     inset_plots, panel_annotations, panel_overlays : optional
-        Per-panel inset curves, text annotations and shape overlays; the dict
-        schema is in ``show2d.options`` and ``docs/api/show2d.md``.
-    panel_gap_px, inter_panel_gap_color : optional
-        Gallery chrome: the gap between panels.
-    gallery_outer_border_px, gallery_outer_border_color : optional
-        Gallery chrome: the frame around the whole gallery.
-    panel_inner_border_px, panel_inner_border_color : optional
-        Gallery chrome: each panel's own inner stroke.
-    denoise : {"none", "gaussian", "anscombe"} or list of str, default "none"
-        Display-only denoise run in the browser (the data and stats stay raw);
-        a list gives each panel its own mode. Turns the denoise switch on and
-        shows its controls when any panel is filtered.
-    denoise_sigma : float or list of float, default 4.0
-        Smoothing width in pixels, per panel when a list.
-    denoise_bin : int or list of int, default 1
-        Spatial bin (1, 2 or 4) before the denoise, per panel when a list.
-    state : dict, str or pathlib.Path, optional
-        A ``state_dict`` or a file written by ``save`` to restore the view.
-    save_state : bool, default False
-        Embed the full interactive state in the saved notebook (large). The
-        default stores a static preview plus light traits.
-    verbose : bool, default True
-        Add the preview size to the display-bin notice (the notice itself
-        always prints when a bin is active).
+        Per-panel inset plots, labels, and circle/rect overlays (see ``docs/api/show2d.md``).
+    panel_gap_px, inter_panel_gap_color, gallery_outer_border_*, panel_inner_border_* : optional
+        Gallery spacing and border styling.
+    denoise, denoise_sigma, denoise_bin : optional
+        Display-only browser denoise (``"none"|"gaussian"|"anscombe"``), scalar or per-panel.
+    state, save_state, verbose : optional
+        State restore dict/path, embed full state in notebooks (``False``), and verbose notice toggle.
 
     Examples
     --------

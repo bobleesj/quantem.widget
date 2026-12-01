@@ -97,33 +97,7 @@ def show1d_ducky(
     force_download: bool = False,
     verbose: bool = True,
 ) -> Path:
-    """Download reconstruction snapshots for the synthetic Ducky example.
-
-    The returned folder contains ``show1d_monitor.jsonl`` and snapshot ``.npy``
-    files: one JSON event per line (``iteration``, ``losses``, ``snapshots``) for
-    :class:`quantem.widget.Show1D` and its ``snapshot``.
-
-    The original ``Trademark ducky dataset`` simulation tutorial is by
-    Georgios Varnavides (October 23, 2025). These files contain subsequent
-    reconstruction results, not measured detector data.
-
-    Parameters
-    ----------
-    cache_dir
-        Optional Hugging Face cache directory.
-    revision
-        Hugging Face dataset revision. The default pins the documented inputs;
-        an explicit revision is never mixed with files from another revision.
-    force_download
-        If ``True``, ask Hugging Face Hub to refresh the cached files.
-    verbose
-        If ``True``, print a short dataset summary.
-
-    Returns
-    -------
-    Path
-        Local folder containing the Show1D monitor run.
-    """
+    """Download reconstruction snapshots (``show1d_monitor.jsonl`` and ``.npy`` files) for the synthetic Ducky example."""
 
     folder = _download_tutorial_folder(
         "widget/ducky",
@@ -149,13 +123,7 @@ def show2d_gold(
     force_download: bool = False,
     verbose: bool = True,
 ):
-    """Load the gold HAADF Show2D tutorial image by friendly size name.
-
-    The source image is downloaded once from
-    ``haadf/gold_haadf_npy``; every size but ``"full"``
-    keeps every Nth pixel of it (stride 8, 4, 2) and says so in one line.
-    The same source is reused by :func:`show3d_gold`.
-    """
+    """Load the gold HAADF Show2D tutorial image by size (``small|medium|large|full``; strided preview except ``full``)."""
 
     size = _normalize_tutorial_size(size)
     folder = _download_tutorial_folder(
@@ -186,12 +154,7 @@ def show3d_gold(
     force_download: bool = False,
     verbose: bool = True,
 ):
-    """Load the gold HAADF Show3D tutorial stack by friendly size name.
-
-    The stack is built from moving crops of the shared gold HAADF tutorial
-    source instead of storing a second copy of the image for Show3D. Every
-    size but ``"full"`` crops from every Nth pixel and says so in one line.
-    """
+    """Load the gold HAADF Show3D tutorial moving-crop stack by size (``small|medium|large|full``)."""
 
     size = _normalize_tutorial_size(size)
     folder = _download_tutorial_folder(
@@ -234,15 +197,7 @@ def show4dstem_gold(
     force_download: bool = False,
     verbose: bool = True,
 ):
-    """Load the gold 4D-STEM Show4DSTEM tutorial scan by friendly size name.
-
-    The source scan is stored once under
-    ``4dstem/gold_128_npy_bin8``; ``"small"`` and
-    ``"medium"`` keep every 4th or 2nd scan position and say so in one line.
-    The file is read as every 4D-STEM file is (``read_4dstem``): a
-    ``quantem.gpu.io.Dataset4dstem`` that stays on the GPU when quantem.gpu
-    and a GPU are present, else a quantem core ``Dataset4dstem``.
-    """
+    """Load the gold 4D-STEM Show4DSTEM tutorial scan via ``read_4dstem`` (``small|medium|large|full``)."""
 
     size = _normalize_tutorial_size(size)
     folder = _download_tutorial_folder(
@@ -284,30 +239,7 @@ def gold_session(
     revision: str | None = None, force_download: bool = False,
     verbose: bool = True,
 ) -> Path:
-    """Download the public gold HAADF session for image-reader tutorials.
-
-    The pinned default uses ``widget/gold_session``. The one measured session
-    is downloaded intact; ``size`` is retained for existing notebook calls.
-
-    Parameters
-    ----------
-    size
-        Tutorial size, normally ``"small"``.
-    cache_dir, revision, force_download
-        Download cache, dataset revision and refresh controls.
-    verbose
-        Print the number of downloaded EMD files.
-
-    Returns
-    -------
-    Path
-        Cached folder containing the public EMD images.
-
-    Examples
-    --------
-    >>> folder = gold_session()
-    >>> images = sorted(folder.glob("*.emd"))
-    """
+    """Download the public gold HAADF session (``widget/gold_session`` EMD files); requires ``size='small'``."""
     size = _normalize_tutorial_size(size)
     if size != "small":
         raise ValueError(f"Only one gold session is available; use size='small', got {size!r}.")
@@ -327,30 +259,7 @@ def showpdf_ta(
     force_download: bool = False,
     verbose: bool = True,
 ):
-    """Load the simulated amorphous Ta 4D-STEM scan used by the ShowPDF tutorial.
-
-    The scan is downloaded from ``4dstem/ta_amorphous_sim``: a 20 x 20 scan of
-    307 x 307 float32 patterns simulated from a 1,024,000-atom amorphous Ta
-    model, with the detector calibrated in 1/Å (k = 1/d). The model's number
-    density is 1,024,000 / 268.6053³ atoms/Å³.
-
-    Parameters
-    ----------
-    cache_dir
-        Optional Hugging Face cache directory.
-    revision
-        Hugging Face dataset revision; defaults to the pinned one.
-    force_download
-        If ``True``, ask Hugging Face Hub to refresh the cached files.
-    verbose
-        If ``True``, print a short dataset summary.
-
-    Returns
-    -------
-    Dataset4dstem
-        The calibrated scan, a quantem core ``Dataset4dstem`` (the widget's
-        stand-in where quantem core cannot install).
-    """
+    """Load the calibrated simulated amorphous Ta 4D-STEM scan (``20x20`` of ``307x307`` patterns, 1/Å) for ShowPDF."""
     folder = _download_tutorial_folder(
         _TA_SIM_PATH, cache_dir=cache_dir, revision=revision, force_download=force_download
     )
