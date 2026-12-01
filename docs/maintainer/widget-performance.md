@@ -25,52 +25,6 @@ QUANTEM_WIDGET_BROWSER=1 DISPLAY=:0 python -m pytest tests/browser -s
 
 Keep screenshots, private exports and data outside Git.
 
-## Current summary
-
-The 2026-07 loader entries below are historical: the `dtype=`, `det_bin=`,
-`devices=`, stacked, and sharded load options they measure and both loader
-bench scripts are gone, and `quantem.gpu.io.load` keeps one encoded acquisition
-per master.
-
-2026-07-05 Show4DSTEM loader work:
-
-- Exact `uint16` no-bin loading is already on the same fast path as browse
-  `uint8` for a single real 512 x 512 x 192 x 192 Arina master. On a private
-  reference CUDA workstation, the benchmark script measured `uint16` at 0.634 s
-  cold / 0.405 s hot and `uint8` at 0.591 s cold / 0.392 s hot on the freer GPU.
-- Multi-GPU loading now uses disk-aware scheduling. `load(masters,
-  devices=[0, 1])` interleaves files by physical disk before assigning work to
-  GPUs, so folders split across independent NVMe disks can use disk bandwidth
-  and GPU capacity together.
-- Keep real benchmark outputs outside the repository. Do not commit private
-  paths, raw data, generated benchmark payloads, screenshots, or large reports.
-- The sampled masters resolve to one physical NVMe disk, so
-  the smoke validates the sharded code path and report harness, not an actual
-  two-disk bandwidth gain. Prove the disk speedup on a host where
-  `group_by_disk(masters)` reports at least two real disks.
-- 2026-07-06 U8 follow-up on real private reference masters:
-  `load(master, dtype="u8", det_bin=1)` measured 0.850 s cold / 0.385 s hot
-  for one 512 x 512 x 192 x 192 master with parity enabled. Sharded
-  `dtype="u8"`, two no-bin masters across `devices=[0, 1]`, measured
-  1.428 s cold / 0.641 s hot with one 9.0 GiB U8 file resident on each GPU.
-  The single-master browse path meets the <0.5 s hot-load target; the two-master
-  sharded reload is close but not below target yet. The full remote
-  Show4DSTEM browser signoff was blocked in that workstation environment by a
-  neighboring `quantem.core` circular import during `import quantem.widget`.
-- 2026-07-25 Show4DSTEM WebGPU seven-tilt browser signoff:
-  seven full audited U8-masked `512 x 512 x 192 x 192` HDF5 tilt families
-  loaded through Chrome WebGPU on the Apple Metal adapter. The visible
-  `Show4DSTEM.command` bundle used audited `h5_uint8_lossless=True`, low8
-  bitshuffle/LZ4 decode, fetch/parse/decode queueing, and
-  `compare_max_panels=7` with `compare_group_mode="all"`. A CDP-driven
-  2-second detector drag measured live compare virtual-image GPU slot updates
-  for all seven panels: `paintFps=21`, `lastPaintedPanels=7`,
-  `lastAdoptedPanels=7`, and `lastComputeMs=0.8`. The first broken attempt
-  showed `computeFps>0` but `paintFps=0`; the fix was to upload the colormap LUT
-  before compare-grid GPU paints and render each live compare panel through a
-  visible WebGPU canvas with `renderSlotDirectWithGpuRangeToCanvas`, matching
-  the single-tilt VI path.
-
 ## Timing protocol for every widget
 
 Do not time a large live-kernel load through Playwright: it enables the CDP
@@ -235,8 +189,7 @@ independence/no-blank checks of the `tests/browser` tier.
 Native source arrays remain unchanged in Python. `display_bin=1` (native pixels)
 is the default; `display_bin=2`, `4`, ... are explicit user choices that shrink
 the transfer and GPU memory, and each prints one line naming the factor and the
-way back to native pixels (see `docs/2026-10-07-widget-cleanup.md` for the open
-times). The widget must report native shape/bytes, display bin, display
+way back to native pixels. The widget must report native shape/bytes, display bin, display
 shape/bytes, upload progress, and whether hardware WebGPU residency succeeded.
 Do not silently crop or claim that a binned browser stack contains native
 pixels. Scientific export methods continue to use the native Python arrays.
@@ -245,33 +198,6 @@ Frame scrub, playback, contrast, colormap, Smooth, log/linear, zoom, and pan
 must select or repaint resident WebGPU data without another Jupyter Comm
 transfer. A software adapter is not treated as hardware WebGPU; the existing
 on-demand CPU/canvas renderer is the functional fallback.
-
-### Show2D local-panel stack signoff (2026-07-09)
-
-Private real-data signoff used one collaborator Velox EDS acquisition with a
-`131 x 234 x 237` uint16 HAADF stack and four `234 x 237` elemental maps. The
-source stayed outside git. Standalone artifacts were served over local HTTP and
-driven with headless Playwright Chromium because in-app browser control was not
-available in that session.
-
-| Export | File size | First visible slider | Result |
-|---|---:|---:|---|
-| HTML exact float32 | 40,928,929 bytes | 1.80 s | frame 130 restored; scrub/play/stats/FFT/hide-restore passed |
-| HTML quantized uint8 | 10,760,236 bytes | 1.34 s | same interaction checks passed |
-
-Only the HAADF panel exposed a frame control. Moving from frame 130 to frame 0
-changed both the canvas checksum and the browser-local stats. Play advanced to
-frame 4 and remained there after pause; hiding and restoring HAADF preserved
-frame 4. FFT remained visible and updated after another frame change. Both
-exports completed without page or console errors, and the quantized export was
-also checked at 820 px viewport width.
-
-A 30-step requestAnimationFrame-paced keyboard scrub completed at 54.8 Hz
-without FFT and 65.9 Hz with FFT visible in that headless run, ending on frame
-30. These are input-scheduling rates, not a claim of measured GPU canvas FPS;
-the accompanying checksum/final-frame checks prove the input was applied. A
-future browser debug harness should record per-frame canvas presentation time
-directly.
 
 For Show2D and Show3D FFT specifically, the first compute may be expensive.
 Once a frame, panel set, ROI, and windowing state has been computed, returning
@@ -417,232 +343,7 @@ backend-specific cache cleanup utility if one exists, or restart the kernel. Do
 not add or test a misleading "free GPU" viewer button unless it explicitly
 reports backend ownership and delegates to a documented backend cleanup path.
 
-## Show4DSTEM heavy signoff
-
-The heavy Show4DSTEM proof is a local run over real lab ``*_master.h5``
-files (`scripts/e2e_fresh.py` against a fresh wheel). It must stay out of
-normal CI because it can generate private screenshots and HTML exports.
-
-The report must keep the same split as the policy above:
-
-- backend: real master discovery, first NVIDIA/CUDA load, widget build time,
-  backend shape/dtype/device, encoded memory, append time for new masters, and
-  Python/GPU memory before/after;
-- export: explicit ``uint8``/``uint16`` choice, detector bin factor, file size,
-  and packing time;
-- browser: WebGPU adapter information, virtual-detector drag FPS, scan-position
-  movement FPS, dataset/frame flip FPS for multi-master sessions, recompute
-  latency, wheel-zoom FPS, console errors, and a screenshot.
-
-`--skip-browser` is allowed only to debug backend or export failures. It is not
-a performance signoff because the user-facing requirement is smooth browser
-interaction.
-
-Use `--backend cuda --max-masters 30` for the capacity stress. That run answers
-a different question from browser FPS: can the backend hold the requested real
-masters, and if not, does it fail with an auditable report and release GPU
-memory before the next run? A 512 x 512 x 192 x 192 uint16 master is about
-0.1 to 2 GiB encoded, depending on counts.
-
-2026-07-05 CUDA no-bin result on a private NVIDIA lab workstation: two RTX PRO
-6000 GPUs (about 96 GiB each) loaded real experimental masters at `det_bin=1`. A
-four-master stack (4 x 512 x 512 x 192 x 192 uint16, about 72 GiB resident)
-passed the browser-enabled signoff: first master load was about 0.8 s, widget
-build about 0.6 s, stack growth to four masters about 1.5 s, and browser
-scan-position, detector, wheel-zoom, and dataset-flip checks all measured about
-60 FPS. The compact standalone export for that four-master stack used
-`uint8` with `export_det_bin=8`, produced an 85 MB HTML file, and took about
-28-33 s on the workstation run. A 40-master no-bin capacity probe failed
-cleanly while appending the fifth master with an allocation request of about
-18 GiB; the script released GPU memory, reloaded the last successful
-four-master stack, and wrote the failure report. This is expected for
-eager-resident no-bin data: 30-40 files would be roughly 540-720 GiB of
-detector data before viewer overhead. Encoded acquisitions from
-`quantem.gpu.io.load` replaced both that eager-resident path and the later
-paged path for this workflow.
-
-After the capacity stress, run a browser-enabled multi-master pass that fits in
-memory. That pass must prove the user workflow, not only the load path: the
-viewer opens quickly, additional masters are available through the Dataset
-slider, and flipping between loaded datasets stays near the target FPS while
-scan-position and detector interactions remain responsive.
-
-Use `--backend mps` only for MacBook fallback checks. It should not replace the
-NVIDIA/CUDA heavy signoff when that backend is available.
-
-## Show4DSTEM loader benchmark matrix
-
-Historical record (2026-07). The `dtype="u8"`, `det_bin=`, `devices=`, stacked,
-and sharded load options measured here, and the `widget_load_bench_matrix.py`
-and `widget_load_bench_sharded.py` scripts, are gone; `quantem.gpu.io.load`
-keeps one encoded acquisition per master, and loader timing claims belong in
-quantem.gpu. The tables are kept as measured.
-
-Private reference-workstation measurement (2026-07-05), single real 512 x 512 x 192 x 192 Arina
-master, no detector binning, parity checked against the full tensor:
-
-| path | first measured load | hot repeated load | resident size | note |
-| --- | ---: | ---: | ---: | --- |
-| `load(master, dtype="u16", det_bin=1)` | 0.953 s | 0.320-0.321 s | 19.33 GB | exact uint16 counts |
-| `load(master, dtype="u8", det_bin=1)` | 1.26 s in a fresh process; 0.311 s after U16 warmup | 0.309-0.314 s | 9.66 GB | direct uint8 decode for browsing |
-
-Post-migration smoke using the new scripts on the same private workstation
-confirmed that the entrypoints run end to end. This smoke used
-`--skip-parity`; rely on the full parity run above for numerical equivalence.
-
-| script smoke | cold | warm | resident size | note |
-| --- | ---: | ---: | ---: | --- |
-| matrix, `dtype="u16"`, no-bin, single master on the freer GPU | 0.634 s | 0.405 s | 18.0 GiB | exact browse path, GPU0 was occupied |
-| matrix, `dtype="u8"`, no-bin, single master on the freer GPU | 0.591 s | 0.392 s | 9.0 GiB | direct uint8 browse path |
-| sharded, two masters, `devices=[0, 1]`, `det_bin=4` | 1.114 s | 0.684 s | 2.2 GiB | one real master per GPU |
-
-2026-07-06 U8 no-bin verification, parity enabled:
-
-| script | cold | warm | resident size | note |
-| --- | ---: | ---: | ---: | --- |
-| matrix, `dtype="u8"`, no-bin, single master | 0.850 s | 0.385 s | 9.0 GiB | meets the <0.5 s hot single-master target |
-| sharded, two masters, `dtype="u8"`, no-bin, `devices=[0, 1]` | 1.428 s | 0.641 s | 18.0 GiB total | one 9.0 GiB U8 master per GPU; close, not yet <0.5 s |
-| matrix, `dtype="u16"`, no-bin, single master | ERR | - | - | current GPU memory was not clean enough for the exact-count allocation |
-
-The sample resolved to one physical NVMe disk for the available real masters,
-so the smoke validated sharded GPU placement and the benchmark harness, not a
-real multi-disk bandwidth gain.
-
-Interpretation at the time: U16 was already on the same hot path as U8, and
-further U16 wins were more likely to come from first-use warmup, disk layout,
-or multi-file scheduling than from changing the single-master decode kernel.
-
-## Heavy Show2D / Show3D audit
-
-Date: 2026-07-02
-
-Goal: heavy scientific data should show something useful quickly, but users
-must still be able to inspect the highest-resolution pixels the workflow can
-support. These are related but not identical contracts for Show2D and Show3D.
-
-Real-data stress input used for the audit:
-
-- Source: local real ptychography reconstruction arrays from an ignored lab
-  data directory. Keep the exact private path out of shared documentation.
-- Show2D: eight real-derived 4096 x 4096 panels, tiled from ADF/direct ptychography/WDD arrays
-  to preserve real lattice/noise structure while stressing the browser path.
-- Show3D: twelve real-derived panels, 32 frames each, 2048 x 2048 native source
-  per panel.
-
-Test topology:
-
-- The data construction/export path ran from the quantem.widget Python backend
-  on the workstation repo checkout used for the audit. In normal lab use this
-  can be an HPC/workstation backend: Python owns the large arrays, file I/O, export
-  packing, and any live detail tile replies.
-- The interaction path was tested in the Codex in-app browser on the Mac. That
-  is the machine exercising browser rendering, canvas compositing, WebGPU
-  colormapping when available, mouse/trackpad events, and exported-HTML mount
-  behavior.
-- Do not mix those measurements: Python export/build timings tell us backend
-  packing cost; browser mount and interaction timings tell us whether the Mac
-  frontend can actually use the result smoothly.
-
-Hypotheses tested:
-
-- Large widgets must first load a small enough preview to be useful quickly.
-- Show2D can preserve exact native inspection by streaming visible full-res
-  detail tiles after zoom, so auto-binning is an initial-view optimization.
-- Show3D does not yet have the same LOD/detail-streaming contract. For Show3D,
-  display binning is currently a real display tradeoff that must be documented.
-- FFT overlays should use cached, display-sized inputs for heavy gallery/movie
-  views. Overlay FFTs do not need full native-resolution input on every scroll
-  or frame interaction.
-
-Show2D result:
-
-- ``display_bin="auto"`` produced a 4x binned 1024 x 1024 preview for each
-  4096 x 4096 panel. Native stack size was about 512 MB; preview payload was
-  about 32 MB, and the uint8 HTML export was about 11.3 MB.
-- Backend benchmark: constructing the eight-panel real-derived 4K stack took
-  about 0.25 s in the focused rerun; exporting the uint8 standalone HTML took
-  about 0.13 s. A later focused rebuild/export after the Show2D export-menu fix
-  completed in about 0.94 s total, including data construction and export.
-- The Python detail path returned a native crop for zoomed inspection:
-  requesting preview rows/cols 256:384 at display bin 4 returned a 512 x 512
-  float32 tile with ``bin=1`` and native origin ``row0=1024, col0=1024``.
-- Browser audit drove Profile, FFT, Stats, zoom/pan, histogram contrast,
-  Smooth, and linked zoom/pan controls on the heavy page. The visible cursor
-  readout reported native coordinates and native/detail value sources.
-- Export audit: the exported standalone page intentionally has backend export
-  disabled. The frontend must not show an empty backend-only export menu. The
-  tested fix gives standalone pages a visible Show3D-style HTML export action,
-  such as ``HTML quantized uint8`` for a quantized export, and reports the saved
-  size, for example 11.9 MB for the audited page.
-
-Show2D policy:
-
-- ``display_bin="auto"`` is an explicit opt-in for large galleries; the default
-  is native pixels, and any active bin prints one line (2026-10-07).
-- The initial image may be a binned preview, but ``_data`` remains full
-  resolution on the Python side.
-- Once zoomed past preview resolution, the frontend requests only the visible
-  full-resolution crop via ``_detail_request``. Small high-zoom windows can
-  become native-pixel tiles; larger windows are lightly binned to keep replies
-  responsive.
-- The info popover and title badge must make this visible: preview first,
-  streaming detail while the request is in flight, then detail/native when the
-  crop is available. Cursor rows and columns are always native coordinates.
-
-Show3D result:
-
-- A 12-panel x 32-frame 2048 x 2048 source movie is about 6 GB of native
-  float32 data before display packing.
-- A ``display_bin=2`` standalone export still wrote about 512.7 MB because the
-  binned panels were concatenated into 32 frames of 1024 x 12288 display data.
-  In the in-app browser it stayed blank after about 104 seconds. Treat this as
-  a failed load-fast configuration.
-- The same source with ``display_bin=4`` wrote about 128.7 MB, mounted in about
-  4.6 seconds in the in-app browser, and supported playback, frame scrubbing,
-  linked zoom/pan, histogram contrast, Profile/Stats toggles, FFT overlay
-  rendering, FFT overlay pan/zoom, and drag-to-snap FFT overlay placement.
-- Backend benchmark for the practical ``display_bin=4`` Show3D export:
-  building the real-derived data took about 6.6 s and writing the uint8 HTML
-  took about 2.6 s. The slower/failing ``display_bin=2`` export took about
-  9.7 s to write but was not usable as a load-fast browser artifact.
-- FFT overlay interaction is a separate event path from real-space zoom. A bug
-  in the first implementation relied on React ``onWheel`` propagation only; in
-  exported HTML, some wheel events still reached the parent canvas listener and
-  zoomed the real-space panels while the user was over an FFT inset. The fix is
-  a capture-phase native wheel guard plus coordinate hit-testing against
-  ``data-show3d-fft-inset`` rectangles. The audit rerun used the real-derived
-  12 x 32 x 2048 page and verified repeated wheel in/out and drag over P06:
-  real-space panels stayed at ``1.0x`` while the FFT inset zoomed/panned.
-- FFT correctness was checked against NumPy on the P02 real-derived panel/frame
-  that looked suspicious in the browser. The FFT magnitude and shifted peak
-  locations matched NumPy; the visual problem was the display transform. The
-  strongest non-DC peaks were close to the center, so the previous log +
-  percentile display left a broad low-frequency pedestal that looked like a
-  blob in the small overlay. Auto FFT display now subtracts a radial background
-  per FFT tile before clipping, which makes the same peaks visible without
-  changing the cached magnitude data used for measurements.
-- Browser interaction observations are qualitative unless a timing is listed
-  above. For heavy views, keep recording concrete mount time, visible frame
-  response, scroll/zoom behavior, and whether the kernel becomes busy during
-  frontend-only interactions.
-
-Save/reopen audit:
-
-- Date: 2026-07-02 / 2026-07-03 overnight pass.
-- A dedicated notebook, ``tmp/codex_show_save_reopen_e2e.ipynb``, was executed
-  through Jupyter with the patched checkout placed first on ``sys.path`` so the
-  Jupyter backend used the local changes.
-- The notebook displayed one Show2D and one Show3D with ``save_state=False``.
-  Both printed ``_static_fallback_jpeg=True`` and ``frame_bytes=False`` from
-  their full ``get_state()`` snapshot.
-- In JupyterLab on ``127.0.0.1:8811``, pressing ``Cmd+S`` and reloading the
-  notebook still showed visible ``Show2D static render`` and ``Show3D static
-  render`` image outputs with nonzero dimensions. This verifies the user-facing
-  save/reopen path, not just the Python unit test path.
-- The regression tests that should stay green are in ``tests/test_save_state.py``.
-  Browser FPS needs browser-side instrumentation, not a normal pytest timing.
-
-Show3D policy:
+## Show3D policy
 
 - Show3D currently does not have Show2D-style full-resolution tile streaming on
   zoom. ``display_bin=N`` is therefore a real display tradeoff, not just a
@@ -659,7 +360,7 @@ Show3D policy:
   then stream exact full-resolution tiles for the visible panel/frame window on
   zoom. Until that exists, docs and UI copy must be explicit about the tradeoff.
 
-FFT metric label policy:
+## FFT metric label policy
 
 - FFT quality labels are useful for live microscopy because they make peak
   sharpness and reciprocal-space signal quality visible without opening another
@@ -681,7 +382,7 @@ FFT metric label policy:
 
 ## Rule: high-FPS draggable selectors
 
-Origin: an energy-band drag (2026-06-27) computed maps quickly, but the band
+Origin: high-frequency band/ROI drags computed maps quickly, but the band
 still lagged behind the pointer because every mousemove went through committed
 React state and the performance HUD timed compute and draw, not
 pointer-to-preview latency.

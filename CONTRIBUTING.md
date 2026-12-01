@@ -48,23 +48,16 @@ conda create --name live-env --channel conda-forge python=3.14 nodejs=22 pip
 conda activate live-env
 ```
 
-The DirectPtycho source migration requires the matching `quantem.gpu` source
-candidate, `0.0.1rc18.dev0` or newer in the rc18 series. These development versions
-are source candidates, not published releases. Install the paired backend first,
-then this widget checkout, so the environment cannot select an older backend
-without the direct reconstruction API. For a fresh paired checkout, run the
-following from a parent workspace directory. Both repositories use the
-`oct-24-direct-iterative-api` branch; their `main` branches do not yet contain
-this candidate API. Existing clones should switch to that same branch first.
+Install `quantem.gpu` (optional GPU backend for CUDA or Apple Silicon) alongside
+this checkout when working on GPU paths, then install `quantem.widget` editable
+and build the JS bundles:
 
 ```bash
-git clone --branch oct-24-direct-iterative-api https://github.com/bobleesj/quantem.gpu.git
-git clone --branch oct-24-direct-iterative-api https://github.com/bobleesj/quantem.widget.git
+git clone https://github.com/electronmicroscopy/quantem.widget.git
 cd quantem.widget
-pip install -e '../quantem.gpu[cuda]'   # use [mps] on Apple silicon
-pip install -e '.[cuda]'              # use [mps] on Apple silicon
+pip install -e '.[cuda]'              # or [mps] on Apple Silicon, [cpu] without GPU
 npm ci
-QUANTEM_GPU_SRC=../quantem.gpu/src npm run build
+npm run build                         # set QUANTEM_GPU_SRC=../quantem.gpu/src if paired
 ```
 
 Conventional direct ptychography remains available on CUDA and MPS. The regularized phase and

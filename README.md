@@ -127,13 +127,17 @@ The guide includes setup and browser requirements.
 | Widget | Use it for | Learn more |
 |---|---|---|
 | `Plot2D` | Scalar maps with physical axes, color scales, and calibrated hover | [tutorial](docs/tutorials/plot2d.ipynb) · [API](docs/api/plot2d.md) |
-| `Show1D` | Scientific traces, reconstruction metrics, and live monitors | [API](https://electronmicroscopy.github.io/quantem.widget/api/show1d.html) |
-| `Show2D` | Images, contrast, FFTs, ROIs, profiles, and scale bars | [tutorial](https://electronmicroscopy.github.io/quantem.widget/tutorials/show2d.html) · [API](https://electronmicroscopy.github.io/quantem.widget/api/show2d.html) |
-| `Show3D` | Scrub and play through image or volume stacks | [tutorial](https://electronmicroscopy.github.io/quantem.widget/tutorials/show3d.html) · [API](https://electronmicroscopy.github.io/quantem.widget/api/show3d.html) |
-| `Show3DSlices` | Inspect linked top and oblique cuts through a 3D volume | [tutorial](https://electronmicroscopy.github.io/quantem.widget/tutorials/show3dslices.html) · [API](https://electronmicroscopy.github.io/quantem.widget/api/show3dslices.html) |
-| `Show4DSTEM` | Live virtual detectors, multi-dataset review, and WebGPU HTML export | [tutorial](https://electronmicroscopy.github.io/quantem.widget/tutorials/show4dstem.html) · [export guide](https://electronmicroscopy.github.io/quantem.widget/tutorials/show4dstem_export.html) · [API](https://electronmicroscopy.github.io/quantem.widget/api/show4dstem.html) |
-| `ShowPtycho` | Interactive direct phase and aberration review | [API](https://electronmicroscopy.github.io/quantem.widget/api/showptycho.html) |
-| `ShowPDF` | Pair distribution function analysis of 4D-STEM data by scan region | [API](https://electronmicroscopy.github.io/quantem.widget/api/showpdf.html) |
+| `Show1D` | Scientific traces, reconstruction metrics, and live monitors | [tutorial](docs/tutorials/show1d.ipynb) · [API](docs/api/show1d.md) |
+| `Show2D` | Images, contrast, FFTs, ROIs, profiles, and scale bars | [tutorial](docs/tutorials/show2d.ipynb) · [API](docs/api/show2d.md) |
+| `Show3D` | Scrub and play through image or volume stacks | [tutorial](docs/tutorials/show3d.ipynb) · [API](docs/api/show3d.md) |
+| `Show3DSlices` | Inspect linked top and oblique cuts through a 3D volume | [tutorial](docs/tutorials/show3dslices.ipynb) · [API](docs/api/show3dslices.md) |
+| `Show3DVolume` | Camera-locked 3D WebGPU volume studio (alpha, MIP, shaded isosurface, 3D diff, auto-hide showcase) | [API](docs/api/show3dvolume.md) |
+| `Show4DSTEM` | Live virtual detectors, multi-dataset review, and WebGPU HTML export | [tutorial](docs/tutorials/show4dstem.ipynb) · [export](docs/tutorials/show4dstem_export.md) · [API](docs/api/show4dstem.md) |
+| `ShowPtycho` | Interactive direct phase and aberration review | [tutorial](docs/tutorials/showptycho.md) · [API](docs/api/showptycho.md) |
+| `ShowReconstruction` | Live per-run view, `CompareReconstruction` / `ShowDirect`, and multi-run dashboards | [API](docs/api/showreconstruction.md) |
+| `ShowSearch` | Live parameter-search grid, convergence curves, and top candidates | [API](docs/api/showsearch.md) |
+| `ShowPDF` | Pair distribution function analysis of 4D-STEM data by scan region | [API](docs/api/showpdf.md) |
+| `ShowGPU` | Live GPU memory, utilization, and process telemetry | [API](docs/api/showgpu.md) |
 | `ScanControl` | Connect, set up and run scans; detector files | [API](docs/api/scan-control.md) |
 | `DiffractionSim` | Rotate a crystal and see its nanobeam, CBED, or Kikuchi pattern, computed in the browser | [API](docs/api/diffractionsim.md) |
 

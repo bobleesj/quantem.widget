@@ -769,5 +769,6 @@ transport can avoid sending every page to the browser at once.
 place does not notify the frontend. The method sends fresh synced `frame_bytes`
 and resets state tied to the old image count or dimensions, including stale
 hidden panels, stars, view box, ROIs, line profiles, detail tiles, and panel
-order. Each new frame reaches the browser over the live Jupyter connection;
+order. Set `value_flip=True` to invert display values cleanly on WebGPU for scalar panels.
+Each new frame reaches the browser over the live Jupyter connection;
 `offline=True` would only quantize the panels to uint8.

@@ -46,8 +46,12 @@ not write back to the `.ipynb` or `.html` file.
 | Show2D | `export_html(path=None, *, title=None, encoding="full", image_bin=None, max_mb=80)` |
 | Show3D | `export_html(path=None, *, title=None, encoding="full", image_bin=None, max_mb=80)` |
 | Show3DSlices | `export_html(path=None, *, title=None, encoding="full")` |
+| Show3DVolume | `export_html(path=None, *, title=None, encoding="full")` |
 | Show4DSTEM | `export_html(path=None, *, title=None, dtype="uint8", detector_bin=1, scan_bin=1, export_kind="interactive", dataset_scope="unhidden")` |
+| ShowReconstruction / CompareReconstruction / ShowDirect | `export_html(path)` writes a standalone interactive HTML snapshot |
+| ShowSearch | `export_html(path)` writes a standalone interactive search report HTML |
 | ShowPDF | `export_html(path=None, *, title=None, mode="single", encoding="full", downsample=None)` |
+| DiffractionSim | `export_html(path=None, *, title=None, presets=None)` |
 | ShowPtycho | `export(path)` writes a folder: the widget page over exact bright-field counts; the browser builds transient BF-indexed reducers in WebGPU |
 
 `encoding="uint8"` stores display-scaled data; `image_bin`
@@ -84,6 +88,7 @@ the kernel's working directory instead, as `export_html()` does.
 | Show2D | `full`, `uint8` | `1`, `2`, `4`, `8` (uint8 only) | `uint8` stores display-scaled image data; image_bin is a mean bin |
 | Show3D | `full`, `uint8` | `1`, `2`, `4`, `8` (uint8 only) | `uint8` stores display-scaled volume data; image_bin is a mean bin |
 | Show3DSlices | `full`, `uint8` | none | `uint8` packs against the global range |
+| Show3DVolume | `full`, `uint8` | none | `uint8` packs against each panel's display range; preserves active preset, cutaway clip box, and 3D diff settings |
 | Show4DSTEM | `dtype="uint8"`, `"uint16"` | `detector_bin`, `scan_bin`: `1`, `2`, `4`, `8` | mean bin; `uint8` clips counts above 255 and says how many; `export_kind="interactive"` packs the counts into the page and refuses above 2 GiB, naming the least binning that fits; `export_kind="report"` writes static PNG virtual-image pages with no raw 4D |
 | ShowPDF | `full`, `uint8` | none | `full` stores the float32 curves; `uint8` adds every scan position's radial profile (8 bits per k bin) so mask, probe and line selections recompute in the browser |
 | DiffractionSim | `full` | none | no image data; embeds the crystal reflection list, the settings and the Kikuchi reference when computed; `presets=` embeds more structures for the crystal menu |

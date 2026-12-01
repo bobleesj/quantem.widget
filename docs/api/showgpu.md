@@ -112,7 +112,9 @@ with just user totals. Click a user row or focus it and press Enter to toggle
 the process list below it: process ID, executable name and reported VRAM.
 Expanded or collapsed rows keep their state as
 samples update. Only executable names are read, not command-line arguments.
-`users=False` hides that breakdown and skips the process query. User totals
+`users=False` hides that breakdown and skips the process query. Set the
+`QUANTEM_GPU_LABELS` environment variable (`"0=GPU 0;1=GPU 1"`) to label cards
+by host role cleanly without changing code. User totals
 exclude graphics processes and driver allocations, so they need not sum to
 device usage. Inaccessible process ownership is labeled **Unknown user**;
 unsupported memory readings remain **unavailable**.

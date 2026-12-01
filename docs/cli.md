@@ -10,6 +10,7 @@ widget show2d a.dm4 b.tif c.png                   # images            -> one Sho
 widget show2d ./survey/ --columns 4               # folder of images  -> one Show2D gallery page
 widget show3d stack.tif                           # (frames, rows, cols) file -> one Show3D page
 widget show3d ./frames/                           # folder of frames  -> one Show3D page
+widget show3dslices volume.npy --sampling 15.1 0.18 0.18 --units A  # 3D volume -> Show3DSlices page
 widget show4dstem ./masters/                      # *_master.h5        -> live Show4DSTEM notebook
 widget show4dstem a_master.h5 b_master.h5         # several masters    -> one comparison viewer
 widget show4dstem ./masters/ --html               # 4D-STEM            -> shareable offline HTML
@@ -30,6 +31,7 @@ Python: `widget.export_html(...)`, or `jupyter nbconvert --to html notebook.ipyn
 |---|---|---|
 | `widget show2d <files / folder>` | 2D images (`.dm3/.dm4`, `.emd`, `.tif`, `.png`, `.jpg`, `.npy`) | one Show2D HTML page, one panel per image |
 | `widget show3d <stack / files / folder>` | a `.npy` or `.tif` stack, several stacks, 2D frame files, or a folder of frames | one Show3D HTML page |
+| `widget show3dslices <volume>` | one `(slices, rows, cols)` `.npy` or `.tif` volume | one Show3DSlices HTML page (`--view`, `--slice-stretch`, `--volume-opacity`, `--encoding`) |
 | `widget show4dstem <master(s) / folder>` | one or more `*_master.h5` | a live Show4DSTEM notebook (or `--html`) |
 | `widget show4dstem <file.qem ...> --html` | one or more native `.qem` files | a WebGPU folder that reads the encoded acquisitions |
 | `widget live <folder> [--latest N] [--pattern GLOB]` | a folder a detector writes `*_master.h5` (or `.qem`) scans into | a notebook whose one cell is `Show4DSTEM.live(folder, latest=N)`: the newest scans show as they finish arriving |

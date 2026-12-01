@@ -15,8 +15,8 @@ history, can be read by anyone. These rules apply to coding agents and humans.
 ## Never commit
 
 - Raw experiment or benchmark logs, manifests, JSONL, profiler dumps, browser
-  signoff dumps or run folders. Write the dated summary under `docs/`
-  (question, setup, numbers, conclusion) and keep the raw evidence out of git.
+  signoff dumps or run folders. Keep summaries concise inside the maintained pages
+  under `docs/maintainer/` and `CHANGELOG.md` instead of committing dated scratch files.
 - Datasets, detector or acquisition files, other than small synthetic fixtures
   under `tests/data/`. Tutorial data lives in the public `bobleesj/quantem-data`
   Hugging Face dataset and is downloaded at run time.

@@ -506,7 +506,7 @@ widget show4dstem /path/to/h5_family --backend webgpu --html --detector-bin 1 --
 ```
 
 The folder writes `Show4DSTEM.command`, a hidden `.viewer/` server/viewer
-folder, and linked `tilt_NN_master.h5`/`tilt_NN_data_*.h5` files. On macOS,
+folder, and linked `dataset_NN_master.h5`/`dataset_NN_data_*.h5` files. On macOS,
 double-clicking the command starts a local range-capable server and opens the
 viewer page in Chrome. The page carries the browser widget-manager runtime, so
 the handoff does not depend on public CDNs or any network. Rerunning

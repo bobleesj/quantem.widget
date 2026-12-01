@@ -6,6 +6,11 @@ new `rcN` heading when that rc is published to TestPyPI.
 
 ## Unreleased
 
+- Added `Show3DVolume`, a camera-locked WebGPU 3D volume studio with `r16float` textures, solid 2D cutaway caps, 3D difference comparisons (`icefire` / `RdBu_r`), atom peak detection, 6 one-click animation presets (including automatic `Showcase Tour`), and cinema auto-hide controls.
+- Added `ShowReconstruction`, `CompareReconstruction`, `ShowDirect`, and `ShowSearch` live reconstruction and search dashboards.
+- Added `Show2D(..., value_flip=True)` for client-side WebGPU scalar polarity flip and WebGPU column peak auto-snap in `Show3D`.
+- Cleaned up obsolete session notes, dead internal modules, and duplicated frontend UI tokens onto a unified single-font `Show4DSTEM` styling system.
+
 - Renamed: ShowPtycho's calibration names the tilt along the detector axes `tilt_mrad` (was `propagator_tilt_mrad`), schema `quantem.direct-calibration/10`; the adapter method is `tilt_mrad(...)`. `python scripts/rewrite_direct_calibration.py FILE` rewrites a /9 file once (`FILE.before` kept). No number changes.
 - Show4DSTEM redraws the spectrum when you dock the FFT or return it to the inset.
 - A saved Show3D page opens as it was saved: with Sub-pixel align on it opens aligned (Align measures the shifts as
@@ -26,7 +31,7 @@ new `rcN` heading when that rc is published to TestPyPI.
 - ShowPtycho updates defocus directly on local kernels and automatically prepares full-field browser previews on remote kernels. Releasing the slider requests the exact phase.
 
 - `Show4DSTEM.live(path)` takes one scan file: that scan alone is shown, and `ShowPtycho.live(viewer)` below fits
-  it. `environments/browse_direct_ptycho.ipynb` holds the cells: set `SCAN`, browse, direct ptychography.
+  it. `microscope/browse_arina.ipynb` holds the cells: set `SCAN`, browse, direct ptychography.
 - `Show4DSTEM.live(folder, latest=2)` shows a folder a detector writes into, live: each scan is shown once its files are
   complete, the newest `latest` stay loaded, and the oldest is released before the next one loads. When the device
   cannot hold `latest` scans it keeps fewer and says so. The viewer appears where the cell runs and nothing is saved.
@@ -99,7 +104,6 @@ new `rcN` heading when that rc is published to TestPyPI.
   `Show3D.stream` continues in float32.
 - Volume uploads no longer pad rows to 256 bytes and go to the GPU a few slices at a time; a volume deeper than
   256 slices or wider than 2048 voxels stays in a texture.
-- Numbers and method: `docs/2026-11-13-show3d-memory.md`.
 
 ### Show3DSlices and Show3D keep working when the GPU stops
 

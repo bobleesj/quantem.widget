@@ -156,5 +156,6 @@ contrast, titles and scale bars. `quality` picks the resolution tier
 w.save_gif("movie.gif", quality="medium", fps=8, slides_preset=True)
 ```
 
-The widget **Export** menu offers the same GIF and HTML choices. For
+The widget **Export** menu offers the same GIF and HTML choices. Column peak
+overlay coordinates auto-snap in WebGPU when refining lattice sites across frames. For
 array-first movies without a widget use `quantem.gpu.movie`.

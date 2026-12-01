@@ -13,7 +13,7 @@ recipe, and keep the reduction choices explicit.
 | Share an offline detector-ROI browser | `Show4DSTEM(array).export_html(export_kind="interactive")` | WebGPU HTML/folder | yes | yes, binned/encoded |
 | Export quickly from a terminal | `widget show4dstem ... --backend webgpu --html --count N` | WebGPU HDF5 folder | yes | yes, in source HDF5 files |
 | Export full native detector sampling from a terminal | `widget show4dstem ... --backend webgpu --html --detector-bin 1 --dtype uint8` | WebGPU HDF5 folder | yes | yes, native detector sampling |
-| Preserve compressed HDF5 beside the viewer | WebGPU HDF5 folder | `index.html` + `Show4DSTEM.command` + `.viewer/` + `tilt_NN_master.h5` + `tilt_NN_data_*.h5` | yes, via folder grant or local server | yes, in source HDF5 files |
+| Preserve compressed HDF5 beside the viewer | WebGPU HDF5 folder | `index.html` + `Show4DSTEM.command` + `.viewer/` + `dataset_NN_master.h5` + `dataset_NN_data_*.h5` | yes, via folder grant or local server | yes, in source HDF5 files |
 
 Default recommendation: use `export_kind="report"` for many datasets or
 collaborator screening. Use `export_kind="interactive"` only when the recipient

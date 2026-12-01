@@ -122,13 +122,12 @@ python -m pip install \
 python - <<'PY'
 import quantem.widget as qw
 qw.profile()
-from quantem.widget import Show2D, Show3D, Show3DSlices, Show4DSTEM
+from quantem.widget import Show2D, Show3D, Show3DSlices, Show3DVolume, Show4DSTEM
 print("widgets import ok")
 PY
 ```
 
-If possible, also open a small notebook or exported HTML with each widget before
-promoting the release.
+Run the hardware verification steps in [ShowPtycho release gate](direct-ptycho-release-check) before cutting final releases. If possible, also open a small notebook or exported HTML with each widget before promoting the release.
 
 ## If something fails
 

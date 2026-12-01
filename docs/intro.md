@@ -77,13 +77,20 @@ The portable viewer loader is not a guarantee of GPU execution. See
 
 | Widget | Use it for | Tutorial · API |
 |---|---|---|
-| `Show1D` | Interactive traces, live reconstruction metrics, line profiles, and linked image snapshots | [API](api/show1d) |
+| `Plot2D` | Scalar maps with physical axes, color scales, and calibrated hover | [tutorial](tutorials/plot2d) · [API](api/plot2d) |
+| `Show1D` | Interactive traces, live reconstruction metrics, line profiles, and linked image snapshots | [tutorial](tutorials/show1d) · [API](api/show1d) |
 | `Show2D` | One or many 2D images: contrast, FFT, ROIs, line profiles, scale bars | [tutorial](tutorials/show2d) · [API](api/show2d) |
 | `Show3D` | A 3D volume scrubbed slice-by-slice (e.g. a ptychographic object) | [tutorial](tutorials/show3d) · [API](api/show3d) |
 | `Show3DSlices` | Linked top and oblique cuts through a 3D volume | [tutorial](tutorials/show3dslices) · [API](api/show3dslices) |
+| `Show3DVolume` | Camera-locked 3D WebGPU volume studio (alpha, MIP, shaded isosurface, 3D diff) | [API](api/show3dvolume) |
 | `Show4DSTEM` | 4D-STEM: live virtual detectors, multi-master review, and WebGPU HTML export | [tutorial](tutorials/show4dstem) · [export](tutorials/show4dstem_export) · [API](api/show4dstem) |
-| `ShowPtycho` | Ptychography aberration review: phase, FFT, BF-count tradeoffs, and WebGPU folder export | [API](api/showptycho) |
+| `ShowPtycho` | Ptychography aberration review: phase, FFT, BF-count tradeoffs, and WebGPU folder export | [tutorial](tutorials/showptycho) · [API](api/showptycho) |
+| `ShowReconstruction` | Live per-run view, `CompareReconstruction` / `ShowDirect`, and multi-run dashboards | [API](api/showreconstruction) |
+| `ShowSearch` | Live parameter-search grid, convergence curves, and top candidates | [API](api/showsearch) |
 | `ShowPDF` | Pair distribution function analysis (I(k), F(k), G(r), g(r)) of masked, probe, or line regions of a 4D-STEM scan | [API](api/showpdf) |
+| `ShowGPU` | Live GPU VRAM, utilization, temperature, and acquisition inventory monitor | [API](api/showgpu) |
+| `ScanControl` | Microscope scan setup, detector acquisition control, and status | [API](api/scan-control) |
+| `DiffractionSim` | Interactive kinematic/dynamical diffraction and Kikuchi simulator | [API](api/diffractionsim) |
 
 The [Tutorials](tutorials/download_data) walk through each widget on real public
 data where practical, with compact synthetic data only where it keeps an example
@@ -101,7 +108,7 @@ ships in the docs.
 
 Image and volume widgets accept NumPy arrays, PyTorch tensors (CPU or GPU), or quantem
 `Dataset` (`Dataset2d` / `Dataset3d` / `Dataset4dstem`), pulling calibration and
-units automatically from the dataset when present. Crystal widgets accept a CIF
+units automatically from the dataset when present. `DiffractionSim` accepts a CIF
 path or ASE structure instead.
 
 ## Interactive without a Python kernel

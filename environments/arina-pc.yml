@@ -10,7 +10,7 @@
 #
 # Install, in a Miniforge Prompt inside an empty folder (one line):
 #
-#   curl -LO https://raw.githubusercontent.com/bobleesj/quantem.widget/microscope/environments/arina-pc.yml && conda env create -f arina-pc.yml && call conda activate arina-pc && python -m ipykernel install --user --name arina-pc && widget build && jupyter lab src/quantem-widget/environments/browse.ipynb
+#   curl -LO https://raw.githubusercontent.com/electronmicroscopy/quantem.widget/main/environments/arina-pc.yml && conda env create -f arina-pc.yml && call conda activate arina-pc && python -m ipykernel install --user --name arina-pc && widget build && jupyter lab src/quantem-widget/environments/browse.ipynb
 #
 # Every later session:   conda activate arina-pc && jupyter lab
 # New features:          conda activate arina-pc && widget update
@@ -29,7 +29,7 @@ dependencies:
       # PyTorch index. quantem.gpu[cuda] accepts it (torch >= 2.11).
       - --extra-index-url https://download.pytorch.org/whl/cu130
       - torch==2.14.1+cu130
-      - -e git+https://github.com/bobleesj/quantem.gpu.git@microscope#egg=quantem.gpu
-      - -e git+https://github.com/bobleesj/quantem.widget.git@microscope#egg=quantem.widget
+      - -e git+https://github.com/electronmicroscopy/quantem.gpu.git@main#egg=quantem.gpu
+      - -e git+https://github.com/electronmicroscopy/quantem.widget.git@main#egg=quantem.widget
       # the extras of the checkouts above: CuPy for CUDA 13 with its libraries, and the fit dependencies
       - quantem.gpu[cuda]
