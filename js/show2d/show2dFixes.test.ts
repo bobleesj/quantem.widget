@@ -185,24 +185,25 @@ describe("Show2D P0/P1 helpers", () => {
       expect(computeSubpixelFftClickReadout(32.2, 32.1, 64, 64, 0.2)).toBeNull();
     });
 
-    it("resamples 1024-bin raw histogram onto 256 clipped display bins and computes stats", () => {
-      const bins = new Uint32Array(1024);
+    it("maps 256-bin [displayMin, displayMax] histogram directly even when displayMax < rawMax", () => {
+      const bins = new Uint32Array(256);
       bins[100] = 50;
       bins[200] = 150;
-      bins[1020] = 5; // clipped out when displayMax < rawMax
       const res = resampleFftRangeAndHist({
         displayMin: 0,
         displayMax: 500,
         rawMin: 0,
-        rawMax: 1024,
+        rawMax: 1e6,
         bins,
       });
       expect(res.bins).toHaveLength(256);
-      expect(Math.max(...res.bins)).toBeCloseTo(1, 6);
+      expect(res.bins[200]).toBeCloseTo(1, 6);
+      expect(res.bins[100]).toBeCloseTo(50 / 150, 6);
       expect(res.range).toEqual({ min: 0, max: 500 });
       expect(res.stats[1]).toBe(0);
       expect(res.stats[2]).toBe(500);
-      expect(res.stats[0]).toBeGreaterThan(150);
+      expect(res.stats[0]).toBeLessThan(500);
+      expect(res.stats[0]).toBeGreaterThan(250);
       expect(res.stats[3]).toBeGreaterThan(0);
     });
   });

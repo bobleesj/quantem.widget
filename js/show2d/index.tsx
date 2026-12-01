@@ -4312,7 +4312,7 @@ function Show2D() {
         };
       }
       const placement = panelPlacement(panel);
-      if (placement.rotationTurns !== 0 || placement.flipX || placement.flipY) continue;
+      if (placement.rotationTurns !== 0 || placement.flipX || placement.flipY || placement.canvasW !== canvasW || placement.canvasH !== canvasH) continue;
       if (!gpuPanelSlotCurrent(engine, panel)) continue;
       const ctx = gpuPanelContext(engine, panel);
       if (!ctx) continue;
@@ -4487,7 +4487,35 @@ function Show2D() {
             colorbarVminRef.current = panelRangesRef.current[0].vmin;
             colorbarVmaxRef.current = panelRangesRef.current[0].vmax;
           }
-          drawGpuPanelsRef.current(appliedPanels, panelRangesRef.current, currentLog);
+          const drawn = drawGpuPanelsRef.current(appliedPanels, panelRangesRef.current, currentLog);
+          const missed = appliedPanels.filter(p => !drawn.has(p));
+          if (missed.length > 0 && isPreviewValid()) {
+            const missedRanges = missed.map(p => panelRangesRef.current[p] || { vmin: 0, vmax: 1 });
+            const cmapNames = missed.map(p => panelCmapFor(p));
+            const flipPreview = Boolean(valueFlipRef.current);
+            const singleCmap = displayColormap(cmapNames[0], flipPreview);
+            const bitmaps = uint8FolderPreviewModeRef.current || cmapNames.some(name => name !== cmapNames[0])
+              ? await renderScaledPanelBitmaps(activeEngine, missed, missedRanges, currentLog, cmapNames, mainOffscreensRef.current, flipPreview, isRgbFlags)
+              : await activeEngine.renderSlotsToImageBitmapAsync(missed, missedRanges, currentLog, singleCmap.name, singleCmap.lut);
+            if (!isPreviewValid()) {
+              bitmaps?.forEach(b => b?.close());
+              break;
+            }
+            if (bitmaps && bitmaps[0]) {
+              try {
+                for (let k = 0; k < bitmaps.length; k++) {
+                  const bitmap = bitmaps[k];
+                  const panel = missed[k];
+                  if (!bitmap || isRgbFlags?.[panel]) continue;
+                  const offscreen = mainOffscreensRef.current[panel];
+                  if (offscreen) offscreen.getContext("2d")?.drawImage(bitmap, 0, 0);
+                }
+              } finally {
+                bitmaps.forEach(b => b?.close());
+              }
+              paintPreviewPanelsRef.current(missed);
+            }
+          }
           if (!isGalleryRef.current && appliedPanels.includes(0)) {
             paintOverlayForPanelRef.current(0);
           }
@@ -4656,7 +4684,7 @@ function Show2D() {
       const unit = pixelSize > 0 ? pixelUnit : "px";
       const barPixelSize = pixelSize > 0 ? pixelSize : 1;
       const region = { x: 0, y: 0, width: overlay.width / DPR, height: overlay.height / DPR };
-      const effectiveZoom = view.zoom * (region.width / width);
+      const effectiveZoom = view.zoom * (width > 0 ? panelDrawW / width : 1);
       const scaleBarOptions = show2dScaleBarOptions(scaleBarPosition, scaleBarLength, scaleBarLabel, scaleBarStyle, Boolean(showZoomIndicator));
       if (scaleBarGeometry(region, effectiveZoom, barPixelSize, unit, scaleBarOptions)) {
         ctx.save();
@@ -7751,9 +7779,13 @@ function Show2D() {
 
       if (panelHasScaleBar(panel)) {
         const view = getZoomState(panel);
+        const placement = panelPlacement(panel);
+        const panelRotated = normalizeQuarterTurns(placement.rotationTurns) % 2 !== 0;
+        const panelDrawW = panelRotated ? placement.canvasH : placement.canvasW;
         const barPixelSize = pixelSize > 0 ? pixelSize : 1;
         const unit = pixelSize > 0 ? pixelUnit : "px";
-        const scaleBar = scaleBarGeometry({ x: 0, y: 0, width: canvasW, height: canvasH }, view.zoom * (canvasW / width), barPixelSize, unit, show2dScaleBarOptions(scaleBarPosition, scaleBarLength, scaleBarLabel, scaleBarStyle, Boolean(showZoomIndicator)));
+        const effectiveZoom = view.zoom * (width > 0 ? panelDrawW / width : 1);
+        const scaleBar = scaleBarGeometry({ x: 0, y: 0, width: canvasW, height: canvasH }, effectiveZoom, barPixelSize, unit, show2dScaleBarOptions(scaleBarPosition, scaleBarLength, scaleBarLabel, scaleBarStyle, Boolean(showZoomIndicator)));
         if (scaleBar) {
           const barY = y + scaleBar.barY;
           const barX = x + scaleBar.barX;

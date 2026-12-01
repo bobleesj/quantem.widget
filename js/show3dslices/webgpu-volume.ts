@@ -8,6 +8,8 @@ import { getGPUDevice, guardGPUMemory } from "../display/device";
 // Types
 // ============================================================================
 
+export type VolumeRenderMode = "alpha" | "mip" | "isosurface";
+
 export interface VolumeRenderParams {
   colIndex: number;  // 0..numCols-1 (current slice positions for plane indicators)
   rowIndex: number;  // 0..numRows-1
@@ -30,11 +32,18 @@ export interface VolumeRenderParams {
   flip?: boolean;
   vmin: number;  // 0..1 normalized (maps to texture's [0,1] range)
   vmax: number;  // 0..1 normalized
+  renderMode?: VolumeRenderMode;
+  thresholdFloor?: number; // 0..1 normalized floor below which alpha is 0
+  gamma?: number;          // > 0 transfer gamma (default 1.0)
+  isoLevel?: number;       // 0..1 threshold for shaded isosurface mode
+  clipMin?: [number, number, number]; // [slice, row, col] normalized 0..1
+  clipMax?: [number, number, number]; // [slice, row, col] normalized 0..1
 }
 
-interface RenderOptions {
+export interface RenderOptions {
   sliceStretch: number;       // depth axis display stretch
   orthographic: boolean;
+  aspectOverride?: [number, number, number];
   // While a slider drags: canvas pixels per CSS pixel and ray steps, traded for frame rate
   draft?: { dpr: number; numSteps: number };
 }
@@ -178,6 +187,124 @@ function orthographic(left: number, right: number, bottom: number, top: number, 
   return m;
 }
 
+/**
+ * Physical 3D box aspect ratio (longest axis <= 1 along XY, Z scaled by sliceStretch).
+ * `voxelSizeA` is `[sliceA, rowA, colA]`, where 0 denotes an uncalibrated axis.
+ */
+export function computePhysicalAspect(
+  numCols: number,
+  numRows: number,
+  numSlices: number,
+  voxelSizeA?: readonly [number, number, number] | readonly number[],
+  sliceStretch: number = 1.0,
+): [number, number, number] {
+  const c = Math.max(1, numCols);
+  const r = Math.max(1, numRows);
+  const s = Math.max(1, numSlices);
+  let dz = 1;
+  let dr = 1;
+  let dc = 1;
+  if (voxelSizeA && voxelSizeA.length >= 3) {
+    const raw = [Number(voxelSizeA[0]) || 0, Number(voxelSizeA[1]) || 0, Number(voxelSizeA[2]) || 0];
+    const positive = raw.filter((v) => v > 0);
+    if (positive.length > 0) {
+      const fallback = Math.pow(positive.reduce((a, b) => a * b, 1), 1 / positive.length);
+      dz = raw[0] > 0 ? raw[0] : fallback;
+      dr = raw[1] > 0 ? raw[1] : fallback;
+      dc = raw[2] > 0 ? raw[2] : fallback;
+    }
+  }
+  const stretch = Number.isFinite(sliceStretch) ? Math.max(0.02, sliceStretch) : 1.0;
+  const extentX = c * dc;
+  const extentY = r * dr;
+  const extentZ = s * dz * stretch;
+  const maxDim = Math.max(extentX, extentY, extentZ, 1e-6);
+  return [extentX / maxDim, extentY / maxDim, extentZ / maxDim];
+}
+
+/** Shared camera view-projection transform matching VolumeRenderer's WGSL camera exactly. */
+export function computeVolumeViewProj(
+  camera: CameraState,
+  aspect: number,
+  orthographicView: boolean,
+): { viewMatrix: Float32Array; viewProj: Float32Array; invViewProj: Float32Array; eye: [number, number, number] } {
+  const cy = Math.cos(camera.yaw), sy = Math.sin(camera.yaw);
+  const cp = Math.cos(camera.pitch), sp = Math.sin(camera.pitch);
+  const eyeX = camera.distance * cp * sy + camera.panX;
+  const eyeY = camera.distance * sp + camera.panY;
+  const eyeZ = camera.distance * cp * cy;
+
+  const targetX = camera.panX, targetY = camera.panY, targetZ = 0;
+  let fx = targetX - eyeX, fy = targetY - eyeY, fz = targetZ - eyeZ;
+  const fLen = Math.sqrt(fx * fx + fy * fy + fz * fz) || 1;
+  fx /= fLen; fy /= fLen; fz /= fLen;
+  let sideX = fy * 0 - fz * 1, sideY = fz * 0 - fx * 0, sideZ = fx * 1 - fy * 0;
+  const sLen = Math.sqrt(sideX * sideX + sideY * sideY + sideZ * sideZ) || 1;
+  sideX /= sLen; sideY /= sLen; sideZ /= sLen;
+  const ux = sideY * fz - sideZ * fy, uy = sideZ * fx - sideX * fz, uz = sideX * fy - sideY * fx;
+  const roll = camera.roll ?? 0;
+  const cr = Math.cos(roll), sr = Math.sin(roll);
+  const upX = ux * cr + sideX * sr;
+  const upY = uy * cr + sideY * sr;
+  const upZ = uz * cr + sideZ * sr;
+  const viewMatrix = lookAt(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, upX, upY, upZ);
+  const fov = Math.PI / 4;
+  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+  const projMatrix = orthographicView
+    ? (() => {
+        const viewH = 2 * camera.distance * Math.tan(fov / 2);
+        const viewW = viewH * safeAspect;
+        return orthographic(-viewW / 2, viewW / 2, -viewH / 2, viewH / 2, 0.01, 100.0);
+      })()
+    : perspective(fov, safeAspect, 0.01, 100.0);
+  const viewProj = mat4Multiply(projMatrix, viewMatrix);
+  const invViewProj = mat4Inverse(viewProj);
+  return { viewMatrix, viewProj, invViewProj, eye: [eyeX, eyeY, eyeZ] };
+}
+
+/**
+ * Project a 3D volume coordinate `(slice, row, col)` to 2D CSS canvas pixels
+ * using the exact camera view-projection matrix of VolumeRenderer.
+ */
+export function projectVolumePoint(
+  slice: number,
+  row: number,
+  col: number,
+  volumeShape: readonly [number, number, number],
+  aspectRatio: readonly [number, number, number],
+  camera: CameraState,
+  widthCss: number,
+  heightCss: number,
+  orthographicView: boolean,
+): { x: number; y: number; depth: number; visible: boolean } {
+  const [numSlices, numRows, numCols] = volumeShape;
+  if (widthCss <= 0 || heightCss <= 0 || numSlices <= 0 || numRows <= 0 || numCols <= 0) {
+    return { x: 0, y: 0, depth: 0, visible: false };
+  }
+  const texX = (col + 0.5) / numCols;
+  const texY = (row + 0.5) / numRows;
+  const texZ = (slice + 0.5) / numSlices;
+  const wx = (texX - 0.5) * aspectRatio[0];
+  const wy = (texY - 0.5) * aspectRatio[1];
+  const wz = (texZ - 0.5) * aspectRatio[2];
+
+  const { viewProj } = computeVolumeViewProj(camera, widthCss / heightCss, orthographicView);
+  const cx = viewProj[0] * wx + viewProj[4] * wy + viewProj[8] * wz + viewProj[12];
+  const cy = viewProj[1] * wx + viewProj[5] * wy + viewProj[9] * wz + viewProj[13];
+  const cz = viewProj[2] * wx + viewProj[6] * wy + viewProj[10] * wz + viewProj[14];
+  const cw = viewProj[3] * wx + viewProj[7] * wy + viewProj[11] * wz + viewProj[15];
+  if (cw <= 1e-5) {
+    return { x: 0, y: 0, depth: 1, visible: false };
+  }
+  const ndcX = cx / cw;
+  const ndcY = cy / cw;
+  const ndcZ = cz / cw;
+  const x = (ndcX * 0.5 + 0.5) * widthCss;
+  const y = (0.5 - ndcY * 0.5) * heightCss;
+  const visible = ndcZ >= -1.2 && ndcZ <= 1.2 && x >= -64 && x <= widthCss + 64 && y >= -64 && y <= heightCss + 64;
+  return { x, y, depth: ndcZ, visible };
+}
+
 // ============================================================================
 // WGSL Ray-Casting Shader
 // ============================================================================
@@ -212,8 +339,16 @@ struct Uniforms {
   dataMin: f32,
   dataMax: f32,
   flip: u32,
-  _pad3: f32,
-  _pad4: f32,
+  renderMode: u32,
+  thresholdFloor: f32,
+  gamma: f32,
+  isoLevel: f32,
+  clipMinX: f32,
+  clipMinY: f32,
+  clipMinZ: f32,
+  clipMaxX: f32,
+  clipMaxY: f32,
+  clipMaxZ: f32,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -343,6 +478,35 @@ fn sampleVolume(texCoord: vec3<f32>) -> f32 {
   return textureSampleLevel(volume, volumeSampler, alignedTexCoord(texCoord), 0.0).r;
 }
 
+fn evalIntensity(texCoord: vec3<f32>) -> f32 {
+  return clamp(applyWindow(sampleVolume(texCoord)) * u.brightness, 0.0, 1.0);
+}
+
+fn transferOpacity(rawIntensity: f32) -> f32 {
+  if (rawIntensity <= u.thresholdFloor) {
+    return 0.0;
+  }
+  let span = max(1e-5, 1.0 - u.thresholdFloor);
+  let normalized = clamp((rawIntensity - u.thresholdFloor) / span, 0.0, 1.0);
+  if (abs(u.gamma - 1.0) < 1e-4) {
+    return normalized;
+  }
+  return pow(normalized, max(0.05, u.gamma));
+}
+
+fn clipFaceNormal(pos: vec3<f32>, clipBmin: vec3<f32>, clipBmax: vec3<f32>) -> vec3<f32> {
+  let dMin = abs(pos - clipBmin);
+  let dMax = abs(clipBmax - pos);
+  var bestD = dMin.x;
+  var n = vec3<f32>(-1.0, 0.0, 0.0);
+  if (dMax.x < bestD) { bestD = dMax.x; n = vec3<f32>(1.0, 0.0, 0.0); }
+  if (dMin.y < bestD) { bestD = dMin.y; n = vec3<f32>(0.0, -1.0, 0.0); }
+  if (dMax.y < bestD) { bestD = dMax.y; n = vec3<f32>(0.0, 1.0, 0.0); }
+  if (dMin.z < bestD) { bestD = dMin.z; n = vec3<f32>(0.0, 0.0, -1.0); }
+  if (dMax.z < bestD) { n = vec3<f32>(0.0, 0.0, 1.0); }
+  return n;
+}
+
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
   // Reconstruct ray from clip space: OpenGL convention z in [-1, 1]
@@ -359,7 +523,16 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
   let bmin = -halfExt;
   let bmax = halfExt;
 
-  let tHit = intersectBox(rayOrigin, rayDir, bmin, bmax);
+  let cmin = clamp(vec3<f32>(u.clipMinX, u.clipMinY, u.clipMinZ), vec3<f32>(0.0), vec3<f32>(1.0));
+  let cmax = clamp(vec3<f32>(u.clipMaxX, u.clipMaxY, u.clipMaxZ), cmin, vec3<f32>(1.0));
+  let clipSpan = cmax - cmin;
+  if (clipSpan.x <= 1e-5 || clipSpan.y <= 1e-5 || clipSpan.z <= 1e-5) {
+    return u.bgColor;
+  }
+  let clipBmin = mix(bmin, bmax, cmin);
+  let clipBmax = mix(bmin, bmax, cmax);
+
+  let tHit = intersectBox(rayOrigin, rayDir, clipBmin, clipBmax);
   let tNear = tHit.x;
   let tFar = tHit.y;
   if (tNear > tFar || tFar < 0.0) {
@@ -368,6 +541,106 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 
   let tStart = max(tNear, 0.0);
   let stepSize = (tFar - tStart) / f32(max(1u, u.numSteps));
+
+  // Mode 1: Maximum Intensity Projection (MIP)
+  if (u.renderMode == 1u) {
+    var maxI: f32 = 0.0;
+    for (var i: u32 = 0u; i < 512u; i = i + 1u) {
+      if (i >= u.numSteps) { break; }
+      let t = tStart + (f32(i) + 0.5) * stepSize;
+      let pos = rayOrigin + t * rayDir;
+      let texCoord = worldToTex(pos, bmin, bmax);
+      let val = evalIntensity(texCoord);
+      if (val > maxI) { maxI = val; }
+    }
+    let mipAlpha = clamp(transferOpacity(maxI) * min(1.0, u.opacity * 1.6), 0.0, 1.0);
+    if (mipAlpha <= 1e-4) {
+      return u.bgColor;
+    }
+    let mipColor = textureSampleLevel(colormap, colormapSampler, vec2<f32>(maxI, 0.5), 0.0).rgb;
+    return vec4<f32>(mix(u.bgColor.rgb, mipColor, mipAlpha), 1.0);
+  }
+
+  // Mode 2: Gradient-shaded Isosurface with binary refinement
+  if (u.renderMode == 2u) {
+    let isoThresh = max(u.isoLevel, u.thresholdFloor);
+    var tPrev = tStart;
+    var hitT: f32 = -1.0;
+    var hitBoundary = false;
+    var hitVal: f32 = 0.0;
+    for (var i: u32 = 0u; i < 512u; i = i + 1u) {
+      if (i >= u.numSteps) { break; }
+      let t = tStart + (f32(i) + 0.5) * stepSize;
+      let pos = rayOrigin + t * rayDir;
+      let texCoord = worldToTex(pos, bmin, bmax);
+      let val = evalIntensity(texCoord);
+      if (val >= isoThresh) {
+        if (i == 0u) {
+          hitT = t;
+          hitVal = val;
+          hitBoundary = true;
+        } else {
+          var lo = tPrev;
+          var hi = t;
+          for (var b: u32 = 0u; b < 4u; b = b + 1u) {
+            let mid = 0.5 * (lo + hi);
+            let mPos = rayOrigin + mid * rayDir;
+            let mTex = worldToTex(mPos, bmin, bmax);
+            if (evalIntensity(mTex) >= isoThresh) {
+              hi = mid;
+            } else {
+              lo = mid;
+            }
+          }
+          hitT = 0.5 * (lo + hi);
+          let fPos = rayOrigin + hitT * rayDir;
+          hitVal = evalIntensity(worldToTex(fPos, bmin, bmax));
+        }
+        break;
+      }
+      tPrev = t;
+    }
+    if (hitT < 0.0) {
+      return u.bgColor;
+    }
+    let hitPos = rayOrigin + hitT * rayDir;
+    let hitTex = worldToTex(hitPos, bmin, bmax);
+    var normal: vec3<f32>;
+    if (hitBoundary) {
+      normal = clipFaceNormal(rayOrigin + tStart * rayDir, clipBmin, clipBmax);
+    } else {
+      let dims = vec3<f32>(textureDimensions(volume));
+      let texStep = 1.0 / max(dims, vec3<f32>(2.0));
+      let aspectSafe = max(u.aspectRatio, vec3<f32>(1e-4));
+      let gx = (evalIntensity(clamp(hitTex + vec3<f32>(texStep.x, 0.0, 0.0), cmin, cmax))
+              - evalIntensity(clamp(hitTex - vec3<f32>(texStep.x, 0.0, 0.0), cmin, cmax))) / aspectSafe.x;
+      let gy = (evalIntensity(clamp(hitTex + vec3<f32>(0.0, texStep.y, 0.0), cmin, cmax))
+              - evalIntensity(clamp(hitTex - vec3<f32>(0.0, texStep.y, 0.0), cmin, cmax))) / aspectSafe.y;
+      let gz = (evalIntensity(clamp(hitTex + vec3<f32>(0.0, 0.0, texStep.z), cmin, cmax))
+              - evalIntensity(clamp(hitTex - vec3<f32>(0.0, 0.0, texStep.z), cmin, cmax))) / aspectSafe.z;
+      let grad = vec3<f32>(gx, gy, gz);
+      let gLen = length(grad);
+      if (gLen > 1e-6) {
+        normal = -grad / gLen;
+      } else {
+        normal = -rayDir;
+      }
+    }
+    let viewDir = -rayDir;
+    if (dot(normal, viewDir) < 0.0) {
+      normal = -normal;
+    }
+    let keyDir = normalize(viewDir + vec3<f32>(0.35, 0.55, 0.25));
+    let fillDir = normalize(vec3<f32>(-0.5, -0.3, 0.6));
+    let diffKey = max(dot(normal, keyDir), 0.0);
+    let diffFill = max(dot(normal, fillDir), 0.0);
+    let halfVec = normalize(keyDir + viewDir);
+    let spec = pow(max(dot(normal, halfVec), 0.0), 28.0);
+    let baseColor = textureSampleLevel(colormap, colormapSampler, vec2<f32>(hitVal, 0.5), 0.0).rgb;
+    let litColor = clamp(baseColor * (0.28 + 0.68 * diffKey + 0.18 * diffFill) + vec3<f32>(0.22 * spec), vec3<f32>(0.0), vec3<f32>(1.0));
+    let isoAlpha = clamp(max(u.opacity * 1.15, 0.2), 0.0, 1.0);
+    return vec4<f32>(mix(u.bgColor.rgb, litColor, isoAlpha), 1.0);
+  }
 
   // Compute slice plane intersections (bit0=XY, bit1=oblique vertical)
   let showXY = (u.slicePlaneMask & 1u) != 0u;
@@ -381,7 +654,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     tSliceOblique = intersectObliquePlane(rayOrigin, rayDir, bmin, bmax);
   }
 
-  // Front-to-back compositing
+  // Mode 0: Front-to-back emission-absorption alpha raymarching
   var accum = vec4<f32>(0.0);
 
   for (var i: u32 = 0u; i < 512u; i = i + 1u) {
@@ -418,14 +691,15 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     }
 
     // Sample volume, remap from [vmin, vmax] to [0, 1]
-    var intensity = sampleVolume(texCoord);
-    intensity = applyWindow(intensity);
-    intensity = clamp(intensity * u.brightness, 0.0, 1.0);
+    var intensity = evalIntensity(texCoord);
 
     // Colormap lookup
     let color = textureSampleLevel(colormap, colormapSampler, vec2<f32>(intensity, 0.5), 0.0).rgb;
 
-    // Transfer function: opacity proportional to intensity
+    // Transfer function: threshold floor + gamma shaping
+    if (u.thresholdFloor > 0.0 || abs(u.gamma - 1.0) >= 1e-4) {
+      intensity = transferOpacity(intensity);
+    }
     let alpha = min(1.0, intensity * u.opacity * stepSize * 10.0);
 
     // Front-to-back compositing (emission-absorption)
@@ -474,11 +748,19 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 // 188     dataMin            f32                 4
 // 192     dataMax            f32                 4
 // 196     flip               u32                 4
-// 200     _pad3              f32                 4
-// 204     _pad4              f32                 4
-// total: 208 bytes (must be multiple of 16)
+// 200     renderMode         u32                 4
+// 204     thresholdFloor     f32                 4
+// 208     gamma              f32                 4
+// 212     isoLevel           f32                 4
+// 216     clipMinX           f32                 4
+// 220     clipMinY           f32                 4
+// 224     clipMinZ           f32                 4
+// 228     clipMaxX           f32                 4
+// 232     clipMaxY           f32                 4
+// 236     clipMaxZ           f32                 4
+// total: 240 bytes (multiple of 16)
 
-const UNIFORM_BUFFER_SIZE = 208;
+const UNIFORM_BUFFER_SIZE = 240;
 
 // ============================================================================
 // VolumeRenderer class
@@ -497,12 +779,18 @@ export class VolumeRenderer {
   private device: GPUDevice;
   private context: GPUCanvasContext;
   private canvasFormat: GPUTextureFormat;
+  private shaderModule: GPUShaderModule;
+  private bindGroupLayout: GPUBindGroupLayout;
+  private pipelineLayout: GPUPipelineLayout;
   private pipeline: GPURenderPipeline;
+  private capturePipeline: GPURenderPipeline | null = null;
+  private captureTexture: GPUTexture | null = null;
+  private captureTexW = 0;
+  private captureTexH = 0;
   private volumeTexture: GPUTexture;
   private colormapTexture: GPUTexture;
   private uniformBuffer: GPUBuffer;
   private sampler: GPUSampler;
-  private bindGroupLayout: GPUBindGroupLayout;
   private bindGroup: GPUBindGroup | null = null;
   private aspectRatio: [number, number, number] = [1, 1, 1];
   private canvas: HTMLCanvasElement;
@@ -595,6 +883,8 @@ export class VolumeRenderer {
     // No MSAA: the pipeline renders straight into the canvas texture.
     const shaderModule = device.createShaderModule({ code: VOLUME_SHADER });
     const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [this.bindGroupLayout] });
+    this.shaderModule = shaderModule;
+    this.pipelineLayout = pipelineLayout;
     this.pipeline = device.createRenderPipeline({
       layout: pipelineLayout,
       vertex: { module: shaderModule, entryPoint: "vs_main" },
@@ -607,6 +897,10 @@ export class VolumeRenderer {
     });
 
     this.rebuildBindGroup();
+  }
+
+  getVolumeRange(): [number, number] {
+    return [this.volumeMin, this.volumeMax];
   }
 
   private rebuildBindGroup(): void {
@@ -787,65 +1081,15 @@ export class VolumeRenderer {
     this.device.queue.onSubmittedWorkDone().then(finish, () => { this.inFlight = false; });
   }
 
-  private draw(params: VolumeRenderParams, camera: CameraState, bgColor: [number, number, number], options: RenderOptions): void {
-    if (this.deviceLost || this.disposed) return;
-    const canvas = this.canvas;
-    const { sliceStretch, orthographic: orthographicView, draft } = options;
-
-    // HiDPI backing store, except while a slider drags (draft render)
-    const dpr = draft?.dpr ?? (window.devicePixelRatio || 1);
-    const displayW = canvas.clientWidth;
-    const displayH = canvas.clientHeight;
-    if (displayW === 0 || displayH === 0) return;
-    const bufferW = Math.round(displayW * dpr);
-    const bufferH = Math.round(displayH * dpr);
-    if (bufferW === 0 || bufferH === 0) return;
-    if (canvas.width !== bufferW || canvas.height !== bufferH) {
-      canvas.width = bufferW;
-      canvas.height = bufferH;
-      this.context.configure({
-        device: this.device,
-        format: this.canvasFormat,
-        alphaMode: "opaque",
-      });
-    }
-
-    // Camera setup
-    const cy = Math.cos(camera.yaw), sy = Math.sin(camera.yaw);
-    const cp = Math.cos(camera.pitch), sp = Math.sin(camera.pitch);
-    const eyeX = camera.distance * cp * sy + camera.panX;
-    const eyeY = camera.distance * sp + camera.panY;
-    const eyeZ = camera.distance * cp * cy;
-
-    const targetX = camera.panX, targetY = camera.panY, targetZ = 0;
-    let fx = targetX - eyeX, fy = targetY - eyeY, fz = targetZ - eyeZ;
-    const fLen = Math.sqrt(fx * fx + fy * fy + fz * fz) || 1;
-    fx /= fLen; fy /= fLen; fz /= fLen;
-    let sideX = fy * 0 - fz * 1, sideY = fz * 0 - fx * 0, sideZ = fx * 1 - fy * 0;
-    const sLen = Math.sqrt(sideX * sideX + sideY * sideY + sideZ * sideZ) || 1;
-    sideX /= sLen; sideY /= sLen; sideZ /= sLen;
-    const ux = sideY * fz - sideZ * fy, uy = sideZ * fx - sideX * fz, uz = sideX * fy - sideY * fx;
-    const roll = camera.roll ?? 0;
-    const cr = Math.cos(roll), sr = Math.sin(roll);
-    const upX = ux * cr + sideX * sr;
-    const upY = uy * cr + sideY * sr;
-    const upZ = uz * cr + sideZ * sr;
-    const viewMatrix = lookAt(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, upX, upY, upZ);
-    const fov = Math.PI / 4;
-    const aspect = displayW / displayH;
-    const projMatrix = orthographicView
-      ? (() => {
-          // Match apparent scale at the volume center when toggling from
-          // perspective, while keeping wheel zoom semantics via camera.distance.
-          const viewH = 2 * camera.distance * Math.tan(fov / 2);
-          const viewW = viewH * aspect;
-          return orthographic(-viewW / 2, viewW / 2, -viewH / 2, viewH / 2, 0.01, 100.0);
-        })()
-      : perspective(fov, aspect, 0.01, 100.0);
-    const viewProjMatrix = mat4Multiply(projMatrix, viewMatrix);
-    const invViewProj = mat4Inverse(viewProjMatrix);
-
-    // Number of steps scales with volume size
+  private writeUniforms(
+    params: VolumeRenderParams,
+    camera: CameraState,
+    bgColor: [number, number, number],
+    options: RenderOptions,
+    aspect: number,
+  ): void {
+    const { sliceStretch, orthographic: orthographicView, draft, aspectOverride } = options;
+    const { invViewProj, eye } = computeVolumeViewProj(camera, aspect, orthographicView);
     const maxDim = Math.max(params.numCols, params.numRows, params.numSlices);
     const numSteps = draft?.numSteps ?? Math.min(512, Math.max(128, maxDim * 2));
 
@@ -853,35 +1097,23 @@ export class VolumeRenderer {
     const f32 = this.uniformF32;
     const u32 = this.uniformU32;
 
-    // invViewProj: mat4x4 at offset 0 (16 floats)
     f32.set(invViewProj, 0);
-    // cameraPos: vec3 at offset 64/4=16
-    f32[16] = eyeX; f32[17] = eyeY; f32[18] = eyeZ;
-    // _pad0 at 19
-    // aspectRatio: vec3 at offset 80/4=20
-    f32[20] = this.aspectRatio[0]; f32[21] = this.aspectRatio[1]; f32[22] = this.aspectRatio[2] * Math.max(1, sliceStretch);
-    // _pad1 at 23
-    // bgColor: vec4 at offset 96/4=24
+    f32[16] = eye[0]; f32[17] = eye[1]; f32[18] = eye[2];
+    if (aspectOverride) {
+      f32[20] = aspectOverride[0]; f32[21] = aspectOverride[1]; f32[22] = aspectOverride[2];
+    } else {
+      f32[20] = this.aspectRatio[0]; f32[21] = this.aspectRatio[1]; f32[22] = this.aspectRatio[2] * Math.max(1, sliceStretch);
+    }
     f32[24] = bgColor[0]; f32[25] = bgColor[1]; f32[26] = bgColor[2]; f32[27] = 1.0;
-    // sliceX, sliceY, sliceZ at offset 112/4=28
-    // Slice-plane indicator at texel CENTER (not edge): (i + 0.5) / N
-    // aligns with the volume sampler, which addresses texel centers.
     f32[28] = params.numCols > 0 ? (params.colIndex + 0.5) / params.numCols : 0.5;
     f32[29] = params.numRows > 0 ? (params.rowIndex + 0.5) / params.numRows : 0.5;
     f32[30] = params.numSlices > 0 ? (params.sliceIndex + 0.5) / params.numSlices : 0.5;
-    // opacity at offset 124/4=31
     f32[31] = params.opacity;
-    // brightness at offset 128/4=32
     f32[32] = params.brightness;
-    // numSteps at offset 132/4=33
     u32[33] = numSteps;
-    // slicePlaneMask at offset 136/4=34
     u32[34] = params.slicePlaneMask;
-    // vmin at offset 140/4=35
     f32[35] = params.vmin;
-    // vmax at offset 144/4=36
     f32[36] = params.vmax;
-    // slicePlaneOpacity at offset 148/4=37
     f32[37] = params.slicePlaneOpacity ?? 0.35;
     const theta = ((params.obliqueAngleDeg ?? 0) * Math.PI) / 180;
     let dirX = Math.cos(theta);
@@ -914,7 +1146,6 @@ export class VolumeRenderer {
       endX = centerX + dirX * 2;
       endY = centerY + dirY * 2;
     }
-    // Oblique segment and direction at offsets 152/4=38 through 172/4=43
     f32[38] = startX;
     f32[39] = startY;
     f32[40] = endX;
@@ -929,10 +1160,46 @@ export class VolumeRenderer {
     f32[47] = this.volumeMin;
     f32[48] = this.volumeMax;
     u32[49] = params.flip ? 1 : 0;
-    f32[50] = 0;
-    f32[51] = 0;
+    u32[50] = params.renderMode === "mip" ? 1 : params.renderMode === "isosurface" ? 2 : 0;
+    f32[51] = Math.max(0, Math.min(0.99, params.thresholdFloor ?? 0));
+    f32[52] = Math.max(0.05, params.gamma ?? 1);
+    f32[53] = Math.max(0.01, Math.min(0.99, params.isoLevel ?? 0.5));
+    const clipMin = params.clipMin ?? [0, 0, 0];
+    const clipMax = params.clipMax ?? [1, 1, 1];
+    f32[54] = Math.max(0, Math.min(1, clipMin[2]));
+    f32[55] = Math.max(0, Math.min(1, clipMin[1]));
+    f32[56] = Math.max(0, Math.min(1, clipMin[0]));
+    f32[57] = Math.max(f32[54], Math.min(1, clipMax[2]));
+    f32[58] = Math.max(f32[55], Math.min(1, clipMax[1]));
+    f32[59] = Math.max(f32[56], Math.min(1, clipMax[0]));
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, uniformData);
+  }
+
+  private draw(params: VolumeRenderParams, camera: CameraState, bgColor: [number, number, number], options: RenderOptions): void {
+    if (this.deviceLost || this.disposed) return;
+    const canvas = this.canvas;
+    const { draft } = options;
+
+    // HiDPI backing store, except while a slider drags (draft render)
+    const dpr = draft?.dpr ?? (window.devicePixelRatio || 1);
+    const displayW = canvas.clientWidth;
+    const displayH = canvas.clientHeight;
+    if (displayW === 0 || displayH === 0) return;
+    const bufferW = Math.round(displayW * dpr);
+    const bufferH = Math.round(displayH * dpr);
+    if (bufferW === 0 || bufferH === 0) return;
+    if (canvas.width !== bufferW || canvas.height !== bufferH) {
+      canvas.width = bufferW;
+      canvas.height = bufferH;
+      this.context.configure({
+        device: this.device,
+        format: this.canvasFormat,
+        alphaMode: "opaque",
+      });
+    }
+
+    this.writeUniforms(params, camera, bgColor, options, displayW / displayH);
 
     // Render directly to canvas (no MSAA)
     const commandEncoder = this.device.createCommandEncoder();
@@ -953,6 +1220,103 @@ export class VolumeRenderer {
     this.device.queue.submit([commandEncoder.finish()]);
   }
 
+  async renderAndWait(
+    params: VolumeRenderParams,
+    camera: CameraState,
+    bgColor: [number, number, number],
+    options: RenderOptions,
+  ): Promise<void> {
+    if (this.deviceLost || this.disposed) return;
+    window.clearTimeout(this.settleTimer);
+    this.waiting = null;
+    this.draw(params, camera, bgColor, options);
+    await this.device.queue.onSubmittedWorkDone();
+  }
+
+  /** Render an exact offscreen RGBA8 frame at `widthPx x heightPx` for PNG/GIF/video export. */
+  async captureRgba(
+    params: VolumeRenderParams,
+    camera: CameraState,
+    bgColor: [number, number, number],
+    options: RenderOptions,
+    widthPx?: number,
+    heightPx?: number,
+  ): Promise<{ width: number; height: number; data: Uint8ClampedArray } | null> {
+    if (this.deviceLost || this.disposed) return null;
+    const w = Math.max(1, Math.round(widthPx ?? (this.canvas.width || this.canvas.clientWidth || 512)));
+    const h = Math.max(1, Math.round(heightPx ?? (this.canvas.height || this.canvas.clientHeight || 512)));
+
+    if (!this.capturePipeline) {
+      this.capturePipeline = this.canvasFormat === "rgba8unorm"
+        ? this.pipeline
+        : this.device.createRenderPipeline({
+            layout: this.pipelineLayout,
+            vertex: { module: this.shaderModule, entryPoint: "vs_main" },
+            fragment: {
+              module: this.shaderModule,
+              entryPoint: "fs_main",
+              targets: [{ format: "rgba8unorm" }],
+            },
+            primitive: { topology: "triangle-list" },
+          });
+    }
+    if (!this.captureTexture || this.captureTexW !== w || this.captureTexH !== h) {
+      this.captureTexture?.destroy();
+      this.captureTexture = this.device.createTexture({
+        size: [w, h, 1],
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      this.captureTexW = w;
+      this.captureTexH = h;
+    }
+
+    this.writeUniforms(params, camera, bgColor, { ...options, draft: undefined }, w / h);
+
+    const bytesPerRowUnaligned = w * 4;
+    const bytesPerRow = Math.ceil(bytesPerRowUnaligned / 256) * 256;
+    const staging = this.device.createBuffer({
+      size: bytesPerRow * h,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+
+    try {
+      const encoder = this.device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: this.captureTexture.createView(),
+          clearValue: { r: bgColor[0], g: bgColor[1], b: bgColor[2], a: 1.0 },
+          loadOp: "clear",
+          storeOp: "store",
+        }],
+      });
+      pass.setPipeline(this.capturePipeline);
+      pass.setBindGroup(0, this.bindGroup!);
+      pass.draw(3);
+      pass.end();
+      encoder.copyTextureToBuffer(
+        { texture: this.captureTexture },
+        { buffer: staging, bytesPerRow, rowsPerImage: h },
+        { width: w, height: h, depthOrArrayLayers: 1 },
+      );
+      this.device.queue.submit([encoder.finish()]);
+      await staging.mapAsync(GPUMapMode.READ);
+      const mapped = new Uint8Array(staging.getMappedRange());
+      const out = new Uint8ClampedArray(w * h * 4);
+      if (bytesPerRow === bytesPerRowUnaligned) {
+        out.set(mapped.subarray(0, w * h * 4));
+      } else {
+        for (let row = 0; row < h; row++) {
+          out.set(mapped.subarray(row * bytesPerRow, row * bytesPerRow + bytesPerRowUnaligned), row * bytesPerRowUnaligned);
+        }
+      }
+      staging.unmap();
+      return { width: w, height: h, data: out };
+    } finally {
+      staging.destroy();
+    }
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -964,6 +1328,7 @@ export class VolumeRenderer {
       // Canvas context may already be unconfigured or lost.
     }
     if (this.deviceLost) return;
+    this.captureTexture?.destroy();
     this.volumeTexture.destroy();
     this.colormapTexture.destroy();
     this.uniformBuffer.destroy();

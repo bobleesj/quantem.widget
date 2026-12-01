@@ -4536,7 +4536,7 @@ function Show3D() {
   // their own percentiles.
   const stackAutoRangeApplies = () => !(
     playRef.current.diffMode !== "off"
-    || browserFilterOnRef.current || frequencyFilterIsActive || !!subpixelAlignEnabled
+    || browserFilterOnRef.current || frequencyFilterIsActiveRef.current || subpixelAlignEnabledRef.current
   );
 
   const rawFrameForIndex = (idx: number, currentIdx: number, currentFrame: Float32Array | null): Float32Array | null => {
@@ -4812,6 +4812,10 @@ function Show3D() {
   const displayAndFrequencyFrameForIndex = (idx: number, currentFrame: Float32Array | null, options: { allowRawOnMiss?: boolean } = {}): Float32Array | null => (
     viewFilteredFrame(idx, measuredFrameForIndex(idx, currentFrame), options)
   );
+  const displayAndFrequencyFrameForIndexRef = React.useRef(displayAndFrequencyFrameForIndex);
+  displayAndFrequencyFrameForIndexRef.current = displayAndFrequencyFrameForIndex;
+  const stackAutoRangeAppliesRef = React.useRef(stackAutoRangeApplies);
+  stackAutoRangeAppliesRef.current = stackAutoRangeApplies;
   const refreshCurrentDisplayFrameForTransform = React.useCallback(() => {
     if (isRgb || width <= 0 || height <= 0 || nSlices <= 0) return;
     const idx = clampSlice(liveSliceIdx);
@@ -5132,7 +5136,7 @@ function Show3D() {
     const engine = gpuCmapRef.current;
     if (!engine || !gpuCmapReadyRef.current) return false;
     const settings = playRef.current;
-    if (settings.imageRotation % 4 !== 0 || settings.zoom !== 1 || settings.panX !== 0 || settings.panY !== 0) return false;
+    if (settings.imageRotation % 4 !== 0 || settings.flipRows || settings.flipCols || settings.zoom !== 1 || settings.panX !== 0 || settings.panY !== 0) return false;
     const naturalVisibleOrder = visiblePanelIndices.length === Math.max(1, nPanels || 1)
       && visiblePanelIndices.every((panel, slot) => panel === slot);
     const panelViewsAreDefault = visiblePanelIndices.every(panel => {
@@ -5263,7 +5267,7 @@ function Show3D() {
     if (
       win <= 1 || settings.diffMode !== "off" ||
       browserFilterOnRef.current || frequencyFilterIsActiveRef.current || subpixelAlignEnabledRef.current ||
-      settings.imageRotation % 4 !== 0
+      settings.imageRotation % 4 !== 0 || settings.flipRows || settings.flipCols
     ) return false;
     const engine = gpuCmapRef.current;
     if (!engine || !gpuCmapReadyRef.current) return false;
@@ -5530,7 +5534,7 @@ function Show3D() {
       // The GPU-cache fast paths (renderGpuCachedSliceDirect and the resident average) draw only
       // unrotated views. A rotated view skips them, so the frame is fetched and drawMain rotates it;
       // a declined fast path would otherwise leave playback running over a frozen canvas.
-      const rotationAllowsGpuCache = (settings.imageRotation % 4) === 0;
+      const rotationAllowsGpuCache = (settings.imageRotation % 4) === 0 && !settings.flipRows && !settings.flipCols;
       let gpuResidentTransformReady = false;
       if (rotationAllowsGpuCache && normalizedAverageWindow(settings.avgWindow) > 1) {
         gpuResidentTransformReady = renderGpuTemporalAverageSliceDirect(next, false);
@@ -5552,7 +5556,7 @@ function Show3D() {
 
       const sourceFrame = frame;
       if (frame && transformActive && !gpuResidentTransformReady && !isRgb) {
-        const filteredFrame = displayAndFrequencyFrameForIndex(next, frame, { allowRawOnMiss: false });
+        const filteredFrame = displayAndFrequencyFrameForIndexRef.current(next, frame, { allowRawOnMiss: false });
         if (!filteredFrame) {
           warmPlaybackDisplayFrame(next, playbackIdxRef.current, frame);
           scheduleTick();
@@ -5634,7 +5638,7 @@ function Show3D() {
         let cpuData: Float32Array | null = frame;
         let cpuDataAlreadyLogged = false;
         if (settings.autoContrast) {
-          const cached = stackAutoRangeApplies() ? (
+          const cached = stackAutoRangeAppliesRef.current() ? (
             cachedAutoDisplayRange(settings.autoVmins, settings.autoVmaxs, next, settings.logScale)
             || cachedAutoDisplayRange(localAutoVminsRef.current, localAutoVmaxsRef.current, next, settings.logScale)
           ) : null;
@@ -5682,6 +5686,8 @@ function Show3D() {
         const canScaledDirect =
           nPanels === 1 &&
           settings.imageRotation % 4 === 0 &&
+          !settings.flipRows &&
+          !settings.flipCols &&
           settings.zoom === 1 &&
           settings.panX === 0 &&
           settings.panY === 0 &&

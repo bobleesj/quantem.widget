@@ -35,6 +35,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "Show2D": ("quantem.widget.show2d", "Show2D"),
     "Show3D": ("quantem.widget.show3d", "Show3D"),
     "Show3DSlices": ("quantem.widget.show3dslices", "Show3DSlices"),
+    "Show3DVolume": ("quantem.widget.show3dvolume", "Show3DVolume"),
     "Show4DSTEM": ("quantem.widget.show4dstem", "Show4DSTEM"),
     "ShowPDF": ("quantem.widget.showpdf", "ShowPDF"),
     "ShowPtycho": ("quantem.widget.showptycho", "ShowPtycho"),

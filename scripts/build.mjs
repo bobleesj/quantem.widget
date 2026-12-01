@@ -32,6 +32,7 @@ const widgets = [
   "show2d",
   "show3d",
   "show3dslices",
+  "show3dvolume",
   "show4dstem",
   "showpdf",
   "showptycho",

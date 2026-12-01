@@ -3840,6 +3840,7 @@ function Show4DSTEM() {
                 local.detSize,
                 local.mode,
               );
+              gpuChunksByCompute.set(created, local.chunks);
               if (local.badPixels.length) created.badPx = local.badPixels;
               return created;
             }
@@ -7332,7 +7333,7 @@ function Show4DSTEM() {
   const fftRunSeqRef = React.useRef(0);
   const [fftVersion, setFftVersion] = React.useState(0);
 
-  React.useLayoutEffect(() => {
+  React.useEffect(() => {
     if (!showFft) {
       setFftGpuActive(false);
       fftGpuInputKeyRef.current = "";

@@ -125,9 +125,10 @@ export function computeSubpixelFftClickReadout(
 }
 
 /**
- * Map a 1024-bin `[rawMin, rawMax]` GPU histogram readout onto 256 normalized bins
- * spanning `[displayMin, displayMax]` and derive approximate `[mean, min, max, std]`
- * stats for the FFT stats bar without reading back full float buffers.
+ * Map the GPU FFT display histogram readout (`displayHistBuffer`, 256 bins over
+ * `[displayMin, displayMax]` or custom bin count) onto `targetBins` normalized
+ * bins spanning `[displayMin, displayMax]` and derive approximate
+ * `[mean, min, max, std]` stats without reading back full float buffers.
  */
 export function resampleFftRangeAndHist(
   result: FftRangeHistResult,
@@ -139,32 +140,25 @@ export function resampleFftRangeAndHist(
 } {
   const displayMin = Number.isFinite(result.displayMin) ? result.displayMin : 0;
   const displayMax = Number.isFinite(result.displayMax) ? result.displayMax : displayMin;
-  const rawMin = Number.isFinite(result.rawMin) ? result.rawMin : displayMin;
-  const rawMax = Number.isFinite(result.rawMax) ? result.rawMax : displayMax;
   const out = new Array<number>(targetBins).fill(0);
   const src = result.bins;
   const srcCount = src.length;
-  const rawSpan = rawMax - rawMin;
   const dispSpan = displayMax - displayMin;
 
   let totalWeight = 0;
   let weightedSum = 0;
   let weightedSqSum = 0;
-  if (srcCount > 0 && rawSpan > 0) {
+  if (srcCount > 0 && dispSpan > 0) {
     for (let i = 0; i < srcCount; i++) {
       const count = src[i];
       if (count === 0) continue;
-      const centerVal = rawMin + ((i + 0.5) / srcCount) * rawSpan;
+      const frac = (i + 0.5) / srcCount;
+      const centerVal = displayMin + frac * dispSpan;
       totalWeight += count;
       weightedSum += count * centerVal;
       weightedSqSum += count * centerVal * centerVal;
-      if (dispSpan > 0) {
-        const t = (centerVal - displayMin) / dispSpan;
-        if (t >= 0 && t <= 1) {
-          const dstIdx = Math.min(targetBins - 1, Math.max(0, Math.floor(t * targetBins)));
-          out[dstIdx] += count;
-        }
-      }
+      const dstIdx = Math.min(targetBins - 1, Math.max(0, Math.floor(frac * targetBins)));
+      out[dstIdx] += count;
     }
   } else if (targetBins > 0) {
     out[0] = 1;
