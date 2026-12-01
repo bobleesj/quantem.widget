@@ -20,12 +20,12 @@ export interface AnimationPresetMeta {
 }
 
 export const ANIMATION_PRESETS: readonly AnimationPresetMeta[] = [
+  { value: "showcase", label: "Showcase Tour", tip: "Choreographed zoom, 360° orbit, Z-cutaway reveal & iso pulse", cycleSec: 13.0 },
   { value: "orbit", label: "Orbit 360°", tip: "Smooth 360° turntable orbit", cycleSec: 9.0 },
   { value: "rock", label: "Rock ±30°", tip: "Stereo-depth figure-8 rocking oscillation", cycleSec: 5.5 },
   { value: "slice_sweep", label: "Z-Slice Sweep", tip: "Sweep Z depth plane with solid 2D cutaway cap", cycleSec: 8.0 },
   { value: "cutaway", label: "3D Cutaway", tip: "Carve an L-corner cutaway to reveal interior atomic structure", cycleSec: 9.5 },
   { value: "iso_sculpt", label: "Iso Sculpt", tip: "Pulse isosurface contour from outer envelope to heavy cores", cycleSec: 7.0 },
-  { value: "showcase", label: "Showcase Tour", tip: "Choreographed zoom, 360° orbit, Z-cutaway reveal & iso pulse", cycleSec: 13.0 },
 ] as const;
 
 export interface AnimationBaseState {

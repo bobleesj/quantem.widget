@@ -353,6 +353,7 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     show_scale_bar = traitlets.Bool(True).tag(sync=True)
     show_controls = traitlets.Bool(True).tag(sync=True)
     controls_collapsed = traitlets.Bool(False).tag(sync=True)
+    auto_hide_controls = traitlets.Bool(True).tag(sync=True)
 
     clip_z = traitlets.List(traitlets.Float(), default_value=[0.0, 1.0]).tag(sync=True)
     clip_row = traitlets.List(traitlets.Float(), default_value=[0.0, 1.0]).tag(sync=True)
@@ -366,7 +367,7 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     view_state = traitlets.Dict(default_value={}).tag(sync=True)
     turntable = traitlets.Bool(False).tag(sync=True)
     turntable_speed = traitlets.Float(1.0).tag(sync=True)
-    animation_preset = traitlets.Unicode("orbit").tag(sync=True)
+    animation_preset = traitlets.Unicode("showcase").tag(sync=True)
 
     markers = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
     show_markers = traitlets.Bool(False).tag(sync=True)
@@ -386,7 +387,7 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         "cmap", "log_scale", "flip", "auto_contrast", "vmin", "vmax", "image_vmin_pct",
         "image_vmax_pct", "render_mode", "threshold_floor", "volume_opacity", "gamma",
         "iso_level", "orthographic", "show_colorbar", "show_axes", "show_clip_box",
-        "show_scale_bar", "show_controls", "controls_collapsed", "clip_z", "clip_row",
+        "show_scale_bar", "show_controls", "controls_collapsed", "auto_hide_controls", "clip_z", "clip_row",
         "clip_col", "voxel_size_A", "slice_stretch", "view", "size", "panel_width_px",
         "view_state", "turntable", "turntable_speed", "animation_preset", "markers",
         "show_markers", "marker_size", "dim_labels", "show_diff", "diff_mode",
@@ -416,7 +417,7 @@ class Show3DVolume(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
 
     @traitlets.validate("animation_preset")
     def _validate_animation_preset(self, proposal: dict) -> str:
-        value = str(proposal["value"] or "orbit").strip().lower()
+        value = str(proposal["value"] or "showcase").strip().lower()
         if value not in _ANIMATION_PRESETS:
             raise traitlets.TraitError(
                 f"animation_preset must be one of {sorted(_ANIMATION_PRESETS)}, got {proposal['value']!r}"

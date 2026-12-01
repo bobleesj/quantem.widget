@@ -132,6 +132,7 @@ class MockModel {
       panel_width_px: 450,
       show_controls: true,
       controls_collapsed: false,
+      auto_hide_controls: true,
       cmap: "plasma",
       log_scale: false,
       flip: false,
@@ -159,7 +160,7 @@ class MockModel {
       view_state: {},
       turntable: false,
       turntable_speed: 1.0,
-      animation_preset: "orbit",
+      animation_preset: "showcase",
       markers: [],
       show_markers: false,
       marker_size: 4.5,
@@ -751,4 +752,69 @@ it("evaluates all 6 seamless preset choreographies and auto-plays when selecting
   await flushMicrotasks();
   expect(model.get("animation_preset")).toBe("slice_sweep");
   expect(model.get("turntable")).toBe(true);
+});
+
+it("collapses all chrome on Hide and auto-hides controls during automatic showcase playback", async () => {
+  vi.useFakeTimers();
+  try {
+    const model = new MockModel({ animation_preset: "orbit", auto_hide_controls: true });
+    act(() => {
+      cleanup = show3dvolume.render({ model, el: container } as never) as (() => void) | undefined;
+    });
+    await flushMicrotasks();
+
+    // Hide collapses BOTH top Mode bar and bottom View bar
+    expect(container.querySelector('button[aria-label="View tilted"]')).toBeTruthy();
+    const hideBtn = container.querySelector('button[aria-label="Hide controls"]') as HTMLButtonElement;
+    expect(hideBtn).toBeTruthy();
+    await act(async () => {
+      hideBtn.click();
+    });
+    await flushMicrotasks();
+    expect(model.get("controls_collapsed")).toBe(true);
+    expect(container.querySelector('button[aria-label="View tilted"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="3D render mode"]')).toBeNull();
+
+    // Restore controls from floating stage corner pill
+    const restoreBtn = container.querySelector('button[aria-label="Restore controls"]') as HTMLButtonElement;
+    expect(restoreBtn).toBeTruthy();
+    await act(async () => {
+      restoreBtn.click();
+    });
+    await flushMicrotasks();
+    expect(model.get("controls_collapsed")).toBe(false);
+    expect(container.querySelector('button[aria-label="View tilted"]')).toBeTruthy();
+
+    // Click unmistakable header Auto button -> starts "showcase" preset and auto-hides after 1.2 s
+    const autoBtn = container.querySelector('button[aria-label="Play automatic showcase preset"]') as HTMLButtonElement;
+    expect(autoBtn).toBeTruthy();
+    await act(async () => {
+      autoBtn.click();
+    });
+    await flushMicrotasks();
+    expect(model.get("animation_preset")).toBe("showcase");
+    expect(model.get("turntable")).toBe(true);
+
+    // Advance timer past 1200 ms auto-hide threshold -> header + View bar collapse automatically
+    await act(async () => {
+      vi.advanceTimersByTime(1300);
+    });
+    await flushMicrotasks();
+    expect(container.querySelector('button[aria-label="View tilted"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Stop automatic showcase preset"]')).toBeNull();
+    const floatingRestore = container.querySelector('button[aria-label="Restore controls"]') as HTMLButtonElement;
+    expect(floatingRestore).toBeTruthy();
+
+    // Clicking Pause in the floating corner pill restores full controls cleanly
+    const floatingPause = container.querySelector('button[aria-label="Pause animation"]') as HTMLButtonElement;
+    expect(floatingPause).toBeTruthy();
+    await act(async () => {
+      floatingPause.click();
+    });
+    await flushMicrotasks();
+    expect(model.get("turntable")).toBe(false);
+    expect(container.querySelector('button[aria-label="View tilted"]')).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
 });

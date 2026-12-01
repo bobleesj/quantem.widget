@@ -185,7 +185,7 @@ const SHOW3DVOLUME_STANDALONE_KEYS = [
   "cmap", "log_scale", "flip", "auto_contrast", "vmin", "vmax", "image_vmin_pct",
   "image_vmax_pct", "render_mode", "threshold_floor", "volume_opacity", "gamma",
   "iso_level", "orthographic", "show_colorbar", "show_axes", "show_clip_box",
-  "show_scale_bar", "show_controls", "controls_collapsed", "clip_z", "clip_row",
+  "show_scale_bar", "show_controls", "controls_collapsed", "auto_hide_controls", "clip_z", "clip_row",
   "clip_col", "voxel_size_A", "slice_stretch", "view", "size", "panel_width_px",
   "view_state", "turntable", "turntable_speed", "animation_preset", "markers", "show_markers",
   "marker_size", "dim_labels", "show_diff", "diff_mode", "diff_align", "diff_cmap",
@@ -396,6 +396,7 @@ function Show3DVolume() {
   const [panelWidthPx] = useModelState<number>("panel_width_px");
   const [showControls] = useModelState<boolean>("show_controls");
   const [controlsCollapsed, setControlsCollapsed] = useModelState<boolean>("controls_collapsed");
+  const [autoHideControls, setAutoHideControls] = useModelState<boolean>("auto_hide_controls");
 
   // Transfer function & rendering traits
   const [cmap, setCmap] = useModelState<string>("cmap");
@@ -430,7 +431,32 @@ function Show3DVolume() {
   const [turntable, setTurntable] = useModelState<boolean>("turntable");
   const [turntableSpeed, setTurntableSpeed] = useModelState<number>("turntable_speed");
   const [animationPreset, setAnimationPreset] = useModelState<AnimationPreset>("animation_preset");
-  const resolvedAnimPreset: AnimationPreset = getAnimationPresetMeta(animationPreset || "orbit").value;
+  const resolvedAnimPreset: AnimationPreset = getAnimationPresetMeta(animationPreset || "showcase").value;
+  const [autoHidden, setAutoHidden] = React.useState(false);
+  const [stageHovered, setStageHovered] = React.useState(false);
+  const autoHideTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    if (autoHideTimerRef.current !== null) {
+      window.clearTimeout(autoHideTimerRef.current);
+      autoHideTimerRef.current = null;
+    }
+    const autoHideEnabled = autoHideControls ?? true;
+    if (!turntable || !autoHideEnabled || !showControls || controlsCollapsed) {
+      setAutoHidden(false);
+      return;
+    }
+    autoHideTimerRef.current = window.setTimeout(() => {
+      autoHideTimerRef.current = null;
+      setAutoHidden(true);
+    }, 1200);
+    return () => {
+      if (autoHideTimerRef.current !== null) {
+        window.clearTimeout(autoHideTimerRef.current);
+        autoHideTimerRef.current = null;
+      }
+    };
+  }, [turntable, autoHideControls, showControls, controlsCollapsed]);
 
   // 3D markers traits
   const [markers, setMarkers] = useModelState<VolumeMarker[]>("markers");
@@ -1585,6 +1611,16 @@ function Show3DVolume() {
     setTurntable(true);
   }, [setAnimationPreset, setTurntable]);
 
+  const handleToggleAutoPreset = React.useCallback(() => {
+    if (turntable && resolvedAnimPreset === "showcase") {
+      setTurntable(false);
+      setAutoHidden(false);
+      return;
+    }
+    setAnimationPreset("showcase");
+    setTurntable(true);
+  }, [turntable, resolvedAnimPreset, setAnimationPreset, setTurntable]);
+
   const applyViewPreset = React.useCallback((preset: VolumeView) => {
     setTurntable(false);
     setView(preset);
@@ -2087,11 +2123,21 @@ function Show3DVolume() {
       applyViewPreset("top");
     } else if (event.key === "3") {
       applyViewPreset("side");
+    } else if (event.key === "h" || event.key === "H") {
+      event.preventDefault();
+      if (autoHidden) {
+        setAutoHidden(false);
+        setControlsCollapsed(false);
+      } else {
+        setControlsCollapsed(!controlsCollapsed);
+      }
     }
-  }, [turntable, setTurntable, handleResetView, applyViewPreset]);
+  }, [turntable, setTurntable, handleResetView, applyViewPreset, autoHidden, controlsCollapsed, setControlsCollapsed]);
 
   // Derived labels & layout sizing
-  const controlsVisible = showControls && !controlsCollapsed;
+  const chromeHidden = !showControls || Boolean(controlsCollapsed) || autoHidden;
+  const controlsVisible = !chromeHidden;
+  const headerVisible = !autoHidden;
   const labels = Array.isArray(dimLabels) && dimLabels.length === 3 ? dimLabels : ["slice", "row", "col"];
   const calStr = voxelSizeA?.some((v) => v > 0)
     ? `${formatPhysicalLength(numSlices, voxelSizeA[0] || 0)} × ${formatPhysicalLength(numRows, voxelSizeA[1] || 0)} × ${formatPhysicalLength(numCols, voxelSizeA[2] || 0)}`
@@ -2238,7 +2284,8 @@ function Show3DVolume() {
       }}
     >
       {/* Header row matching Show3DSlices: title + RenderPathBadge + InfoTooltip left, flat actions right */}
-      <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: `${SPACING.SM}px`, width: stageTotalW, maxWidth: "100%", mb: `${SPACING.XS}px` }}>
+      {headerVisible && (
+        <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: `${SPACING.SM}px`, width: stageTotalW, maxWidth: "100%", mb: `${SPACING.XS}px` }}>
         {showTitle ? (
           <Typography
             variant="caption"
@@ -2289,6 +2336,7 @@ function Show3DVolume() {
                       ["Space", "Turntable"],
                       ["1 / 2 / 3", "Tilted / Top / Side"],
                       ["R", "Reset view"],
+                      ["H", "Hide / show controls"],
                     ]}
                   />
                 </Box>
@@ -2317,11 +2365,30 @@ function Show3DVolume() {
               ))}
             </Select>
           )}
+          {webgpuSupported && (
+            <Button
+              size="small"
+              sx={{
+                ...compactButton,
+                color: turntable && resolvedAnimPreset === "showcase" ? themeColors.accent : themeColors.text,
+                fontWeight: turntable && resolvedAnimPreset === "showcase" ? "bold" : "normal",
+                border: turntable && resolvedAnimPreset === "showcase" ? `1px solid ${themeColors.accent}` : "1px solid transparent",
+              }}
+              onClick={handleToggleAutoPreset}
+              aria-label={turntable && resolvedAnimPreset === "showcase" ? "Stop automatic showcase preset" : "Play automatic showcase preset"}
+              title="Run automatic 3D Showcase Tour (orbit, Z-slice sweep, cutaway & iso sculpt)"
+            >
+              {turntable && resolvedAnimPreset === "showcase" ? "Stop Auto" : "Auto"}
+            </Button>
+          )}
           {showControls && (
             <Button
               size="small"
               sx={compactButton}
-              onClick={() => setControlsCollapsed(!controlsCollapsed)}
+              onClick={() => {
+                setAutoHidden(false);
+                setControlsCollapsed(!controlsCollapsed);
+              }}
               aria-label={controlsCollapsed ? "Show controls" : "Hide controls"}
             >
               {controlsCollapsed ? "Controls" : "Hide"}
@@ -2357,6 +2424,7 @@ function Show3DVolume() {
           </Menu>
         </Box>
       </Box>
+      )}
 
       {/* Inline volume controls directly above the 3D canvas(es) — mode-gated Show3DSlices bar */}
       {controlsVisible && (
@@ -2487,7 +2555,69 @@ function Show3DVolume() {
 
       {/* Multi-Panel Camera-Locked WebGPU Stage — 0 px gap borderless panels */}
       {webgpuSupported ? (
-        <Box sx={{ display: "flex", flexWrap: "nowrap", alignItems: "flex-start", gap: 0, maxWidth: "100%" }}>
+        <Box
+          onPointerEnter={() => setStageHovered(true)}
+          onPointerLeave={() => setStageHovered(false)}
+          sx={{ position: "relative", display: "flex", flexWrap: "nowrap", alignItems: "flex-start", gap: 0, width: "fit-content", maxWidth: "100%" }}
+        >
+          {chromeHidden && showControls && (
+            <Box
+              data-testid="floating-stage-controls"
+              sx={{
+                position: "absolute",
+                top: 6,
+                right: 6,
+                zIndex: 12,
+                display: "flex",
+                alignItems: "center",
+                gap: 0.5,
+                px: 0.75,
+                py: 0.25,
+                bgcolor: "rgba(11, 13, 18, 0.78)",
+                backdropFilter: "blur(6px)",
+                border: "1px solid rgba(255, 255, 255, 0.16)",
+                opacity: stageHovered ? 1 : 0,
+                transition: "opacity 180ms ease",
+                pointerEvents: stageHovered ? "auto" : "none",
+                "@media (pointer: coarse)": { opacity: 0.92, pointerEvents: "auto" },
+                "&:focus-within": { opacity: 1, pointerEvents: "auto" },
+              }}
+            >
+              {turntable && (
+                <Typography sx={{ fontSize: 10, fontFamily: "monospace", color: themeColors.accent, whiteSpace: "nowrap" }}>
+                  {getAnimationPresetMeta(resolvedAnimPreset).label}
+                </Typography>
+              )}
+              <IconButton
+                size="small"
+                onClick={() => {
+                  if (turntable) {
+                    setTurntable(false);
+                    setAutoHidden(false);
+                  } else {
+                    setTurntable(true);
+                  }
+                }}
+                sx={{ color: themeColors.accent, p: 0.25 }}
+                aria-label={turntable ? "Pause animation" : "Play animation"}
+                title={turntable ? "Pause animation (Space)" : "Play animation preset (Space)"}
+              >
+                {turntable ? <PauseIcon sx={{ fontSize: 16 }} /> : <PlayArrowIcon sx={{ fontSize: 16 }} />}
+              </IconButton>
+              <Button
+                size="small"
+                sx={{ ...compactButton, color: "#fff", px: 0.5 }}
+                onClick={() => {
+                  setAutoHidden(false);
+                  setControlsCollapsed(false);
+                }}
+                aria-label="Restore controls"
+                title="Show controls (H)"
+              >
+                Controls
+              </Button>
+            </Box>
+          )}
           {visiblePanelIndices.map((pIdx, slotIdx) => {
             const pTitle = panelTitles?.[pIdx] ?? (multiPanel ? `Panel ${pIdx + 1}` : "");
             const panelMarkerCount = (markers || []).filter((m) => m.panel === undefined || m.panel === null || m.panel === pIdx).length;
@@ -2621,7 +2751,7 @@ function Show3DVolume() {
       )}
 
       {/* Inline bottom View & Turntable row — matching Show3DSlices directly under the 3D box */}
-      {webgpuSupported && (
+      {webgpuSupported && controlsVisible && (
         <Box sx={{ ...inlineVolumeControlRow, mt: "2px" }}>
           <Typography sx={controlLabel}>View</Typography>
           {VOLUME_VIEW_PRESETS.map(({ value, label, description }) => (
@@ -2771,7 +2901,7 @@ function Show3DVolume() {
                 aria-expanded={Boolean(advancedAnchor)}
                 sx={{
                   ...compactButton,
-                  color: Boolean(advancedAnchor) || showColorbar || showAxes || !showScaleBar ? themeColors.accent : themeColors.textMuted,
+                  color: Boolean(advancedAnchor) || showColorbar || showAxes || !showScaleBar || !(autoHideControls ?? true) ? themeColors.accent : themeColors.textMuted,
                 }}
               >
                 Advanced
@@ -2835,6 +2965,16 @@ function Show3DVolume() {
                       onChange={(e) => setShowScaleBar(e.target.checked)}
                       sx={switchStyles.small}
                       slotProps={switchInputSlot("Toggle orthographic physical scale bar")}
+                    />
+                  </Box>
+                  <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 1 }}>
+                    <Typography sx={controlLabel}>Auto-hide</Typography>
+                    <Switch
+                      size="small"
+                      checked={Boolean(autoHideControls ?? true)}
+                      onChange={(e) => setAutoHideControls(e.target.checked)}
+                      sx={switchStyles.small}
+                      slotProps={switchInputSlot("Auto-hide controls during playback")}
                     />
                   </Box>
                 </Box>

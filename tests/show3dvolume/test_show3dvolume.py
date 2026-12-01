@@ -208,14 +208,17 @@ def test_show3dvolume_public_export_offline_panels_dataset_and_roi():
     assert np.all(peaks[:, 0] >= 6.5)
     assert w_roi.show_markers is True
 
-    # Animation presets validate and round-trip via state_dict
-    assert w_roi.animation_preset == "orbit"
+    # Animation presets & auto_hide_controls validate and round-trip via state_dict
+    assert w_roi.animation_preset == "showcase"
+    assert w_roi.auto_hide_controls is True
     for preset in ("orbit", "rock", "slice_sweep", "cutaway", "iso_sculpt", "showcase"):
         w_roi.animation_preset = preset
         assert w_roi.animation_preset == preset
     with pytest.raises(Exception):
         w_roi.animation_preset = "invalid_preset"
+    w_roi.auto_hide_controls = False
     snap_anim = w_roi.state_dict()
     w_anim = Show3DVolume(vol_roi)
     w_anim.load_state_dict(snap_anim)
     assert w_anim.animation_preset == "showcase"
+    assert w_anim.auto_hide_controls is False
