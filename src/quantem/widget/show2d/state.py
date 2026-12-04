@@ -2,7 +2,7 @@
 
 import pathlib
 
-from quantem.widget.utils.state_io import read_state
+from quantem.widget.state import GalleryTraitsMixin
 from quantem.widget.show2d.options import (
     _normalize_inset_plot_specs,
     _normalize_marker_mapping,
@@ -93,12 +93,7 @@ class Show2DState:
         "diff_mode", "diff_reference", "columns", "selected_idx", "selected_panels",
         "roi_active", "roi_list", "roi_selected_idx", "profile_line",
         "image_rotations", "rotation_scope", "image_flips_horizontal", "image_flips_vertical",
-        "denoise", "denoise_sigma", "denoise_bin", "denoise_scope", "show_denoise",
-        "denoise_enabled", "denoise_modes", "denoise_sigmas", "denoise_bins",
-        "frequency_filter", "frequency_filter_enabled", "frequency_filter_cutoff",
-        "frequency_filter_center", "frequency_filter_width", "frequency_filter_modes",
-        "frequency_filter_cutoffs", "frequency_filter_centers", "frequency_filter_widths",
-        "frequency_filter_scope", "show_frequency_filter",
+        *GalleryTraitsMixin._FILTER_STATE_KEYS,
     )
 
     def state_dict(self) -> dict:
@@ -112,7 +107,7 @@ class Show2DState:
         do not fit this widget's panel count or page layout are skipped rather
         than raising. A key ``state_dict`` does not write raises before
         anything is applied."""
-        state = _rescale_view(dict(read_state(state, "Show2D", self._STATE_KEYS)), 1 / self._display_bin)
+        state = _rescale_view(self._read_state_dict(state), 1 / self._display_bin)
         n_images = int(self.n_images)
         saved_n_pages = max(1, int(state.get("n_pages", self.n_pages)))
         saved_panels_per_page = max(0, int(state.get("panels_per_page", self.panels_per_page)))

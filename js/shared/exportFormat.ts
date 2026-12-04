@@ -36,3 +36,16 @@ export function exportTitleSlug(title: string, fallback: string): string {
   const slug = (title || fallback).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
   return slug || fallback;
 }
+
+/** Build `<slug>_<shape>[_<suffix>].<ext>` for widget export downloads. */
+export function makeExportFilename(
+  title: string,
+  fallback: string,
+  dims: readonly number[],
+  ext: string,
+  suffix = "",
+): string {
+  const slug = exportTitleSlug(title, fallback);
+  const shape = dims.join("x");
+  return suffix ? `${slug}_${shape}_${suffix}.${ext}` : `${slug}_${shape}.${ext}`;
+}

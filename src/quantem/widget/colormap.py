@@ -145,6 +145,22 @@ def contrast_uint8(values: np.ndarray, vmin: float, vmax: float) -> np.ndarray:
     return np.nan_to_num(levels, nan=0.0).astype(np.uint8)
 
 
+def colorize_window(
+    values: np.ndarray,
+    vmin: float,
+    vmax: float,
+    cmap: str,
+    *,
+    log_scale: bool = False,
+    empty_zero: bool = False,
+) -> np.ndarray:
+    """Map scalar values in display window ``[vmin, vmax]`` through ``cmap`` to uint8 RGB."""
+    processed = signed_log1p(values) if log_scale else values
+    if empty_zero and vmax <= vmin:
+        return colorize(np.zeros_like(np.asarray(processed, dtype=np.float32)), cmap)
+    return colorize(contrast_uint8(processed, vmin, vmax) / 255.0, cmap)
+
+
 def colormap_names() -> tuple[str, ...]:
     """Names of the display LUTs, in their table order."""
     return tuple(COLORMAP_POINTS)

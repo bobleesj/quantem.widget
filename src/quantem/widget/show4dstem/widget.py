@@ -73,7 +73,7 @@ from quantem.widget.show4dstem.streaming import _shape_of, _size_label, live_fra
 from quantem.widget.show4dstem.session import DetectorSessionSource, SessionSeries
 from quantem.widget.show4dstem.streaming import StreamFollower
 from quantem.widget.show4dstem.live import LiveFolder
-from quantem.widget.state import SavedStateMixin
+from quantem.widget.state import DisplayTraitsMixin, SavedStateMixin
 from quantem.widget.units import acquisition_calibration, per_axis, stated, wrap_degrees
 from quantem.widget.utils.array import device_array
 from quantem.widget.utils.state_io import read_state
@@ -152,7 +152,7 @@ def master_contract(master) -> dict:
     return required
 
 
-class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.AnyWidget):
+class Show4DSTEM(DisplayTraitsMixin, SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.AnyWidget):
     """Interactive 4D-STEM viewer.
 
     Drag over the scan to pick a position and see its diffraction pattern; drag
@@ -241,8 +241,6 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
 
     _esm = pathlib.Path(__file__).parent.parent / "static" / "show4dstem.js"
 
-    title = traitlets.Unicode("").tag(sync=True)
-    show_title = traitlets.Bool(True).tag(sync=True)
     # The dataset being browsed: its folder (first line) and file name (second line), above the title; empty hides
     # them. A host (a scanning GUI) sets them as the browsed dataset changes (frame_metadata gives what it reads).
     source_folder = traitlets.Unicode("").tag(sync=True)
@@ -358,8 +356,6 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
     scan_sampling_A = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
     detector_sampling_mrad = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
     detector_sampling_inv_A = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
-    _static_fallback_image = traitlets.Unicode("").tag(sync=True)
-    _static_fallback_mime = traitlets.Unicode("image/jpeg").tag(sync=True)
     dp_colormap = traitlets.Unicode("inferno").tag(sync=True)
     vi_colormap = traitlets.Unicode("inferno").tag(sync=True)
     fft_colormap = traitlets.Unicode("inferno").tag(sync=True)
@@ -381,10 +377,7 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
     _preset_request = traitlets.Unicode("").tag(sync=True)
     _detector_preset_name = traitlets.Unicode("").tag(sync=True)
     fft_window = traitlets.Bool(True).tag(sync=True)
-    show_controls = traitlets.Bool(True).tag(sync=True)
-    controls_collapsed = traitlets.Bool(False).tag(sync=True)
     show_stats = traitlets.Bool(True).tag(sync=True)
-    show_scale_bar = traitlets.Bool(True).tag(sync=True)
     panel_width_px = traitlets.Int(0).tag(sync=True)
     dp_panel_width_px = traitlets.Int(0).tag(sync=True)
     vi_panel_width_px = traitlets.Int(0).tag(sync=True)
@@ -927,9 +920,7 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
             write_command_launcher(out.parent, "Show4DSTEM", viewer_html=out.name)
             how = (f"WebGPU folder - reads its data files over HTTP; double-click Show4DSTEM.command in "
                    f"{out.parent.name}/ to open (a bare double-click of the HTML will not load the data)")
-        size_mb = out.stat().st_size / (1024 * 1024)
-        self.export_status = f"Exported {out.name} ({size_mb:.1f} MB, {html_export.mode_label(dtype, detector_bin, scan_bin, kind)}) - {how}"
-        return out
+        return self._report_export(out, html_export.mode_label(dtype, detector_bin, scan_bin, kind), suffix=f" - {how}")
 
     def _html_export_options(self, payload: dict, mode: str = "") -> dict:
         """The ``export_html`` keywords of a toolbar request, validated as a Python call is (``HtmlExportMixin`` hook)."""
@@ -1083,7 +1074,7 @@ class Show4DSTEM(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidge
         A file of another ``schema`` or a key ``state_dict`` does not write
         raises before anything is applied.
         """
-        state = read_state(state, "Show4DSTEM", self._STATE_KEYS)
+        state = self._read_state_dict(state)
         normalisers = {
             "view_mode": self._normalize_view_mode,
             "compare_dp_mode": self._normalize_compare_dp_mode,

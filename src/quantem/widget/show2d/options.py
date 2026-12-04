@@ -1,11 +1,9 @@
 """Show2D constructor option normalizers: panel title spans and style, row and
 column markers, inset plots, text annotations and shape overlays.
 
-Each ``_normalize_*`` function turns the loosely typed constructor value (a
-mapping keyed by panel index or label, a flat sequence, or one spec) into the
-exact list shape the browser renders, raising ``ValueError`` on typos so a
-misspelled key never silently drops an annotation from a figure. Show3D
-imports several of these for its own gallery options.
+Each ``_normalize_*`` turns loosely typed constructor values into the JSON-safe
+list/dict shape the browser renders, raising on typos. Show3D imports several
+of these for its gallery options.
 """
 
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -13,54 +11,84 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 import numpy as np
 import traitlets
 
-_PANEL_TITLE_STYLE_KEYS = {
-    "bg",
-    "fg",
-    "border_color",
-    "border_width",
-    "pad_x",
-    "pad_y",
-    "max_width",
-    "radius",
-    "font_weight",
-    "font_family",
-    "align",
-    "opacity",
-    "outline_color",
-    "outline_width",
-    "x",
-    "y",
-    "anchor",
-    "offset",
-}
-
-
-_SCALE_BAR_STYLE_KEYS = {
-    "offset",
-    "label_gap",
-    "font_family",
-    "font_size",
-    "font_weight",
-    "color",
-    "outline_color",
-    "outline_width",
-    "bar_height",
-    "bar_width",
-    "shadow_color",
-}
+_PANEL_TITLE_STYLE_KEYS = frozenset({
+    "bg", "fg", "border_color", "border_width", "pad_x", "pad_y", "max_width",
+    "radius", "font_weight", "font_family", "align", "opacity", "outline_color",
+    "outline_width", "x", "y", "anchor", "offset",
+})
+_SCALE_BAR_STYLE_KEYS = frozenset({
+    "offset", "label_gap", "font_family", "font_size", "font_weight", "color",
+    "outline_color", "outline_width", "bar_height", "bar_width", "shadow_color",
+})
+_ANNOTATION_STYLE_KEYS = frozenset({
+    "text", "math", "spans", "panel", "position", "anchor", "x", "y", "box",
+    "variant", "class_name", "bg", "color", "border_color", "border_width",
+    "font_size", "font_weight", "font_family", "pad_x", "pad_y", "radius",
+    "opacity", "align", "max_width", "offset", "outline_color", "outline_width",
+})
+_ANNOTATION_POSITIONS = frozenset({
+    "top-left", "top-center", "top-right", "center-left", "center",
+    "center-right", "bottom-left", "bottom-center", "bottom-right",
+})
+_ANNOTATION_VARIANTS = frozenset({"badge", "pill", "plain", "outline", "callout"})
+_OVERLAY_SHAPES = frozenset({"circle", "rect"})
+_OVERLAY_COORDS = frozenset({"data", "relative"})
+_OVERLAY_LINE_STYLES = ["solid", "dashed", "dotted", "dashdot"]
+_OVERLAY_STYLE_KEYS = frozenset({
+    "shape", "coords", "panel", "center", "radius", "box", "color", "line_width",
+    "line_style", "line_dash", "fill_color", "opacity", "fill_opacity",
+    "stroke_opacity", "z_order", "class_name",
+})
+_INSET_STR_KEYS = (
+    "title", "legend", "legend_position", "annotation", "annotation_position",
+    "xlabel", "ylabel", "color", "point_color", "border_color", "text_color",
+    "tick_color", "position", "background",
+)
+_INSET_FLOAT_KEYS = (
+    "size", "height", "line_width", "border_width", "background_alpha",
+    "tick_font_size", "label_font_size", "legend_font_size",
+)
+_ANNOTATION_STR_KEYS = (
+    "position", "anchor", "variant", "class_name", "bg", "color", "border_color",
+    "font_weight", "font_family", "align", "max_width", "outline_color",
+)
+_ANNOTATION_FLOAT_KEYS = (
+    "x", "y", "border_width", "font_size", "pad_x", "pad_y", "radius", "opacity", "outline_width",
+)
 
 
 def _finite_values(value: object, *, count: int, message: str) -> list[float]:
-    """``value`` flattened to exactly ``count`` finite floats, else ``ValueError(message)``.
-
-    Offsets, axis limits, points and boxes all pass through here, so a NaN or a
-    wrong length fails at construction under the option's own name instead of
-    reaching the browser as a NaN coordinate.
-    """
+    """``value`` flattened to exactly ``count`` finite floats, else ``ValueError(message)``."""
     values = np.asarray(value, dtype=np.float64).ravel()
     if values.size != count or not np.isfinite(values).all():
         raise ValueError(message)
     return [float(item) for item in values]
+
+
+def _finite_float(value: object, *, label: str) -> float:
+    """One finite float with ``label`` in the error message."""
+    out = float(value)
+    if not np.isfinite(out):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return out
+
+
+def _clamped_box(value: object, *, min_size: float, message: str) -> list[float]:
+    """Four finite values clamped to ``[0, 1]`` with width/height >= ``min_size``."""
+    left, top, width, height = _finite_values(value, count=4, message=message)
+    return [
+        max(0.0, min(1.0, left)),
+        max(0.0, min(1.0, top)),
+        max(min_size, min(1.0, width)),
+        max(min_size, min(1.0, height)),
+    ]
+
+
+def _check_allowed_keys(spec: Mapping[object, object], allowed: Collection[str], option: str) -> None:
+    """Reject unknown keys in an annotation or overlay entry."""
+    unknown = sorted(str(key) for key in spec if str(key) not in allowed)
+    if unknown:
+        raise ValueError(f"{option} entries only accept keys {sorted(allowed)}, got {unknown[0]!r}")
 
 
 def _normalize_style_mapping(
@@ -105,9 +133,7 @@ def _normalize_style_mapping(
 def _normalize_panel_title_style(style: Mapping[str, object] | None) -> dict[str, object]:
     """Normalize JSON-safe panel-title chrome options."""
     return _normalize_style_mapping(
-        style,
-        name="panel_title_style",
-        allowed_keys=_PANEL_TITLE_STYLE_KEYS,
+        style, name="panel_title_style", allowed_keys=_PANEL_TITLE_STYLE_KEYS,
         float_keys=frozenset({"border_width", "pad_x", "pad_y", "radius", "opacity", "outline_width", "x", "y"}),
     )
 
@@ -115,9 +141,7 @@ def _normalize_panel_title_style(style: Mapping[str, object] | None) -> dict[str
 def _normalize_scale_bar_style(style: Mapping[str, object] | None) -> dict[str, object]:
     """Normalize JSON-safe scale-bar style options."""
     return _normalize_style_mapping(
-        style,
-        name="scale_bar_style",
-        allowed_keys=_SCALE_BAR_STYLE_KEYS,
+        style, name="scale_bar_style", allowed_keys=_SCALE_BAR_STYLE_KEYS,
         float_keys=frozenset({"label_gap", "font_size", "outline_width", "bar_height", "bar_width"}),
         positive_keys=frozenset({"font_size", "bar_height", "bar_width"}),
         non_negative_keys=frozenset({"outline_width"}),
@@ -147,43 +171,27 @@ def _normalize_marker_mapping(markers: Mapping[object, object] | None, *, name: 
 
 
 def _title_span(item: Mapping[str, object]) -> tuple[str, dict[str, str]]:
-    """One rich span: its plain text plus the ``{"text"|"math", "color"}`` dict the browser draws.
-
-    A non-empty ``math`` entry wins over ``text`` because the browser typesets
-    it; the plain text keeps the raw LaTeX so label lookup and exports still
-    have a string.
-    """
+    """One rich span: its plain text plus the ``{"text"|"math", "color"}`` dict the browser draws."""
     if item.get("math") not in (None, ""):
         text = str(item.get("math"))
         span: dict[str, str] = {"math": text}
     else:
         text = "" if item.get("text") is None else str(item.get("text"))
         span = {"text": text}
-    color = item.get("color")
-    if color not in (None, ""):
-        span["color"] = str(color)
+    if item.get("color") not in (None, ""):
+        span["color"] = str(item["color"])
     return text, span
 
 
 def _is_one_rich_title(values: object) -> bool:
-    """Whether a title input is ONE rich title (a span dict or a list of span dicts), not a per-panel list.
-
-    ``labels=[{"text": "a"}, {"text": "b"}]`` is one two-span title, so the
-    per-panel normalizers must wrap it instead of reading two panels.
-    """
+    """Whether a title input is ONE rich title (a span dict or list of span dicts), not a per-panel list."""
     return isinstance(values, Mapping) or (
         isinstance(values, (list, tuple)) and bool(values) and all(isinstance(item, Mapping) for item in values)
     )
 
 
 def _normalize_title_spans(value: object) -> tuple[str, list[dict[str, str]] | None]:
-    """Return plain fallback text plus optional safe colored text spans.
-
-    Panel-title spans are structured dictionaries, not HTML. The plain text
-    fallback keeps existing string-based state, panel lookup, exports, and old
-    notebooks unchanged while the synced span payload lets the frontend color
-    status words such as ``low`` / ``cal`` / ``over``.
-    """
+    """Return plain fallback text plus optional safe colored text spans."""
     if value is None:
         return "", None
     if isinstance(value, str):
@@ -192,14 +200,12 @@ def _normalize_title_spans(value: object) -> tuple[str, list[dict[str, str]] | N
         text, span = _title_span(value)
         return text, [span]
     if isinstance(value, (list, tuple)):
-        spans: list[dict[str, str]] = []
-        plain_parts: list[str] = []
+        spans, plain_parts = [], []
         for index, item in enumerate(value):
             if not isinstance(item, Mapping):
                 raise TypeError(
                     "rich panel title spans must be dictionaries like "
-                    f"{{'text': 'low', 'color': '#60a5fa'}}, got {type(item).__name__} "
-                    f"at span {index}"
+                    f"{{'text': 'low', 'color': '#60a5fa'}}, got {type(item).__name__} at span {index}"
                 )
             text, span = _title_span(item)
             spans.append(span)
@@ -216,9 +222,7 @@ def _normalize_title_span_sequence(
         return None, []
     if _is_one_rich_title(values):
         values = [values]
-    plain: list[str] = []
-    rich: list[list[dict[str, str]]] = []
-    has_rich = False
+    plain, rich, has_rich = [], [], False
     for value in values:
         text, spans = _normalize_title_spans(value)
         plain.append(text)
@@ -229,11 +233,7 @@ def _normalize_title_span_sequence(
 
 def _title_span_sequence_length(values: Sequence[object] | Mapping[str, object] | None) -> int:
     """Return the number of panel titles represented by a rich-title input."""
-    if values is None:
-        return 0
-    if _is_one_rich_title(values):
-        return 1
-    return len(values)
+    return 0 if values is None else (1 if _is_one_rich_title(values) else len(values))
 
 
 def _expand_title_spans_for_flattened_labels(
@@ -244,12 +244,7 @@ def _expand_title_spans_for_flattened_labels(
     n_pages: int,
     panels_per_page: int,
 ) -> list[list[dict[str, str]]]:
-    """Broadcast rich title spans across paged panel layouts.
-
-    Titles given once per page slot repeat on every page, matching how plain
-    ``labels`` of length ``panels_per_page`` broadcast; any other length is
-    returned as is.
-    """
+    """Broadcast rich title spans across paged panel layouts when given once per page slot."""
     if n_pages > 1 and panels_per_page > 0 and original_len == len(spans) == panels_per_page:
         return [list(span) for _ in range(n_pages) for span in spans]
     return spans
@@ -260,27 +255,16 @@ def _normalize_inset_plot_specs(
     *,
     n_items: int,
 ) -> list[dict[str, object]]:
-    """Return JSON-safe per-panel inset plot specifications.
-
-    The public API intentionally mirrors the smallest useful slice of a
-    matplotlib line plot: ``x``, ``y``, optional ``point``, optional
-    ``xlim``/``ylim``, and simple style/placement keys.  Arrays are converted
-    to plain lists so the same trait survives notebook state and HTML export.
-    """
-    if isinstance(inset_plots, dict):
-        raw_specs: list[dict[str, object] | None] = [inset_plots]
-    else:
-        raw_specs = list(inset_plots or [])
+    """Return JSON-safe per-panel inset plot specifications."""
+    raw_specs = [inset_plots] if isinstance(inset_plots, dict) else list(inset_plots or [])
     if not raw_specs:
         return []
     if len(raw_specs) == 1 and n_items > 1:
         raw_specs = raw_specs * n_items
     if len(raw_specs) != int(n_items):
         raise ValueError(
-            f"inset_plots length ({len(raw_specs)}) must be 1 or match the "
-            f"number of Show2D panels ({int(n_items)})"
+            f"inset_plots length ({len(raw_specs)}) must be 1 or match the number of Show2D panels ({int(n_items)})"
         )
-
     normalized: list[dict[str, object]] = []
     for panel, spec in enumerate(raw_specs):
         if not spec:
@@ -288,136 +272,51 @@ def _normalize_inset_plot_specs(
             continue
         if not isinstance(spec, dict):
             raise TypeError(f"inset_plots[{panel}] must be a dict or None")
-        raw_x = spec.get("x")
-        raw_y = spec.get("y")
+        raw_x, raw_y = spec.get("x"), spec.get("y")
         if raw_y is None and "points" in spec:
             points = np.asarray(spec["points"], dtype=np.float64)
             if points.ndim != 2 or points.shape[1] != 2:
-                raise ValueError(
-                    f"inset_plots[{panel}]['points'] must have shape (N, 2)"
-                )
-            x_values = points[:, 0]
-            y_values = points[:, 1]
+                raise ValueError(f"inset_plots[{panel}]['points'] must have shape (N, 2)")
+            x_values, y_values = points[:, 0], points[:, 1]
         else:
             if raw_y is None:
                 raise ValueError(f"inset_plots[{panel}] must include 'y' or 'points'")
             y_values = np.asarray(raw_y, dtype=np.float64).ravel()
-            x_values = (
-                np.arange(y_values.size, dtype=np.float64)
-                if raw_x is None
-                else np.asarray(raw_x, dtype=np.float64).ravel()
-            )
+            x_values = np.arange(y_values.size, dtype=np.float64) if raw_x is None else np.asarray(raw_x, dtype=np.float64).ravel()
         if x_values.size != y_values.size or x_values.size < 2:
-            raise ValueError(
-                f"inset_plots[{panel}] x/y must have the same length >= 2; "
-                f"got {x_values.size} and {y_values.size}"
-            )
+            raise ValueError(f"inset_plots[{panel}] x/y must have the same length >= 2; got {x_values.size} and {y_values.size}")
         if not np.isfinite(x_values).all() or not np.isfinite(y_values).all():
             raise ValueError(f"inset_plots[{panel}] contains NaN or inf")
-        out: dict[str, object] = {
-            "x": [float(value) for value in x_values],
-            "y": [float(value) for value in y_values],
-        }
-        for key in (
-            "title",
-            "legend",
-            "legend_position",
-            "annotation",
-            "annotation_position",
-            "xlabel",
-            "ylabel",
-            "color",
-            "point_color",
-            "border_color",
-            "text_color",
-            "tick_color",
-            "position",
-            "background",
-        ):
-            if key in spec and spec[key] is not None:
+        out: dict[str, object] = {"x": [float(v) for v in x_values], "y": [float(v) for v in y_values]}
+        for key in _INSET_STR_KEYS:
+            if spec.get(key) is not None:
                 out[key] = str(spec[key])
-        for key in ("size", "height", "line_width", "border_width", "background_alpha", "tick_font_size", "label_font_size", "legend_font_size"):
-            if key in spec and spec[key] is not None:
+        for key in _INSET_FLOAT_KEYS:
+            if spec.get(key) is not None:
                 out[key] = float(spec[key])
         for key in ("show_ticks", "show_panel_index"):
-            if key in spec and spec[key] is not None:
+            if spec.get(key) is not None:
                 out[key] = bool(spec[key])
         for key in ("xlim", "ylim", "point"):
-            if key in spec and spec[key] is not None:
+            if spec.get(key) is not None:
                 out[key] = _finite_values(spec[key], count=2, message=f"inset_plots[{panel}]['{key}'] must contain two finite values")
         if spec.get("box") is not None:
-            left, top, width, height = _finite_values(spec["box"], count=4, message=f"inset_plots[{panel}]['box'] must contain four finite values")
-            out["box"] = [
-                max(0.0, min(1.0, left)),
-                max(0.0, min(1.0, top)),
-                max(0.05, min(1.0, width)),
-                max(0.05, min(1.0, height)),
-            ]
+            out["box"] = _clamped_box(spec["box"], min_size=0.05, message=f"inset_plots[{panel}]['box'] must contain four finite values")
         for key in ("xticks", "yticks"):
-            if key in spec and spec[key] is not None:
+            if spec.get(key) is not None:
                 ticks = np.asarray(spec[key], dtype=np.float64).ravel()
                 if ticks.size < 1 or not np.isfinite(ticks).all():
                     raise ValueError(f"inset_plots[{panel}]['{key}'] must contain finite values")
                 out[key] = [float(tick) for tick in ticks]
-        if "margin" in spec and spec["margin"] is not None:
+        if spec.get("margin") is not None:
             margin = np.asarray(spec["margin"], dtype=np.float64).ravel()
             if margin.size == 1:
                 margin = np.repeat(margin, 2)
             if margin.size != 2 or not np.isfinite(margin).all():
-                raise ValueError(
-                    f"inset_plots[{panel}]['margin'] must be one number or two finite values"
-                )
+                raise ValueError(f"inset_plots[{panel}]['margin'] must be one number or two finite values")
             out["margin"] = [max(0.0, float(margin[0])), max(0.0, float(margin[1]))]
         normalized.append(out)
     return normalized
-
-
-_ANNOTATION_STYLE_KEYS = {
-    "text",
-    "math",
-    "spans",
-    "panel",
-    "position",
-    "anchor",
-    "x",
-    "y",
-    "box",
-    "variant",
-    "class_name",
-    "bg",
-    "color",
-    "border_color",
-    "border_width",
-    "font_size",
-    "font_weight",
-    "font_family",
-    "pad_x",
-    "pad_y",
-    "radius",
-    "opacity",
-    "align",
-    "max_width",
-    "offset",
-    "outline_color",
-    "outline_width",
-}
-_ANNOTATION_POSITIONS = {
-    "top-left",
-    "top-center",
-    "top-right",
-    "center-left",
-    "center",
-    "center-right",
-    "bottom-left",
-    "bottom-center",
-    "bottom-right",
-}
-_ANNOTATION_VARIANTS = {"badge", "pill", "plain", "outline", "callout"}
-
-
-def _is_annotation_spec(value: object) -> bool:
-    """Return True when a mapping looks like one annotation spec."""
-    return isinstance(value, Mapping) and any(str(key) in _ANNOTATION_STYLE_KEYS for key in value)
 
 
 def _panel_target_index(
@@ -428,14 +327,7 @@ def _panel_target_index(
     option: str,
     entry_keys: Collection[str] = (),
 ) -> int:
-    """Resolve an annotation, overlay or scale-bar target from an integer index or a panel label.
-
-    ``option`` names the argument that carried the target, so a bad one
-    points the user at the right keyword. ``entry_keys`` are the keys of one
-    entry of that argument: a mapping with none of them is read as
-    panel -> entry, so a misspelled entry key arrives here as a panel and the
-    error names the keys an entry takes.
-    """
+    """Resolve an annotation, overlay or scale-bar target from an integer index or a panel label."""
     if isinstance(panel, bool):
         raise ValueError(f"{option}: a panel must be an index or label, got {panel!r}")
     if isinstance(panel, str) and labels is not None and panel in labels:
@@ -456,15 +348,11 @@ def _normalize_panel_indices(
     labels: Sequence[str] | None,
     n_items: int,
 ) -> list[int]:
-    """Resolve the ``scale_bar_panels`` selectors (indices or labels) to unique panel indices."""
+    """Resolve ``scale_bar_panels`` selectors (indices or labels) to unique panel indices."""
     if panels is None:
         return []
-    if isinstance(panels, (str, bytes)) or not isinstance(panels, Sequence):
-        raw_values = [panels]
-    else:
-        raw_values = list(panels)
-    indices = [_panel_target_index(raw, labels=labels, n_items=n_items, option="scale_bar_panels") for raw in raw_values]
-    return list(dict.fromkeys(indices))
+    raw_values = [panels] if (isinstance(panels, (str, bytes)) or not isinstance(panels, Sequence)) else list(panels)
+    return list(dict.fromkeys(_panel_target_index(raw, labels=labels, n_items=n_items, option="scale_bar_panels") for raw in raw_values))
 
 
 def _normalize_panel_annotation_spec(spec: object, *, panel: int) -> dict[str, object] | None:
@@ -474,45 +362,22 @@ def _normalize_panel_annotation_spec(spec: object, *, panel: int) -> dict[str, o
     if isinstance(spec, str):
         spec = {"text": spec}
     if not isinstance(spec, Mapping):
-        raise TypeError(
-            f"panel_annotations[{panel}] entries must be strings or mappings, got {type(spec).__name__}"
-        )
-    unknown = sorted(str(key) for key in spec if str(key) not in _ANNOTATION_STYLE_KEYS)
-    if unknown:
-        raise ValueError(
-            "panel_annotations entries only accept keys "
-            f"{sorted(_ANNOTATION_STYLE_KEYS)}, got {unknown[0]!r}"
-        )
-    raw_text = spec.get("text", "")
-    raw_math = spec.get("math")
-    raw_spans = spec.get("spans")
+        raise TypeError(f"panel_annotations[{panel}] entries must be strings or mappings, got {type(spec).__name__}")
+    _check_allowed_keys(spec, _ANNOTATION_STYLE_KEYS, "panel_annotations")
+    raw_math, raw_spans = spec.get("math"), spec.get("spans")
     if raw_spans is not None:
         text, spans = _normalize_title_spans(raw_spans)
     elif raw_math not in (None, ""):
-        text = str(raw_math)
-        spans = [{"math": text}]
+        text, spans = str(raw_math), [{"math": str(raw_math)}]
     else:
-        text, spans = _normalize_title_spans(raw_text)
+        text, spans = _normalize_title_spans(spec.get("text", ""))
     out: dict[str, object] = {"text": text}
     if raw_math not in (None, ""):
         out["math"] = str(raw_math)
     if spans:
         out["spans"] = spans
-    for key in (
-        "position",
-        "anchor",
-        "variant",
-        "class_name",
-        "bg",
-        "color",
-        "border_color",
-        "font_weight",
-        "font_family",
-        "align",
-        "max_width",
-        "outline_color",
-    ):
-        if key in spec and spec[key] not in (None, ""):
+    for key in _ANNOTATION_STR_KEYS:
+        if spec.get(key) not in (None, ""):
             out[key] = str(spec[key])
     position = str(out.get("position", "top-left"))
     if position not in _ANNOTATION_POSITIONS:
@@ -523,24 +388,13 @@ def _normalize_panel_annotation_spec(spec: object, *, panel: int) -> dict[str, o
     if "variant" in out and out["variant"] not in _ANNOTATION_VARIANTS:
         raise ValueError(f"panel annotation variant must be one of {sorted(_ANNOTATION_VARIANTS)}, got {out['variant']!r}")
     out.setdefault("variant", "badge")
-    for key in ("x", "y", "border_width", "font_size", "pad_x", "pad_y", "radius", "opacity", "outline_width"):
-        if key in spec and spec[key] is not None:
-            value = float(spec[key])
-            if not np.isfinite(value):
-                raise ValueError(f"panel annotation {key} must be finite, got {value!r}")
-            if key in {"x", "y", "opacity"}:
-                value = max(0.0, min(1.0, value))
-            out[key] = value
-    raw_box = spec.get("box")
-    if raw_box is not None:
-        left, top, width, height = _finite_values(raw_box, count=4, message="panel annotation box must contain four finite values")
-        out["box"] = [
-            max(0.0, min(1.0, left)),
-            max(0.0, min(1.0, top)),
-            max(0.01, min(1.0, width)),
-            max(0.01, min(1.0, height)),
-        ]
-    if "offset" in spec and spec["offset"] is not None:
+    for key in _ANNOTATION_FLOAT_KEYS:
+        if spec.get(key) is not None:
+            value = _finite_float(spec[key], label=f"panel annotation {key}")
+            out[key] = max(0.0, min(1.0, value)) if key in {"x", "y", "opacity"} else value
+    if spec.get("box") is not None:
+        out["box"] = _clamped_box(spec["box"], min_size=0.01, message="panel annotation box must contain four finite values")
+    if spec.get("offset") is not None:
         out["offset"] = _finite_values(spec["offset"], count=2, message="panel annotation offset must contain two finite values")
     return out
 
@@ -552,18 +406,18 @@ def _group_panel_specs(
     labels: Sequence[str] | None,
     option: str,
     entry_keys: frozenset[str],
-    is_spec,
-    normalize_spec,
+    normalize_spec: Callable[..., dict[str, object] | None],
     require_nonempty_text: bool = False,
     allow_broadcast_scalar: bool = False,
 ) -> list[list[dict[str, object]]]:
+    """Route a mapping, single entry, or list of entries to per-panel lists."""
     if specs is None:
         return []
+    is_spec = lambda v: isinstance(v, Mapping) and any(str(k) in entry_keys for k in v)
     grouped: list[list[dict[str, object]]] = [[] for _ in range(int(n_items))]
 
     def add(panel: int, value: object) -> None:
-        values = value if isinstance(value, (list, tuple)) else [value]
-        for item in values:
+        for item in (value if isinstance(value, (list, tuple)) else [value]):
             normalized = normalize_spec(item, panel=panel)
             if normalized is not None and (not require_nonempty_text or normalized.get("text", "")):
                 grouped[panel].append(normalized)
@@ -583,14 +437,23 @@ def _group_panel_specs(
     raw = list(specs)  # type: ignore[arg-type]
     if not raw:
         return []
-    if not allow_broadcast_scalar:
-        flat_with_panel = any(isinstance(item, Mapping) and "panel" in item for item in raw)
-        if all(is_spec(item) for item in raw) and not flat_with_panel:
-            for panel in range(int(n_items)):
-                for item in raw:
-                    add(panel, item)
-            return grouped
-    _route_panel_list(raw, add, n_items=n_items, labels=labels, option=option)
+    flat_with_panel = any(isinstance(item, Mapping) and "panel" in item for item in raw)
+    if not allow_broadcast_scalar and all(is_spec(item) for item in raw) and not flat_with_panel:
+        for panel in range(int(n_items)):
+            for item in raw:
+                add(panel, item)
+        return grouped
+    if int(n_items) == 1 and not flat_with_panel:
+        for item in raw:
+            add(0, item)
+    elif len(raw) == int(n_items) and not flat_with_panel:
+        for panel, value in enumerate(raw):
+            add(panel, value)
+    else:
+        for item in raw:
+            if not isinstance(item, Mapping) or "panel" not in item:
+                raise ValueError(f"{option} as a flat list must include panel=... on every entry, or pass a per-panel list/dict")
+            add(_panel_target_index(item["panel"], labels=labels, n_items=n_items, option=option), item)
     return grouped
 
 
@@ -602,98 +465,14 @@ def _normalize_panel_annotations(
 ) -> list[list[dict[str, object]]]:
     """Normalize per-panel annotation labels."""
     return _group_panel_specs(
-        panel_annotations,
-        n_items=n_items,
-        labels=labels,
-        option="panel_annotations",
-        entry_keys=_ANNOTATION_STYLE_KEYS,
-        is_spec=_is_annotation_spec,
-        normalize_spec=_normalize_panel_annotation_spec,
-        require_nonempty_text=True,
-        allow_broadcast_scalar=True,
+        panel_annotations, n_items=n_items, labels=labels, option="panel_annotations",
+        entry_keys=_ANNOTATION_STYLE_KEYS, normalize_spec=_normalize_panel_annotation_spec,
+        require_nonempty_text=True, allow_broadcast_scalar=True,
     )
 
 
-def _route_panel_list(
-    raw: list[object],
-    add: Callable[[int, object], None],
-    *,
-    n_items: int,
-    labels: Sequence[str] | None,
-    option: str,
-) -> None:
-    """Send each entry of a list-valued annotation or overlay option to its panel through ``add``.
-
-    One panel takes every entry; a list as long as the gallery is per panel;
-    otherwise every entry must name its ``panel=``. Without the explicit
-    ``panel=`` rule a flat list of the wrong length would land on the wrong panels.
-    """
-    flat_with_panel = any(isinstance(item, Mapping) and "panel" in item for item in raw)
-    if int(n_items) == 1 and not flat_with_panel:
-        for item in raw:
-            add(0, item)
-        return
-    if len(raw) == int(n_items) and not flat_with_panel:
-        for panel, value in enumerate(raw):
-            add(panel, value)
-        return
-    for item in raw:
-        if not isinstance(item, Mapping) or "panel" not in item:
-            raise ValueError(
-                f"{option} as a flat list must include panel=... on every entry, "
-                "or pass a per-panel list/dict"
-            )
-        add(_panel_target_index(item["panel"], labels=labels, n_items=n_items, option=option), item)
-
-
-_OVERLAY_SHAPES = {"circle", "rect"}
-_OVERLAY_COORDS = {"data", "relative"}
-# The four stroke patterns the browser draws; any other pattern is a line_dash list.
-_OVERLAY_LINE_STYLES = ["solid", "dashed", "dotted", "dashdot"]
-_OVERLAY_STYLE_KEYS = {
-    "shape",
-    "coords",
-    "panel",
-    "center",
-    "radius",
-    "box",
-    "color",
-    "line_width",
-    "line_style",
-    "line_dash",
-    "fill_color",
-    "opacity",
-    "fill_opacity",
-    "stroke_opacity",
-    "z_order",
-    "class_name",
-}
-
-
-def _is_overlay_spec(value: object) -> bool:
-    """Return True when a mapping looks like one geometric overlay spec."""
-    return isinstance(value, Mapping) and any(str(key) in _OVERLAY_STYLE_KEYS for key in value)
-
-
-def _finite_float(value: object, *, name: str) -> float:
-    """Return one finite float with a useful user-facing error."""
-    out = float(value)
-    if not np.isfinite(out):
-        raise ValueError(f"panel overlay {name} must be finite, got {value!r}")
-    return out
-
-
-def _finite_float_array(value: object, *, name: str, count: int) -> list[float]:
-    """Return a fixed-length finite float list, with the overlay key ``name`` in the error."""
-    return _finite_values(value, count=count, message=f"panel overlay {name} must contain {count} finite values")
-
-
 def _finite_float_sequence(value: object, *, name: str) -> list[float]:
-    """Return a non-empty finite float list for custom dash patterns.
-
-    An all-zero or negative dash array makes the browser draw nothing or throw,
-    so it is rejected here.
-    """
+    """Return a non-empty non-negative finite float list (at least one positive) for dash patterns."""
     values = np.asarray(value, dtype=np.float64).ravel()
     if values.size == 0 or not np.isfinite(values).all():
         raise ValueError(f"panel overlay {name} must contain finite values")
@@ -711,12 +490,7 @@ def _normalize_panel_overlay_spec(spec: object, *, panel: int) -> dict[str, obje
         return None
     if not isinstance(spec, Mapping):
         raise TypeError(f"panel_overlays[{panel}] entries must be mappings, got {type(spec).__name__}")
-    unknown = sorted(str(key) for key in spec if str(key) not in _OVERLAY_STYLE_KEYS)
-    if unknown:
-        raise ValueError(
-            "panel_overlays entries only accept keys "
-            f"{sorted(_OVERLAY_STYLE_KEYS)}, got {unknown[0]!r}"
-        )
+    _check_allowed_keys(spec, _OVERLAY_STYLE_KEYS, "panel_overlays")
     shape = str(spec.get("shape", "circle"))
     if shape not in _OVERLAY_SHAPES:
         raise ValueError(f"panel overlay shape must be one of {sorted(_OVERLAY_SHAPES)}, got {shape!r}")
@@ -728,18 +502,19 @@ def _normalize_panel_overlay_spec(spec: object, *, panel: int) -> dict[str, obje
     if shape == "circle":
         if spec.get("center") is None or spec.get("radius") is None:
             raise ValueError("circle overlays require center=(row, col) and radius")
-        radius = _finite_float(spec["radius"], name="radius")
+        radius = _finite_float(spec["radius"], label="panel overlay radius")
         if radius <= 0:
             raise ValueError(f"circle overlay radius must be > 0, got {radius}")
-        out.update({"center": _finite_float_array(spec["center"], name="center", count=2), "radius": radius})
+        out.update({
+            "center": _finite_values(spec["center"], count=2, message="panel overlay center must contain 2 finite values"),
+            "radius": radius,
+        })
     else:
         if spec.get("box") is None:
             raise ValueError("rect overlays require box=(row0, col0, row1, col1)")
-        row0, col0, row1, col1 = _finite_float_array(spec["box"], name="box", count=4)
-        if row1 < row0:
-            row0, row1 = row1, row0
-        if col1 < col0:
-            col0, col1 = col1, col0
+        row0, col0, row1, col1 = _finite_values(spec["box"], count=4, message="panel overlay box must contain 4 finite values")
+        row0, row1 = min(row0, row1), max(row0, row1)
+        col0, col1 = min(col0, col1), max(col0, col1)
         if row1 == row0 or col1 == col0:
             raise ValueError("rect overlays must have non-zero width and height")
         out["box"] = [row0, col0, row1, col1]
@@ -749,7 +524,7 @@ def _normalize_panel_overlay_spec(spec: object, *, panel: int) -> dict[str, obje
     has_fill = fill_color not in (None, "", "none", "None")
     if has_fill:
         out["fill_color"] = str(fill_color)
-    out["line_width"] = _finite_float(spec.get("line_width", 2.0), name="line_width")
+    out["line_width"] = _finite_float(spec.get("line_width", 2.0), label="panel overlay line_width")
     if out["line_width"] < 0:
         raise ValueError(f"panel overlay line_width must be >= 0, got {out['line_width']}")
     line_style = str(spec.get("line_style", "solid"))
@@ -758,16 +533,10 @@ def _normalize_panel_overlay_spec(spec: object, *, panel: int) -> dict[str, obje
     out["line_style"] = line_style
     if "line_dash" in spec:
         out["line_dash"] = _finite_float_sequence(spec["line_dash"], name="line_dash")
-    opacity = max(0.0, min(1.0, _finite_float(spec.get("opacity", 1.0), name="opacity")))
-    out["opacity"] = opacity
-    default_fill_opacity = 1.0 if has_fill else 0.0
-    out["fill_opacity"] = max(
-        0.0,
-        min(1.0, _finite_float(spec.get("fill_opacity", default_fill_opacity), name="fill_opacity")),
-    )
-    out["stroke_opacity"] = max(0.0, min(1.0, _finite_float(spec.get("stroke_opacity", 1.0), name="stroke_opacity")))
-    out["z_order"] = _finite_float(spec.get("z_order", 0.0), name="z_order")
-    if "class_name" in spec and spec["class_name"] not in (None, ""):
+    for key, default in (("opacity", 1.0), ("fill_opacity", 1.0 if has_fill else 0.0), ("stroke_opacity", 1.0)):
+        out[key] = max(0.0, min(1.0, _finite_float(spec.get(key, default), label=f"panel overlay {key}")))
+    out["z_order"] = _finite_float(spec.get("z_order", 0.0), label="panel overlay z_order")
+    if spec.get("class_name") not in (None, ""):
         out["class_name"] = str(spec["class_name"])
     return out
 
@@ -780,28 +549,17 @@ def _normalize_panel_overlays(
 ) -> list[list[dict[str, object]]]:
     """Normalize per-panel circle/rect overlays."""
     return _group_panel_specs(
-        panel_overlays,
-        n_items=n_items,
-        labels=labels,
-        option="panel_overlays",
-        entry_keys=_OVERLAY_STYLE_KEYS,
-        is_spec=_is_overlay_spec,
-        normalize_spec=_normalize_panel_overlay_spec,
+        panel_overlays, n_items=n_items, labels=labels, option="panel_overlays",
+        entry_keys=_OVERLAY_STYLE_KEYS, normalize_spec=_normalize_panel_overlay_spec,
     )
 
 
 def _validate_panel_overlays_trait(widget, proposal: dict) -> list[list[dict]]:
-    """Normalize every overlay written to the trait, as ``panel_overlays=`` does.
-
-    The browser draws the normalized spec only (``"rect"``, sorted corners,
-    one name per style key), so a spec written straight to the trait takes
-    the same pass; what the browser writes back after a drag is already
-    normalized and comes out unchanged. A refused spec raises ``TraitError``,
-    the one error traitlets rolls a held write (a frontend message) back on.
-    Show2D and Show3D register it as their ``panel_overlays`` validator.
-    """
+    """Normalize every overlay written to the trait, raising ``TraitError`` on invalid specs."""
     try:
-        return [[_normalize_panel_overlay_spec(spec, panel=panel) for spec in specs]
-                for panel, specs in enumerate(proposal["value"])]
+        return [
+            [_normalize_panel_overlay_spec(spec, panel=panel) for spec in specs]
+            for panel, specs in enumerate(proposal["value"])
+        ]
     except (ValueError, TypeError) as error:
         raise traitlets.TraitError(str(error)) from error

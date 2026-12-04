@@ -16,23 +16,24 @@ import DownloadIcon from "@mui/icons-material/Download";
 import FastForwardIcon from "@mui/icons-material/FastForward";
 import FastRewindIcon from "@mui/icons-material/FastRewind";
 import ImageIcon from "@mui/icons-material/Image";
-import PauseIcon from "@mui/icons-material/Pause";
-import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 import ShowChartIcon from "@mui/icons-material/ShowChart";
 import StopIcon from "@mui/icons-material/Stop";
 import TableChartIcon from "@mui/icons-material/TableChart";
 import VisibilityOffIcon from "@mui/icons-material/VisibilityOff";
 import { downloadBlob, extractFloat32, formatNumber, preserveRestoredWidgetModelsOnSave } from "../format";
-import { COLORMAPS, COLORMAP_NAMES } from "../display/colormaps";
+import { COLORMAPS, COLORMAP_NAMES, renderToOffscreen } from "../display/colormaps";
 import { histogramBins } from "../display/cpuColormap";
 import { sampleLineProfile } from "../display/geometry";
 import { findDataRange, percentileClip } from "../display/stats";
 import { applyHannWindow2D, autoEnhanceFFT, getDisplayFFT, nextPow2, shiftedMagnitude } from "../display/fft";
-import { formatScaleLabel, roundToNiceValue } from "../figure";
+import { drawScaleBarHiDPI } from "../figure";
+import { PlayPauseButton } from "../PlayPauseButton";
+import { Histogram as SharedHistogram } from "../shared/Histogram";
+import { drawMultiProfileSparkline } from "../shared/ProfileSparkline";
 import { useTheme, WIDGET_UI_FONT } from "../theme";
-import { compactButton, controlRow, sliderStyles, switchStyles, controlPanel, themedMenuProps as createThemedMenuProps } from "../controlStyles";
+import { compactButton, controlRow, sliderStyles, switchStyles, controlPanel, themedMenuProps as createThemedMenuProps, typography } from "../controlStyles";
 import { DEFAULT_TICK_FACTORS, niceTicks as sharedNiceTicks } from "../shared/ticks";
-import { exportTitleSlug, formatEstimatedHtmlSize, formatSavedBytes } from "../shared/exportFormat";
+import { formatEstimatedHtmlSize, formatSavedBytes, makeExportFilename as sharedMakeExportFilename } from "../shared/exportFormat";
 import { type PendingSave, requestHtmlExport, useSaveExportPayload } from "../shared/exportSave";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
 import { pointToSegmentDistance } from "../shared/geometry";
@@ -181,10 +182,6 @@ const FFT_DISPLAY_RANGE: [number, number] = [0, 1];
 // shared array keeps its props equal across renders, so a hover elsewhere in
 // the widget does not redraw every panel.
 const UNZOOMED_VIEW_CENTER: number[] = [];
-const typography = {
-  label: { fontSize: 11 },
-  value: { fontSize: 10, fontVariantNumeric: "tabular-nums" as const },
-};
 
 function useElementSize(ref: React.RefObject<HTMLElement | null>, fallback: { width: number; height: number }) {
   const [size, setSize] = React.useState(fallback);
@@ -410,8 +407,7 @@ function axisPositionText(value: number, label: string, unit: string, precise = 
 }
 
 function makeExportFilename(title: string, nTraces: number, nPoints: number, mode: "html" | "csv" | "png"): string {
-  const slug = exportTitleSlug(title, "show1d");
-  return `${slug}_${nTraces}x${nPoints}.${mode}`;
+  return sharedMakeExportFilename(title, "show1d", [nTraces, nPoints], mode);
 }
 
 function csvCell(value: string): string {
@@ -710,24 +706,7 @@ function floatImageBitmap(
   const [vmin, vmax] = displayRange && Number.isFinite(displayRange[0]) && Number.isFinite(displayRange[1]) && displayRange[0] < displayRange[1]
     ? displayRange
     : finiteExtent(data, [0, 1]);
-  const bitmap = document.createElement("canvas");
-  bitmap.width = width;
-  bitmap.height = height;
-  const ctx = bitmap.getContext("2d")!;
-  const imageData = ctx.createImageData(width, height);
-  const scale = 255 / Math.max(vmax - vmin, 1e-12);
-  for (let i = 0; i < width * height; i += 1) {
-    const raw = data[i];
-    const finite = Number.isFinite(raw);
-    const level = finite ? Math.max(0, Math.min(255, Math.round((raw - vmin) * scale))) : 0;
-    const lutIdx = level * 3;
-    imageData.data[i * 4] = lut[lutIdx];
-    imageData.data[i * 4 + 1] = lut[lutIdx + 1];
-    imageData.data[i * 4 + 2] = lut[lutIdx + 2];
-    imageData.data[i * 4 + 3] = finite ? 255 : 0;
-  }
-  ctx.putImageData(imageData, 0, 0);
-  return bitmap;
+  return renderToOffscreen(data, width, height, lut, vmin, vmax);
 }
 
 // Draws an already colormapped bitmap at the view's zoom and pan, so a view
@@ -913,51 +892,6 @@ function createSnapshotGroupThumbnailCanvas(
   if (!ctx) return null;
   drawSnapshotGroupThumbnail(ctx, valid, 0, 0, size, false, lut, colors, contrastPreset);
   return { canvas, width: metrics.width, height: metrics.height };
-}
-
-function drawPanelScaleBarHiDPI(
-  canvas: HTMLCanvasElement,
-  dpr: number,
-  zoom: number,
-  pixelSize: number,
-  unit: string,
-  imageWidth: number,
-) {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-  const pxSize = pixelSize > 0 ? pixelSize : 1;
-  const cssWidth = canvas.width / dpr;
-  const cssHeight = canvas.height / dpr;
-  if (cssWidth <= 0 || cssHeight <= 0 || imageWidth <= 0) return;
-
-  const scaleX = cssWidth / imageWidth;
-  const effectiveZoom = Math.max(zoom * scaleX, 1e-12);
-  const targetBarPx = Math.min(60, cssWidth * 0.25);
-  const nicePhysical = roundToNiceValue((targetBarPx / effectiveZoom) * pxSize);
-  const barPx = Math.max(1, (nicePhysical / pxSize) * effectiveZoom);
-  const margin = 12;
-  const barThickness = 5;
-  const fontSize = 16;
-  const barY = cssHeight - margin;
-  const barX = Math.max(margin, cssWidth - barPx - margin);
-
-  ctx.save();
-  ctx.scale(dpr, dpr);
-  ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
-  ctx.shadowBlur = 2;
-  ctx.shadowOffsetX = 1;
-  ctx.shadowOffsetY = 1;
-  ctx.fillStyle = "white";
-  ctx.fillRect(barX, barY, Math.min(barPx, cssWidth - margin - barX), barThickness);
-
-  ctx.font = `${fontSize}px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
-  ctx.fillStyle = "white";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "bottom";
-  ctx.fillText(formatScaleLabel(nicePhysical, unit || "px"), barX + Math.min(barPx, cssWidth - margin - barX) / 2, barY - 4);
-  ctx.restore();
 }
 
 function InteractiveFloatCanvas({
@@ -1197,7 +1131,7 @@ function InteractiveFloatCanvas({
     if (!showScaleBar) return;
     const pxSize = pixelSize > 0 ? pixelSize : 1;
     const unit = pixelSize > 0 ? pixelUnit : "px";
-    drawPanelScaleBarHiDPI(overlay, dpr, localView.zoom, pxSize, unit, width);
+    drawScaleBarHiDPI(overlay, dpr, localView.zoom, pxSize, unit, width, { maxBarFraction: 0.25, showZoomIndicator: false });
   }, [cleanView, colors.accent, currentApiView, drawTick, height, pixelSize, pixelUnit, profileActive, profileLine, showScaleBar, width]);
 
   const handleWheel = React.useCallback((event: WheelEvent) => {
@@ -1853,112 +1787,28 @@ function SnapshotProfilePlot({
 
   React.useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    const cssW = Math.max(1, Math.round(rect.width));
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+    const cssW = Math.max(1, Math.round(canvas.getBoundingClientRect().width));
     const cssH = Math.max(1, Math.round(height));
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
     canvas.style.height = `${cssH}px`;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = colors.bgAlt;
-    ctx.fillRect(0, 0, cssW, cssH);
-
-    const validProfiles = profiles.filter((profile) => profile.values.length >= 2);
-    if (!validProfiles.length) return;
-    const padLeft = 38;
-    const padRight = 8;
-    const padTop = 6;
-    const padBottom = 17;
-    const plotW = Math.max(1, cssW - padLeft - padRight);
-    const plotH = Math.max(1, cssH - padTop - padBottom);
-    let valueMin = Infinity;
-    let valueMax = -Infinity;
-    for (const profile of validProfiles) {
-      for (let idx = 0; idx < profile.values.length; idx += 1) {
-        const value = profile.values[idx];
-        if (!Number.isFinite(value)) continue;
-        valueMin = Math.min(valueMin, value);
-        valueMax = Math.max(valueMax, value);
-      }
-    }
-    if (!Number.isFinite(valueMin) || !Number.isFinite(valueMax)) return;
-    const range = Math.max(valueMax - valueMin, 1e-12);
-    ctx.strokeStyle = colors.border;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(padLeft, padTop);
-    ctx.lineTo(padLeft, padTop + plotH);
-    ctx.lineTo(padLeft + plotW, padTop + plotH);
-    ctx.stroke();
-
-    for (let profileIdx = 0; profileIdx < validProfiles.length; profileIdx += 1) {
-      const profile = validProfiles[profileIdx];
-      const values = profile.values;
-      const active = profile.imageIdx === selectedImageIndex || validProfiles.length === 1;
-      ctx.strokeStyle = validProfiles.length === 1 ? colors.accent : PROFILE_COLORS[profileIdx % PROFILE_COLORS.length];
-      ctx.lineWidth = active ? 1.6 : 1;
-      ctx.globalAlpha = active ? 1 : 0.48;
-      ctx.beginPath();
-      for (let idx = 0; idx < values.length; idx += 1) {
-        const x = padLeft + (idx / Math.max(1, values.length - 1)) * plotW;
-        const y = padTop + plotH - ((values[idx] - valueMin) / range) * plotH;
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-
+    const valid = profiles.filter((p) => p.values.length >= 2);
     const p0 = profileLine[0];
     const p1 = profileLine[1];
-    const distPx = Math.sqrt((Number(p1.col) - Number(p0.col)) ** 2 + (Number(p1.row) - Number(p0.row)) ** 2);
-    const totalDist = pixelSize > 0 ? distPx * pixelSize : distPx;
-    const unit = pixelSize > 0 ? pixelUnit : "px";
-    const tickY = padTop + plotH;
-    const tickStep = roundToNiceValue(totalDist / Math.max(2, Math.floor(plotW / 78)));
-    ctx.font = "9px system-ui, sans-serif";
-    ctx.fillStyle = colors.textMuted;
-    ctx.textBaseline = "top";
-    ctx.strokeStyle = colors.border;
-    for (let value = 0; value <= totalDist + tickStep * 0.01; value += tickStep) {
-      if (value > totalDist * 1.001) break;
-      const frac = totalDist > 0 ? value / totalDist : 0;
-      const x = padLeft + frac * plotW;
-      ctx.beginPath();
-      ctx.moveTo(x, tickY);
-      ctx.lineTo(x, tickY + 3);
-      ctx.stroke();
-      ctx.textAlign = frac < 0.05 ? "left" : frac > 0.95 ? "right" : "center";
-      const label = value % 1 === 0 ? value.toFixed(0) : value.toFixed(1);
-      ctx.fillText(value + tickStep > totalDist ? `${label} ${unit}` : label, x, tickY + 4);
-    }
-    ctx.textAlign = "right";
-    ctx.textBaseline = "top";
-    ctx.fillText(formatCompactValue(valueMax, 3), padLeft - 4, padTop);
-    ctx.textBaseline = "bottom";
-    ctx.fillText(formatCompactValue(valueMin, 3), padLeft - 4, padTop + plotH);
-
-    ctx.textBaseline = "top";
-    ctx.font = "9px system-ui, sans-serif";
-    let legendX = cssW - 4;
-    for (let profileIdx = validProfiles.length - 1; profileIdx >= 0; profileIdx -= 1) {
-      const profile = validProfiles[profileIdx];
-      const label = compactScienceLabel(profile.label);
-      const color = validProfiles.length === 1 ? colors.accent : PROFILE_COLORS[profileIdx % PROFILE_COLORS.length];
-      const textW = ctx.measureText(label).width;
-      if (legendX - textW < padLeft + 20) break;
-      ctx.globalAlpha = profile.imageIdx === selectedImageIndex ? 1 : 0.55;
-      ctx.fillStyle = color;
-      ctx.fillRect(legendX - textW - 10, 3, 6, 6);
-      ctx.fillStyle = colors.textMuted;
-      ctx.fillText(label, legendX, 1);
-      legendX -= textW + 16;
-    }
-    ctx.globalAlpha = 1;
+    const distPx = isFiniteProfilePoint(p0) && isFiniteProfilePoint(p1)
+      ? Math.hypot(Number(p1.col) - Number(p0.col), Number(p1.row) - Number(p0.row))
+      : 0;
+    const distance = distPx > 0
+      ? { total: pixelSize > 0 ? distPx * pixelSize : distPx, unit: pixelSize > 0 ? pixelUnit : "px" }
+      : null;
+    const series = valid.map((p, i) => ({
+      values: p.values,
+      color: valid.length === 1 ? colors.accent : PROFILE_COLORS[i % PROFILE_COLORS.length],
+      active: p.imageIdx === selectedImageIndex || valid.length === 1,
+      label: compactScienceLabel(p.label),
+    }));
+    const isDark = colors.bgAlt === "#1a1a1a" || colors.bgAlt.startsWith("#1") || colors.bgAlt.startsWith("#2");
+    drawMultiProfileSparkline(canvas, ctx, cssW, cssH, series, distance, "", isDark, { fontFamily: "system-ui, sans-serif" });
   }, [colors, height, pixelSize, pixelUnit, profileLine, profiles, selectedImageIndex]);
 
   return (
@@ -1990,14 +1840,40 @@ function SnapshotHistogram({ data, imageIndex, packedHeight, packedWidth, imageW
   const bounds = React.useMemo(() => findDataRange(image), [image]);
   const dataMin = bounds.min;
   const dataMax = bounds.max > dataMin ? bounds.max : dataMin + 1;
+  const dataSpan = Math.max(dataMax - dataMin, 1e-12);
   // The float32 twin of the WebGPU histogram shader gives the same 256 bins with
   // no device buffers to allocate per panel and release on unmount.
   const bins = React.useMemo(() => histogramBins(image, dataMin, dataMax), [image, dataMin, dataMax]);
   const clip = resolveSnapshotDisplayRange(image, preset, range && range.length === 2 ? range as [number, number] : null);
+  const vminPct = clampValue(((clip[0] - dataMin) / dataSpan) * 100, 0, 100);
+  const vmaxPct = clampValue(((clip[1] - dataMin) / dataSpan) * 100, 0, 100);
+  const handleRange = React.useCallback((loPct: number, hiPct: number) => {
+    const lo = dataMin + (clampValue(loPct, 0, 100) / 100) * dataSpan;
+    const hi = dataMin + (clampValue(hiPct, 0, 100) / 100) * dataSpan;
+    onChange([lo, Math.max(lo + dataSpan * 0.002, hi)]);
+  }, [dataMin, dataSpan, onChange]);
   return <Box data-testid="show1d-panel-histogram" aria-label={`${label} contrast`} sx={{ minWidth: 0, px: 0.5 }}>
     <Typography sx={{ fontSize: 11, color: colors.textMuted }}>{label}</Typography>
-    <MiniHistogram bins={bins} dataMin={dataMin} dataMax={dataMax} clipMin={clip[0]} clipMax={clip[1]}
-      colors={colors} width={width} height={height} onClipRangeChange={onChange} />
+    <Box sx={{ position: "relative", width, maxWidth: "100%" }}>
+      <Typography
+        data-testid="show1d-histogram-range-label"
+        sx={{
+          position: "absolute", top: 1, right: 4, zIndex: 1, fontSize: 10, lineHeight: 1,
+          color: colors.textMuted, fontVariantNumeric: "tabular-nums",
+          bgcolor: "rgba(255,255,255,0.72)", px: 0.25, pointerEvents: "none", userSelect: "none",
+        }}
+      >
+        {formatCompactValue(clip[0], 2)} - {formatCompactValue(clip[1], 2)}
+      </Typography>
+      <SharedHistogram
+        bins={bins} dataMin={dataMin} dataMax={dataMax}
+        vminPct={vminPct} vmaxPct={vmaxPct}
+        onRangeChange={handleRange}
+        width={width} height={height}
+        formatTick={(v) => formatCompactValue(v, 2)}
+        palette={{ bg: colors.bgAlt, barActive: colors.accent, barInactive: colors.textMuted, border: colors.border }}
+      />
+    </Box>
     {/* Compact and wrapping: a narrow grid cell must hold its own buttons, not spill them onto the next panel's. */}
     <Box sx={{ display: "flex", flexWrap: "wrap", columnGap: 0.5, alignItems: "center", "& .MuiButton-root": { ...compactButton, px: 0.5, py: 0 } }}>
       <Button size="small" onClick={() => onChange([dataMin, dataMax])}>Full</Button>
@@ -2005,236 +1881,6 @@ function SnapshotHistogram({ data, imageIndex, packedHeight, packedWidth, imageW
       <Button size="small" onClick={() => onChange([])}>Reset</Button>
     </Box>
   </Box>;
-}
-
-function MiniHistogram({
-  bins,
-  dataMin,
-  dataMax,
-  clipMin,
-  clipMax,
-  colors,
-  onClipRangeChange,
-  width = 360,
-  height = 52,
-}: {
-  bins: number[];
-  dataMin: number;
-  dataMax: number;
-  clipMin: number;
-  clipMax: number;
-  colors: { bgAlt: string; border: string; textMuted: string; accent: string };
-  onClipRangeChange?: (range: [number, number]) => void;
-  width?: number;
-  height?: number;
-}) {
-  const canvasRef = React.useRef<HTMLCanvasElement>(null);
-  const dragRef = React.useRef<{
-    mode: "left" | "right" | "middle";
-    pointerId: number;
-    startClientX: number;
-    startMin: number;
-    startMax: number;
-  } | null>(null);
-  const pendingClipRef = React.useRef<[number, number] | null>(null);
-  const clipRafRef = React.useRef<number | null>(null);
-  const dataSpan = Math.max(dataMax - dataMin, 1e-12);
-  const minClipSpan = Math.max(dataSpan * 0.002, 1e-12);
-
-  const queueClipRange = React.useCallback((range: [number, number]) => {
-    if (!onClipRangeChange) return;
-    pendingClipRef.current = range;
-    if (clipRafRef.current !== null) return;
-    clipRafRef.current = window.requestAnimationFrame(() => {
-      clipRafRef.current = null;
-      const next = pendingClipRef.current;
-      pendingClipRef.current = null;
-      if (next) onClipRangeChange(next);
-    });
-  }, [onClipRangeChange]);
-
-  React.useEffect(() => () => {
-    if (clipRafRef.current !== null) window.cancelAnimationFrame(clipRafRef.current);
-  }, []);
-
-  const xToValue = React.useCallback((x: number, width: number) => (
-    dataMin + clampValue(x / Math.max(width, 1), 0, 1) * dataSpan
-  ), [dataMin, dataSpan]);
-
-  const valueToX = React.useCallback((value: number, width: number) => (
-    clampValue(((value - dataMin) / dataSpan) * width, 0, width)
-  ), [dataMin, dataSpan]);
-
-  const clampClipRange = React.useCallback((lo: number, hi: number): [number, number] => {
-    let nextMin = clampValue(lo, dataMin, dataMax - minClipSpan);
-    let nextMax = clampValue(hi, nextMin + minClipSpan, dataMax);
-    if (nextMax - nextMin < minClipSpan) {
-      nextMax = clampValue(nextMin + minClipSpan, dataMin + minClipSpan, dataMax);
-      nextMin = clampValue(nextMin, dataMin, nextMax - minClipSpan);
-    }
-    return [nextMin, nextMax];
-  }, [dataMax, dataMin, minClipSpan]);
-
-  React.useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    const width = Math.max(1, Math.round(rect.width));
-    const height = Math.max(1, Math.round(rect.height));
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = colors.bgAlt;
-    ctx.fillRect(0, 0, width, height);
-    const x0 = valueToX(clipMin, width);
-    const x1 = valueToX(clipMax, width);
-    ctx.fillStyle = colors.accent;
-    ctx.globalAlpha = 0.08;
-    ctx.fillRect(Math.min(x0, x1), 0, Math.max(1, Math.abs(x1 - x0)), height);
-    ctx.globalAlpha = 1;
-    const displayBins = 64;
-    const step = Math.max(1, Math.floor(bins.length / displayBins));
-    const reduced = Array.from({ length: displayBins }, (_, idx) => {
-      let sum = 0;
-      for (let j = 0; j < step; j += 1) sum += bins[idx * step + j] || 0;
-      return sum / step;
-    });
-    const maxBin = Math.max(...reduced, 0.001);
-    const barW = width / displayBins;
-    const span = Math.max(dataMax - dataMin, 1e-12);
-    for (let idx = 0; idx < displayBins; idx += 1) {
-      const barH = (reduced[idx] / maxBin) * Math.max(1, height - 3);
-      const value = dataMin + ((idx + 0.5) / displayBins) * span;
-      const insideClip = value >= clipMin && value <= clipMax;
-      ctx.fillStyle = insideClip ? colors.accent : colors.textMuted;
-      ctx.globalAlpha = insideClip ? 0.32 + 0.55 * (reduced[idx] / maxBin) : 0.16;
-      ctx.fillRect(idx * barW, height - barH, Math.max(1, barW - 0.5), barH);
-    }
-    ctx.globalAlpha = 1;
-    if (clipMax > clipMin && dataMax > dataMin) {
-      ctx.strokeStyle = colors.accent;
-      ctx.globalAlpha = 0.9;
-      ctx.beginPath();
-      ctx.moveTo(x0, 0);
-      ctx.lineTo(x0, height);
-      ctx.moveTo(x1, 0);
-      ctx.lineTo(x1, height);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-      const knobY = Math.round(height * 0.5);
-      ctx.fillStyle = colors.accent;
-      ctx.strokeStyle = colors.bgAlt;
-      for (const handleX of [x0, x1]) {
-        ctx.beginPath();
-        ctx.arc(handleX, knobY, 5.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-      }
-    }
-    ctx.strokeStyle = colors.border;
-    ctx.strokeRect(0.5, 0.5, width - 1, height - 1);
-  }, [bins, clipMax, clipMin, colors, dataMax, dataMin, valueToX]);
-
-  const handlePointerDown = React.useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!onClipRangeChange || dataMax <= dataMin) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const x0 = valueToX(clipMin, rect.width);
-    const x1 = valueToX(clipMax, rect.width);
-    const handleHit = 11;
-    let mode: "left" | "right" | "middle";
-    const leftDistance = Math.abs(x - x0);
-    const rightDistance = Math.abs(x - x1);
-    if (leftDistance <= handleHit || rightDistance <= handleHit) {
-      mode = leftDistance <= rightDistance ? "left" : "right";
-    } else if (x > Math.min(x0, x1) && x < Math.max(x0, x1)) {
-      mode = "middle";
-    } else {
-      mode = leftDistance <= rightDistance ? "left" : "right";
-    }
-    dragRef.current = {
-      mode,
-      pointerId: event.pointerId,
-      startClientX: event.clientX,
-      startMin: clipMin,
-      startMax: clipMax,
-    };
-    event.currentTarget.setPointerCapture(event.pointerId);
-    if (mode !== "middle") {
-      const value = xToValue(x, rect.width);
-      queueClipRange(mode === "left" ? clampClipRange(value, clipMax) : clampClipRange(clipMin, value));
-    }
-  }, [clampClipRange, clipMax, clipMin, dataMax, dataMin, onClipRangeChange, queueClipRange, valueToX, xToValue]);
-
-  const handlePointerMove = React.useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const dxValue = ((event.clientX - drag.startClientX) / Math.max(rect.width, 1)) * dataSpan;
-    if (drag.mode === "middle") {
-      const width = Math.min(drag.startMax - drag.startMin, dataSpan);
-      const nextMin = clampValue(drag.startMin + dxValue, dataMin, dataMax - width);
-      queueClipRange([nextMin, nextMin + width]);
-    } else if (drag.mode === "left") {
-      queueClipRange(clampClipRange(drag.startMin + dxValue, drag.startMax));
-    } else {
-      queueClipRange(clampClipRange(drag.startMin, drag.startMax + dxValue));
-    }
-  }, [clampClipRange, dataMax, dataMin, dataSpan, queueClipRange]);
-
-  const handlePointerUp = React.useCallback((event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (dragRef.current?.pointerId !== event.pointerId) return;
-    dragRef.current = null;
-    event.currentTarget.releasePointerCapture(event.pointerId);
-  }, []);
-
-  return (
-    <Box sx={{ width, maxWidth: "100%" }}>
-      <Box sx={{ height, bgcolor: colors.bgAlt, border: `1px solid ${colors.border}`, borderRadius: 1, overflow: "hidden", position: "relative" }}>
-        <Typography
-          data-testid="show1d-histogram-range-label"
-          sx={{
-            position: "absolute",
-            top: 1,
-            right: 4,
-            zIndex: 1,
-            fontSize: 10,
-            lineHeight: 1,
-            color: colors.textMuted,
-            fontVariantNumeric: "tabular-nums",
-            bgcolor: "rgba(255,255,255,0.72)",
-            px: 0.25,
-            pointerEvents: "none",
-            userSelect: "none",
-          }}
-        >
-          {formatCompactValue(clipMin, 2)} - {formatCompactValue(clipMax, 2)}
-        </Typography>
-        <canvas
-          ref={canvasRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          aria-label="Snapshot contrast range histogram"
-          title="Drag endpoints to change contrast; drag between them to move the range"
-          style={{ width: "100%", height: "100%", display: "block", cursor: onClipRangeChange ? "ew-resize" : "default", touchAction: "none" }}
-        />
-      </Box>
-    </Box>
-  );
 }
 
 function Show1DWidget() {
@@ -4608,11 +4254,7 @@ function Show1DWidget() {
                         <FastRewindIcon sx={{ fontSize: 18 }} />
                       </IconButton>
                     </Tooltip>
-                    <Tooltip title={snapshotPlaying ? "Pause" : "Play"}>
-                      <IconButton size="small" onClick={() => setSnapshotPlaying(!snapshotPlaying)} sx={{ color: themeColors.accent, p: 0.25 }} aria-label={snapshotPlaying ? "Pause playback" : "Play"}>
-                        {snapshotPlaying ? <PauseIcon sx={{ fontSize: 18 }} /> : <PlayArrowIcon sx={{ fontSize: 18 }} />}
-                      </IconButton>
-                    </Tooltip>
+                    <PlayPauseButton playing={snapshotPlaying} onToggle={() => setSnapshotPlaying(!snapshotPlaying)} color={themeColors.accent} />
                     <Tooltip title="Next Snapshot">
                       <IconButton
                         size="small"

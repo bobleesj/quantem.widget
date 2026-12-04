@@ -246,14 +246,24 @@ export const SCALED_COLORMAP_SHADER = scaledColormapShader({
 // 640 MB of source bytes into 2.5 GB of float32 GPU buffers merely to paint a
 // 300 px preview. Sampling and LUT normalization remain identical to the
 // float32 scaled shader above.
-export const SCALED_UINT8_COLORMAP_SHADER = scaledColormapShader({
-  binding1: "@group(0) @binding(1) var<storage, read> packed_data: array<u32>;",
-  helpers: `
+export const WGSL_SIGNED_LOG1P = /* wgsl */ `
+fn signed_log1p(v: f32) -> f32 {
+  if (v >= 0.0) { return log(1.0 + v); }
+  return -log(1.0 - v);
+}
+`;
+
+export const WGSL_READ_U8 = /* wgsl */ `
 fn read_u8(index: u32) -> f32 {
   let word = packed_data[index >> 2u];
   let shift = (index & 3u) * 8u;
   return f32((word >> shift) & 255u);
-}`,
+}
+`;
+
+export const SCALED_UINT8_COLORMAP_SHADER = scaledColormapShader({
+  binding1: "@group(0) @binding(1) var<storage, read> packed_data: array<u32>;",
+  helpers: WGSL_READ_U8,
   loadExpr: "read_u8(src_idx)",
   logStmt: "if (params.log_scale == 1u) { val = log(1.0 + val); }",
   lutIdxVar: "lut_idx",
@@ -660,3 +670,209 @@ fn texel(x: u32, y: u32) -> vec3f {
   let bytes = floor(clamp(safe, vec3f(0.0), vec3f(1.0)) * 255.0 + 0.5);
   return vec4f(bytes / 255.0, 1.0);`,
 });
+
+/** Shared 256-lane workgroup min/max tree reduction (uncounted). */
+export function minmaxTreeReduceWgsl(minVar = "sMin", maxVar = "sMax", laneVar = "lid.x"): string {
+  return `  workgroupBarrier();
+  for (var stride = 128u; stride > 0u; stride >>= 1u) {
+    if (${laneVar} < stride) {
+      ${minVar}[${laneVar}] = min(${minVar}[${laneVar}], ${minVar}[${laneVar} + stride]);
+      ${maxVar}[${laneVar}] = max(${maxVar}[${laneVar}], ${maxVar}[${laneVar} + stride]);
+    }
+    workgroupBarrier();
+  }`;
+}
+
+const COUNTED_MINMAX_REDUCE_WGSL = /* wgsl */ `
+  s_min[lid.x] = lo;
+  s_max[lid.x] = hi;
+  s_cnt[lid.x] = cnt;
+  workgroupBarrier();
+  for (var s = 128u; s > 0u; s >>= 1u) {
+    if (lid.x < s) {
+      let c_other = s_cnt[lid.x + s];
+      if (c_other > 0u) {
+        if (s_cnt[lid.x] == 0u) {
+          s_min[lid.x] = s_min[lid.x + s];
+          s_max[lid.x] = s_max[lid.x + s];
+        } else {
+          s_min[lid.x] = min(s_min[lid.x], s_min[lid.x + s]);
+          s_max[lid.x] = max(s_max[lid.x], s_max[lid.x + s]);
+        }
+        s_cnt[lid.x] = s_cnt[lid.x] + c_other;
+      }
+    }
+    workgroupBarrier();
+  }
+`;
+
+/** Partial pass of a counted 256-lane min/max reduction over a flat float32 buffer. */
+export function countedMinMaxPartialsShader(opts: {
+  common: string;
+  dataVar: string;
+  setup?: string;
+  loopBody: string;
+}): string {
+  return opts.common + /* wgsl */ `
+@group(0) @binding(0) var<uniform> p: RangeParams;
+@group(0) @binding(1) var<storage, read> ${opts.dataVar}: array<f32>;
+@group(0) @binding(2) var<storage, read_write> partials: array<vec4<f32>>;
+
+var<workgroup> s_min: array<f32, 256>;
+var<workgroup> s_max: array<f32, 256>;
+var<workgroup> s_cnt: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(global_invocation_id) gid: vec3u,
+  @builtin(local_invocation_id) lid: vec3u,
+  @builtin(workgroup_id) wid: vec3u,
+) {
+  var lo = 3.4e38;
+  var hi = -3.4e38;
+  var cnt = 0u;
+${opts.setup ?? ""}  let stride = max(p.groups, 1u) * 256u;
+  let steps = min(p.count / stride + 1u, 1024u);
+  for (var step = 0u; step < steps; step = step + 1u) {
+    let i = gid.x + step * stride;
+    if (i >= p.count) { break; }
+${opts.loopBody}
+  }
+${COUNTED_MINMAX_REDUCE_WGSL}
+  if (lid.x == 0u) {
+    partials[wid.x] = vec4<f32>(s_min[0], s_max[0], bitcast<f32>(s_cnt[0]), 0.0);
+  }
+}
+`;
+}
+
+/** Final pass of a counted 256-lane min/max reduction, writing minmax_out[0] and optional fallback range_out[0]. */
+export function countedMinMaxFinishShader(opts: {
+  common: string;
+  fallbackRangeBody: string;
+}): string {
+  return opts.common + /* wgsl */ `
+@group(0) @binding(0) var<uniform> p: RangeParams;
+@group(0) @binding(1) var<storage, read> partials: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> minmax_out: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> range_out: array<vec4<f32>>;
+
+var<workgroup> s_min: array<f32, 256>;
+var<workgroup> s_max: array<f32, 256>;
+var<workgroup> s_cnt: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3u) {
+  var lo = 3.4e38;
+  var hi = -3.4e38;
+  var cnt = 0u;
+  if (lid.x < p.groups) {
+    let entry = partials[lid.x];
+    let c = bitcast<u32>(entry.z);
+    if (c > 0u) { lo = entry.x; hi = entry.y; cnt = c; }
+  }
+${COUNTED_MINMAX_REDUCE_WGSL}
+  if (lid.x == 0u) {
+    let total = s_cnt[0];
+    let final_lo = select(0.0, s_min[0], total > 0u);
+    let final_hi = select(0.0, s_max[0], total > 0u);
+    minmax_out[0] = vec4<f32>(final_lo, final_hi, bitcast<f32>(total), 0.0);
+    if (p.auto_clip == 0u || total == 0u || !(final_hi > final_lo)) {
+${opts.fallbackRangeBody}
+    }
+  }
+}
+`;
+}
+
+/** Grid-strided 256-thread atomic histogram accumulation shader over a float32 buffer. */
+export function stridedHistBinShader(opts: {
+  common: string;
+  dataVar: string;
+  boundsVar: string;
+  binsVar: string;
+  setup: string;
+  loopBody: string;
+}): string {
+  return opts.common + /* wgsl */ `
+@group(0) @binding(0) var<uniform> p: RangeParams;
+@group(0) @binding(1) var<storage, read> ${opts.dataVar}: array<f32>;
+@group(0) @binding(2) var<storage, read> ${opts.boundsVar}: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> ${opts.binsVar}: array<atomic<u32>>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+${opts.setup}
+  let stride = max(p.groups, 1u) * 256u;
+  let steps = min(p.count / stride + 1u, 1024u);
+  for (var step = 0u; step < steps; step = step + 1u) {
+    let i = gid.x + step * stride;
+    if (i >= p.count) { break; }
+${opts.loopBody}
+  }
+}
+`;
+}
+
+/** Fullscreen zoomed/panned scalar-buffer colormap render shader driven by a GPU range_in buffer. */
+export function zoomedRangeRenderShader(opts: {
+  structFields: string;
+  dataVar: string;
+  wField: string;
+  hField: string;
+  helpers?: string;
+  transformVal: string;
+}): string {
+  return DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
+struct RenderParams {
+${opts.structFields}
+};
+
+@group(0) @binding(0) var<uniform> p: RenderParams;
+@group(0) @binding(1) var<storage, read> ${opts.dataVar}: array<f32>;
+@group(0) @binding(2) var<storage, read> range_in: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> lut: array<u32>;
+
+${FULLSCREEN_VERTEX_WGSL}${opts.helpers ?? ""}
+@fragment fn fs(in: VSOut) -> @location(0) vec4f {
+  if (p.${opts.wField} == 0u || p.${opts.hField} == 0u || p.canvas_w == 0u || p.canvas_h == 0u) {
+    return unpack_rgb(p.bg_rgb);
+  }
+  let cw = f32(p.canvas_w);
+  let ch = f32(p.canvas_h);
+  let image_x = (in.pos.x - p.pan_x) / max(p.zoom, 1e-6);
+  let image_y = (in.pos.y - p.pan_y) / max(p.zoom, 1e-6);
+  if (image_x < 0.0 || image_y < 0.0 || image_x >= cw || image_y >= ch) {
+    return unpack_rgb(p.bg_rgb);
+  }
+  var val: f32;
+  if (p.smooth_sample == 1u) {
+    let src_fx = clamp(image_x * f32(p.${opts.wField}) / cw - 0.5, 0.0, f32(p.${opts.wField} - 1u));
+    let src_fy = clamp(image_y * f32(p.${opts.hField}) / ch - 0.5, 0.0, f32(p.${opts.hField} - 1u));
+    let x0 = u32(floor(src_fx));
+    let y0 = u32(floor(src_fy));
+    let x1 = min(x0 + 1u, p.${opts.wField} - 1u);
+    let y1 = min(y0 + 1u, p.${opts.hField} - 1u);
+    let tx = src_fx - f32(x0);
+    let ty = src_fy - f32(y0);
+    let row0 = y0 * p.${opts.wField};
+    let row1 = y1 * p.${opts.wField};
+    let v0 = ${opts.dataVar}[row0 + x0] + (${opts.dataVar}[row0 + x1] - ${opts.dataVar}[row0 + x0]) * tx;
+    let v1 = ${opts.dataVar}[row1 + x0] + (${opts.dataVar}[row1 + x1] - ${opts.dataVar}[row1 + x0]) * tx;
+    val = v0 + (v1 - v0) * ty;
+  } else {
+    let src_x = nearest_texel(image_x, p.${opts.wField}, cw);
+    let src_y = nearest_texel(image_y, p.${opts.hField}, ch);
+    val = ${opts.dataVar}[src_y * p.${opts.wField} + src_x];
+  }
+${opts.transformVal}
+  let r = range_in[0];
+  let half_span = r.y * 0.5 - r.x * 0.5;
+  let vmin = r.x + half_span * (2.0 * clamp(p.vmin_pct, 0.0, 100.0) / 100.0);
+  let vmax = r.x + half_span * (2.0 * clamp(p.vmax_pct, 0.0, 100.0) / 100.0);
+  let t = display_normalize(val, vmin, vmax);
+  let lut_idx = min(u32(t * 255.0), 255u);
+  return unpack_rgb(lut[lut_idx]);
+}
+`;
+}

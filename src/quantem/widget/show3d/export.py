@@ -10,11 +10,10 @@ import tempfile
 from typing import Self
 
 import numpy as np
-from PIL import Image
 
 from quantem.widget.colormap import colorize, contrast_uint8, display_window, signed_log1p
-from quantem.widget.export import export_slug
 from quantem.widget.render import gif as gif_utils
+from quantem.widget.render.figure import normalize_save_format, save_rgb_image
 from quantem.widget.utils.array import bin2d
 
 def _optional_int(value) -> int | None:
@@ -56,13 +55,14 @@ class Show3DExport:
 
     def _default_html_export_path(self, quantized: bool, *, image_bin: int = 1) -> pathlib.Path:
         """File in the kernel cwd named after the title, stack shape and encoding (``HtmlExportMixin`` hook)."""
-        slug = export_slug(self.title, "show3d")
         suffix = f"_{int(image_bin)}xbin" if quantized and int(image_bin) > 1 else ""
-        return pathlib.Path.cwd() / f"{slug}_{self.n_slices}x{self.height}x{self.width}_{'quantized' if quantized else 'exact'}{suffix}.html"
+        return self._default_export_path(
+            f"_{self.n_slices}x{self.height}x{self.width}_{'quantized' if quantized else 'exact'}{suffix}.html"
+        )
 
     def _default_gif_export_path(self, quality: str = "medium") -> pathlib.Path:
         """File in the kernel cwd for a toolbar GIF, named after the title, stack shape and quality."""
-        return pathlib.Path.cwd() / f"{export_slug(self.title, 'show3d')}_{self.n_slices}x{self.height}x{self.width}_{quality}.gif"
+        return self._default_export_path(f"_{self.n_slices}x{self.height}x{self.width}_{quality}.gif")
 
     def _export_data_args(self, *, image_bin: int = 1) -> tuple[np.ndarray, ...]:
         """Display-shaped per-panel stacks so the export clone rebuilds the same panels."""
@@ -158,12 +158,7 @@ class Show3DExport:
         clone.source_panel_width = int(self.source_panel_width or self.num_panel_cols or self.width)
         clone.display_bin = max(1, int(self.display_bin)) * image_bin
         clone.playing = bool(self.playing)
-        clone.export_enabled = False
-        clone.export_status = ""
-        clone._export_light = True
-        # get_state() drops the pixel traits unless the clone opts into saving them.
-        clone._save_state = True
-        return clone
+        return self._finalize_export_clone(clone)
 
     def _release_export_clone(self, clone) -> None:
         """Free the clone's stack copy (observers pin a widget, so ``close`` alone would keep it), then close its model."""
@@ -226,15 +221,12 @@ class Show3DExport:
                 path = pathlib.Path(tmp) / filename
                 self.save_gif(path, quality=quality, **kwargs)
                 media = path.read_bytes()
-            self.export_filename = filename
-            self.export_payload = media
-            self.export_payload_id = str(payload.get("id") or "")
-            self.export_status = f"Ready {filename} ({len(media) / (1024 * 1024):.1f} MB, {detail})"
+            self._deliver_export_payload(filename, payload.get("id") or "", media, detail)
         else:
             self.export_status = f"Exporting {filename} ({detail})..."
             path = self._default_gif_export_path(quality)
             self.save_gif(path, quality=quality, **kwargs)
-            self.export_status = f"Exported {path.name} ({path.stat().st_size / (1024 * 1024):.1f} MB, {detail})"
+            self._report_export(path, detail)
 
     # --- single frame ------------------------------------------------------------
 
@@ -261,28 +253,20 @@ class Show3DExport:
 
     def save_image(self, path: str | pathlib.Path, *, slice_idx: int | None = None, format: str | None = None, dpi: int = 150) -> pathlib.Path:
         """Save one frame as PNG, PDF or TIFF with the current colormap and contrast."""
-        path = pathlib.Path(path)
-        fmt = (format or path.suffix.lstrip(".").lower() or "png").lower()
-        if fmt not in ("png", "pdf", "tiff", "tif"):
-            raise ValueError(f"Unsupported format: {fmt!r}. Use 'png', 'pdf', or 'tiff'.")
+        path, fmt = normalize_save_format(path, format)
         idx = self.slice_idx if slice_idx is None else slice_idx
         if not 0 <= idx < self.n_slices:
             raise IndexError(f"Frame index {idx} out of range [0, {self.n_slices})")
         if self.is_rgb and self._rgb_data is not None:
-            rgba = np.clip(self._rgb_data[idx] * 255.0, 0, 255).astype(np.uint8)
+            rgb = np.clip(self._rgb_data[idx] * 255.0, 0, 255).astype(np.uint8)
         else:
             frame = np.asarray(self._data[idx], dtype=np.float32)
             if self.diff_mode == "previous":
                 frame = frame - np.asarray(self._data[idx - 1], dtype=np.float32) if idx > 0 else np.zeros_like(frame)
             elif self.diff_mode == "first":
                 frame = frame - np.asarray(self._data[0], dtype=np.float32)
-            rgba = colorize(self._normalize_frame(frame) / 255.0, self.cmap)
-        image = Image.fromarray(rgba)
-        if fmt == "pdf":
-            image = image.convert("RGB")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        image.save(str(path), dpi=(dpi, dpi))
-        return path
+            rgb = colorize(self._normalize_frame(frame) / 255.0, self.cmap)
+        return save_rgb_image(rgb, path, format=fmt, dpi=dpi)
 
     # --- animations ----------------------------------------------------------------
 

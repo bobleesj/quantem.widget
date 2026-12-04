@@ -14,6 +14,7 @@ needs ``quantem.diffraction.Crystal`` and ``bloch``.
 
 from __future__ import annotations
 
+import json
 import math
 import pathlib
 from collections.abc import Sequence
@@ -32,11 +33,9 @@ from quantem.widget._diffraction_sim_crystal import (
 from quantem.widget.colormap import colormap_names
 from quantem.widget.export import HtmlExportMixin, export_slug
 from quantem.widget.fallback import StaticFallbackMixin
+from quantem.widget import __version__
 from quantem.widget.state import SavedStateMixin
-from quantem.widget.utils.state_io import (
-    resolve_widget_version,
-    unwrap_state_payload,
-)
+from quantem.widget.utils.state_io import read_state
 
 if TYPE_CHECKING:
     from ase import Atoms
@@ -48,8 +47,6 @@ _STATIC = pathlib.Path(__file__).parent / "static" / "diffractionsim.js"
 _WIDGET_NAME = "DiffractionSim"
 
 MODES = ("nanobeam", "cbed", "kikuchi")
-# Earlier mode names, accepted and stored as the canonical name.
-_MODE_ALIASES = {"kossel": "kikuchi"}
 RENDERS = ("markers", "disks", "pixels")
 QUALITIES = ("fast", "medium", "fine")
 SCALINGS = ("linear", "power", "log")
@@ -334,7 +331,7 @@ class DiffractionSim(SavedStateMixin, StaticFallbackMixin, HtmlExportMixin, anyw
         state: dict[str, Any] | str | pathlib.Path | None = None,
     ) -> None:
         require_crystal_tools()
-        saved = unwrap_state_payload(state, expected_widget=_WIDGET_NAME) if state is not None else None
+        saved = read_state(state, _WIDGET_NAME, _STATE_KEYS) if state is not None else None
         if saved is not None:
             if crystal is None and saved.get("preset") in PRESETS:
                 crystal = saved["preset"]
@@ -346,7 +343,7 @@ class DiffractionSim(SavedStateMixin, StaticFallbackMixin, HtmlExportMixin, anyw
         self._kossel_cache: dict = {}
         self._recompute_paused = False
         with self.hold_sync():
-            self.widget_version = resolve_widget_version()
+            self.widget_version = __version__
             self.cmap_luts = quantem_colormap_luts()
             self.title = title
             self.voltage_kV = voltage_kV
@@ -466,12 +463,8 @@ class DiffractionSim(SavedStateMixin, StaticFallbackMixin, HtmlExportMixin, anyw
     @traitlets.validate("mode")
     def _validate_mode(self, proposal):
         value = str(proposal["value"]).strip().lower()
-        value = _MODE_ALIASES.get(value, value)
         if value not in MODES:
-            raise traitlets.TraitError(
-                f"mode must be one of {MODES} (or 'kossel', the earlier name of 'kikuchi'); "
-                f"got {proposal['value']!r}"
-            )
+            raise traitlets.TraitError(f"mode must be one of {MODES}; got {proposal['value']!r}")
         return value
 
     @traitlets.validate("cmap")
@@ -694,8 +687,8 @@ class DiffractionSim(SavedStateMixin, StaticFallbackMixin, HtmlExportMixin, anyw
 
     # ------------------------------------------------------------------
     # state
-    def load_state_dict(self, state: dict[str, Any]) -> DiffractionSim:
-        """Apply settings from :meth:`state_dict`; unknown keys are ignored.
+    def load_state_dict(self, state: dict[str, Any] | str | pathlib.Path) -> DiffractionSim:
+        """Apply settings from :meth:`state_dict`, an envelope, or a ``save`` file; unknown keys raise.
 
         A non-empty ``preset`` loads that crystal. Otherwise the current
         crystal is kept, so a CIF or ASE crystal is passed to the constructor
@@ -703,7 +696,7 @@ class DiffractionSim(SavedStateMixin, StaticFallbackMixin, HtmlExportMixin, anyw
 
         Parameters
         ----------
-        state : dict
+        state : dict, str, or pathlib.Path
             Settings, as returned by :meth:`state_dict`, or the versioned
             envelope written by :meth:`save`.
 
@@ -712,8 +705,7 @@ class DiffractionSim(SavedStateMixin, StaticFallbackMixin, HtmlExportMixin, anyw
         DiffractionSim
             The widget, for chaining.
         """
-        state = unwrap_state_payload(state, expected_widget=_WIDGET_NAME)
-        values = {k: v for k, v in state.items() if k in _STATE_KEYS}
+        values = self._read_state_dict(state)
         physics_changed = any(
             key in values and values[key] != getattr(self, key)
             for key in ("voltage_kV", "k_max_inv_A")
@@ -821,11 +813,7 @@ class DiffractionSim(SavedStateMixin, StaticFallbackMixin, HtmlExportMixin, anyw
             clone._offline_presets = embedded
             clone.offline = True
             clone.status = ""
-            clone.export_enabled = False
-            clone.export_status = ""
-            clone.export_payload = b""
-            clone.export_payload_id = ""
-            clone.export_filename = ""
+            self._finalize_export_clone(clone, light=False, save_state=False)
         return clone
 
     def __repr__(self) -> str:

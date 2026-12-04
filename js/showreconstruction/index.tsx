@@ -12,18 +12,16 @@ import NavigateBeforeIcon from "@mui/icons-material/NavigateBefore";
 import NavigateNextIcon from "@mui/icons-material/NavigateNext";
 import { useTheme, WIDGET_UI_FONT, WIDGET_TYPOGRAPHY } from "../theme";
 import { scaleBarGeometry } from "../figure";
-import { compactButton, controlRow, sliderStyles, switchStyles, SPACING } from "../controlStyles";
+import { compactButton, controlRow, sliderStyles, switchStyles } from "../controlStyles";
 import { niceTicks as sharedNiceTicks } from "../shared/ticks";
 import { COLORMAP_NAMES, COLORMAPS } from "../display/luts";
-import { GPUColormapEngine } from "../display/colormaps";
-import { createColormapEngine, createCPUColormapEngine, type DisplayColormapEngine } from "../display/cpuColormap";
-import { onGPULost } from "../display/device";
+import { type DisplayColormapEngine } from "../display/cpuColormap";
 import { PlayPauseButton } from "../PlayPauseButton";
 import { InfoTooltip } from "../shared/InfoTooltip";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
-import { applyHannWindow2D, fftshift, getDisplayFFT, zeroPadTopLeft, type DisplayFFT } from "../display/fft";
 import { bySize, ComplexCanvas, SizeControl, type ViewSize } from "../shared/viewSize";
 import { contrastRange, ControlsToggle, CornerInset, DEFAULT_DISPLAY, NO_ZOOM, readAt, useViewLink, ViewControls, ViewLink, ZoomFrame, type Display } from "../shared/zoomPan";
+import { floatsOf as floats, ON_IMAGE, Panel, PLATE, RUN_PANEL_GAP as GAP, RUN_PANEL_TEXT as TEXT, useDisplayEngine, usePowerSpectrum, useWidth, type Spectrum } from "../shared/runPanels";
 import { appendCheckpoint, EMPTY, floatsOf, indexAt, mergeStacks, stackFromTrait, type Stack } from "./stacks";
 import { disagreement } from "./tiles";
 import { ledger, segments, shown as shownValue } from "./ledger";
@@ -42,11 +40,6 @@ type Series = { name: string; color: string; points: [number, number][]; dashed?
 // The theme accent is kept for what is selected (the committed epoch, the line, the active control).
 const HUES = ["#6f8fb3", "#8c8c8c", "#b09a72"];
 const BAR_COLOR = "#8c8c8c";
-
-function floats(view: DataView | null | undefined): Float32Array {
-  if (!view || view.byteLength === 0) return new Float32Array(0);
-  return new Float32Array(view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength));
-}
 
 // Plain numbers, never scientific notation: a value smaller than the digits asked for gets the digits it needs.
 function plain(value: number | null | undefined, digits = 4): string {
@@ -86,28 +79,8 @@ function seconds(value: number | null | undefined): string {
 // ---------------------------------------------------------------------------------------------------------------
 // Charts and images
 
-// Charts are drawn at the width they occupy, so their text keeps one size from a phone to a wide notebook instead of
-// shrinking or growing with a fixed viewBox.
-function useWidth(fallback: number): [React.RefCallback<HTMLDivElement>, number] {
-  const [width, setWidth] = React.useState(fallback);
-  const observer = React.useRef<ResizeObserver | null>(null);
-  // A callback ref: the element can be replaced (a view first draws a "reading the runs" line, then its real root), and
-  // an observer set once on the first element would keep the view at its first width when the window narrows or turns.
-  const ref = React.useCallback((element: HTMLDivElement | null) => {
-    observer.current?.disconnect();
-    observer.current = null;
-    if (!element) return;
-    observer.current = new ResizeObserver(([entry]) => { const next = Math.round(entry.contentRect.width); if (next > 0) setWidth(next); });
-    observer.current.observe(element);
-  }, []);
-  return [ref, width];
-}
-
-const TEXT = 11;
 const EMPTY_FRAME = new Float32Array(0);
-const GAP = SPACING.XS;  // the one spacing step between panels, rows and controls
 const HAIR = 2;  // between the images of one group (before, after, change; a probe's tiles; the two cuts): they read as one, groups sit GAP apart
-const ON_IMAGE: React.CSSProperties = { position: "absolute", fontSize: TEXT, color: "#fff", textShadow: "0 0 3px #000, 0 0 2px #000", pointerEvents: "none", lineHeight: "14px" };
 const PEAK_COLORS = { heavy: "#d8bf8a", light: "#9fb4cc" };  // two muted tones, readable on gray
 
 // The typical column spacing, the median nearest-neighbour distance between peaks: how near a dragged end must come
@@ -370,70 +343,8 @@ function Fill({ grow = 1, min, children }: { grow?: number; min: number; childre
   </div>;
 }
 
-// The power spectrum of a field (or a square region of it), through the package's display FFT (WebGPU, or its CPU twin)
-// as Show2D takes it: mean removed, Show2D's Hann window at the region's own size against edge streaks, zero padded to
-// a power of two of at least 256 (padding past the box only interpolates, so a small box still reads smoothly),
-// log10 of |F|^2, centred and cropped to ±2.6 1/Å; the ring marks 50 pm (2 1/Å). Each request waits for the next
-// animation frame and is dropped when a newer one arrives, so a region drag stays live.
-type Spectrum = { image: Float32Array; size: number; low: number; high: number; ringPx: number; edgeQ: number;
-  spotPm: number | null; spotPx: number };  // the finest lattice spot: its spacing in pm and its radius in spectrum pixels (finestSpot)
-
-// The finest lattice spot of a log10 power spectrum (size × size, centred, dq 1/Å a pixel): the largest radius whose
-// ring holds a pixel clearly over the ring's median, from 4 Å inward. "Clearly" is measured on the spectrum itself:
-// in the outermost fifth of the radii (no lattice there on real data) a ring's peak stands about 1.7 decades over its
-// median (window tails and noise), so a spot must stand 0.7 decade (5 ×) over that level, and at least 2 decades.
-// With a fixed 2 decades the read jumped from 58 to 39 pm between two nearly equal pictures (21 Nov 2026): the floor
-// itself reached 2. It reads how far the lattice's information reaches, in the picture's own unit; a read of the
-// picture, not a resolution, and near the floor it moves by one lattice spot between like pictures.
-function finestSpot(image: Float32Array, size: number, dq: number): { pm: number | null; px: number } {
-  const half = size / 2, rings: number[][] = Array.from({ length: Math.floor(half) }, () => []);
-  for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) {
-    const radius = Math.round(Math.hypot(r - half, c - half));
-    if (radius < rings.length) rings[radius].push(image[r * size + c]);
-  }
-  const contrast = rings.map((ring) => { if (ring.length < 8) return 0; const sorted = Float32Array.from(ring).sort(); return sorted[sorted.length - 1] - sorted[sorted.length >> 1]; });
-  const outer = contrast.slice(Math.floor(0.8 * contrast.length)).sort((a, b) => a - b);
-  const needed = Math.max(2, (outer.length ? outer[outer.length >> 1] : 0) + 0.7);
-  for (let radius = Math.floor(0.8 * contrast.length) - 1; radius * dq >= 0.25; radius--) if (contrast[radius] >= needed) return { pm: 100 / (radius * dq), px: radius };
-  return { pm: null, px: 0 };
-}
-
 function useSpectrum(data: Float32Array, rows: number, cols: number, region: { row: number; col: number; size: number } | null, pixelA: number): Spectrum | null {
-  const [spectrum, setSpectrum] = React.useState<Spectrum | null>(null);
-  const fft = React.useRef<DisplayFFT | null>(null);
-  const generation = React.useRef(0);
-  React.useEffect(() => {
-    if (!rows || !cols || data.length < rows * cols) { setSpectrum(null); return; }
-    const mine = ++generation.current;
-    (async () => {
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      if (mine !== generation.current) return;
-      const engine = fft.current || (fft.current = await getDisplayFFT());
-      const r0 = region ? region.row : 0, c0 = region ? region.col : 0, h = region ? region.size : rows, w = region ? region.size : cols;
-      const crop = new Float32Array(h * w);
-      let mean = 0;
-      for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) { const value = data[(r0 + r) * cols + c0 + c]; crop[r * w + c] = value; mean += value; }
-      mean /= h * w;
-      for (let index = 0; index < crop.length; index++) crop[index] -= mean;
-      applyHannWindow2D(crop, w, h);
-      let n = 256; while (n < Math.max(h, w)) n <<= 1;
-      const out = await engine.fft2D(zeroPadTopLeft(crop, w, h, n, n), new Float32Array(n * n), n, n, false);
-      if (mine !== generation.current) return;
-      fftshift(out.real, n, n); fftshift(out.imag, n, n);
-      const dq = 1 / (n * pixelA);
-      const half = Math.max(4, Math.min(n / 2, Math.round(2.6 / dq)));
-      const size = 2 * half, image = new Float32Array(size * size);
-      for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) {
-        const index = (n / 2 - half + r) * n + (n / 2 - half + c);
-        image[r * size + c] = Math.log10(out.real[index] ** 2 + out.imag[index] ** 2 + 1e-12);
-      }
-      const sorted = Float32Array.from(image).sort();
-      const spot = finestSpot(image, size, dq);
-      setSpectrum({ image, size, low: sorted[Math.floor(0.5 * sorted.length)], high: sorted[Math.floor(0.9995 * (sorted.length - 1))], ringPx: 2 / dq <= half ? 2 / dq : 0, edgeQ: half * dq,
-        spotPm: spot.pm, spotPx: spot.px });
-    })().catch((error) => console.error("[ShowReconstruction] spectrum failed", error));
-  }, [data, rows, cols, region, pixelA]);
-  return spectrum;
+  return usePowerSpectrum(data, rows, cols, pixelA, { region, deferRaf: true, computeSpot: true, tag: "ShowReconstruction" });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -679,21 +590,6 @@ function Stepper({ positions, value, onChange, label, colors, name }: {
 }
 
 // A panel: its title, the labels a reader needs beside it (units, which slice or epoch), and an (i) holding how to read
-// and use it, so no instruction sits in the layout.
-function Panel({ title, hint, info, children, colors, theme, area }: {
-  title: string; hint?: React.ReactNode; info?: React.ReactNode; children: React.ReactNode; colors: any; theme: "light" | "dark"; area?: string;
-}) {
-  return (
-    <div style={{ gridArea: area, borderRadius: 4, padding: `${GAP}px 6px 6px`, minWidth: 0, background: colors.bgAlt, display: "flex", flexDirection: "column" }}>
-      <div style={{ fontSize: 12, lineHeight: "18px", marginBottom: 2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-        <b>{title}</b>{hint && <span style={{ color: colors.textMuted, fontSize: TEXT }}> · {hint}</span>}
-        {info && <InfoTooltip text={info} theme={theme} toggleOnClick />}
-      </div>
-      {children}
-    </div>
-  );
-}
-
 // A number against its pass bar, ✓ or ⚠; nothing when the run has no such number.
 // What a health number means and its limit, in plain words, for its hover.
 const MEANING: { [name: string]: string } = {
@@ -779,22 +675,7 @@ function switchControl(label: string, checked: boolean, onChange: () => void, he
 }
 
 // The colormap engine for a view's images, WebGPU when the browser has a hardware adapter, else the Canvas2D twin; a
-// lost device moves every image to the Canvas2D engine, which re-uploads on the next paint.
-function useEngine(smooth: boolean) {
-  const [engine, setEngine] = React.useState<DisplayColormapEngine | null>(null);
-  const slots = React.useRef(0);
-  React.useEffect(() => {
-    let disposed = false, current: DisplayColormapEngine | null = null;
-    createColormapEngine().then((made) => { if (disposed) made.destroy(); else { current = made; setEngine(made); } })
-      .catch((error) => console.error("[ShowReconstruction] colormap engine failed to start", error));
-    const stop = onGPULost(() => {
-      if (disposed || !(current instanceof GPUColormapEngine)) return;
-      const lost = current; current = createCPUColormapEngine(); setEngine(current); lost.destroy();
-    });
-    return () => { disposed = true; stop(); current?.destroy(); };
-  }, []);
-  return React.useMemo(() => ({ engine, slot: () => slots.current++, smooth }), [engine, smooth]);
-}
+const useEngine = (smooth: boolean) => useDisplayEngine("ShowReconstruction", smooth);
 
 // A view's panel interactions: one zoom its field images share, its contrast and colormap, and the "controls" toggle
 // and row that set them (hidden by default, so the view's look stays clean).
@@ -1017,9 +898,6 @@ function rangeOf(data: Float32Array): [number, number] {
   sample.sort();
   return [sample[Math.floor(0.01 * sample.length)], sample[Math.floor(0.998 * (sample.length - 1))]];
 }
-
-// A label on a dark plate, readable over any image.
-const PLATE: React.CSSProperties = { background: "rgba(0,0,0,0.6)", padding: "0 3px", borderRadius: 2, textShadow: "none" };
 
 // A Gaussian of σ px over a field (separable, edges clamped): display only, the change map's smoothing.
 function gaussianBlur(image: Float32Array, rows: number, cols: number, sigma: number): Float32Array {

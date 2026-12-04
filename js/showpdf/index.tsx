@@ -12,7 +12,7 @@ import Slider, { type SliderProps } from "@mui/material/Slider";
 import CircularProgress from "@mui/material/CircularProgress";
 import { alpha } from "@mui/material/styles";
 import { WIDGET_UI_FONT, useTheme } from "../theme";
-import { SPACING, themedMenuProps as createThemedMenuProps } from "../controlStyles";
+import { SPACING, switchStyles, themedMenuProps as createThemedMenuProps } from "../controlStyles";
 import { niceTicks } from "../shared/ticks";
 import { useHideStaticFallback } from "../staticFallback";
 import { COLORMAPS, renderToOffscreen, renderToOffscreenReuse } from "../display/colormaps";
@@ -94,10 +94,7 @@ const LINESCAN_VIEWS = [["heatmap", "Heatmap"], ["waterfall", "Waterfall"]] as c
 // Style tokens
 // ============================================================================
 const compactBtn = { fontSize: 12, minWidth: 36, px: 1, py: 0.25, textTransform: "none" as const };
-const switchSmall = {
-  "& .MuiSwitch-thumb": { width: 12, height: 12 },
-  "& .MuiSwitch-switchBase": { padding: "4px" },
-};
+const switchSmall = switchStyles.small;
 const sliderSmall = { "& .MuiSlider-thumb": { width: 10, height: 10 } };
 const parameterSliderSx = { flex: 1, "& .MuiSlider-thumb": { width: 10, height: 10 } };
 const numericSx = { fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" } as const;

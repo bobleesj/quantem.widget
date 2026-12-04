@@ -22,7 +22,7 @@ from quantem.widget.export import HtmlExportMixin
 from quantem.widget.fallback import StaticFallbackMixin
 from quantem.widget.show1d.export import Show1DExport
 from quantem.widget.show1d.state import Show1DState
-from quantem.widget.state import SavedStateMixin
+from quantem.widget.state import DisplayTraitsMixin, SavedStateMixin
 from quantem.widget.utils.array import _b64_safe, to_numpy
 from quantem.widget.utils.state_io import read_state
 from quantem.widget.utils.ui import DisplayMode, reject_unknown_kwargs, resolve_mode
@@ -75,7 +75,7 @@ def sample_line_profile(image, line: Sequence[Sequence[float]], *, profile_width
     return total / width
 
 
-class Show1D(Show1DState, Show1DExport, SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.AnyWidget):
+class Show1D(Show1DState, Show1DExport, DisplayTraitsMixin, SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.AnyWidget):
     """Interactive 1D viewer for traces, line profiles, and live reconstruction.
 
     Parameters
@@ -146,19 +146,15 @@ class Show1D(Show1DState, Show1DExport, SavedStateMixin, HtmlExportMixin, Static
     labels = traitlets.List(traitlets.Unicode()).tag(sync=True)
     colors = traitlets.List(traitlets.Unicode()).tag(sync=True)
 
-    title = traitlets.Unicode("").tag(sync=True)
     x_label = traitlets.Unicode("").tag(sync=True)
     x_integer = traitlets.Bool(False).tag(sync=True)
     y_label = traitlets.Unicode("").tag(sync=True)
     x_unit = traitlets.Unicode("").tag(sync=True)
     y_unit = traitlets.Unicode("").tag(sync=True)
     log_scale = traitlets.Bool(False).tag(sync=True)
-    show_title = traitlets.Bool(True).tag(sync=True)
     show_stats = traitlets.Bool(False).tag(sync=True)
     show_legend = traitlets.Bool(True).tag(sync=True)
     show_grid = traitlets.Bool(True).tag(sync=True)
-    show_controls = traitlets.Bool(True).tag(sync=True)
-    controls_collapsed = traitlets.Bool(False).tag(sync=True)
     line_width = traitlets.Float(1.5).tag(sync=True)
     plot_height_px = traitlets.Int(320).tag(sync=True)
     plot_width_px = traitlets.Int(400, min=0).tag(sync=True)
@@ -219,7 +215,6 @@ class Show1D(Show1DState, Show1DExport, SavedStateMixin, HtmlExportMixin, Static
     image_cmap = traitlets.Unicode("viridis").tag(sync=True)
     pixel_size = traitlets.Float(0.0).tag(sync=True)
     pixel_unit = traitlets.Unicode("px").tag(sync=True)
-    show_scale_bar = traitlets.Bool(True).tag(sync=True)
     snapshot_playing = traitlets.Bool(False).tag(sync=True)
     snapshot_fps = traitlets.Int(2).tag(sync=True)
     snapshot_loop = traitlets.Bool(True).tag(sync=True)
@@ -230,12 +225,6 @@ class Show1D(Show1DState, Show1DExport, SavedStateMixin, HtmlExportMixin, Static
     profile_image_width = traitlets.Int(0).tag(sync=True)
     profile_line = traitlets.List(traitlets.Dict()).tag(sync=True)
     profile_width = traitlets.Int(1)  # read by the Python line sampler only, so it is not synced
-
-    _export_light = traitlets.Bool(False).tag(sync=True)
-    # Compact saved-notebook preview (see fallback.py) so a cold rehydrate
-    # shows the plot even though the heavy buffers are trimmed.
-    _static_fallback_image = traitlets.Unicode("").tag(sync=True)
-    _static_fallback_mime = traitlets.Unicode("image/jpeg").tag(sync=True)
 
     def __init__(
         self,

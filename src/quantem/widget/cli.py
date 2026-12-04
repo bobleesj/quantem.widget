@@ -8,7 +8,6 @@
     widget show4dstem ./masters/                       # *_master.h5 -> live Show4DSTEM notebook
     widget show4dstem ./masters/ --backend webgpu --html   # HDF5-backed WebGPU browser folder
     widget show4dstem a_master.h5 b_master.h5 --html   # packed offline HTML per master
-    widget github tutorial_github.ipynb --no-execute   # GitHub-displayable notebook copy
     widget build                                       # source checkout: build the widgets' JavaScript
     widget build --watch                               # rebuild each time a source file is saved
     widget update                                      # source checkouts: pull quantem.gpu and quantem.widget, build
@@ -17,8 +16,6 @@
 is installed, else the widget's dense reader), the ``Show4DSTEM`` widget and its
 export helpers; WebGPU HTML keeps the compressed
 HDF5 family on disk so Chrome range-fetches and decompresses chunks itself.
-``github`` strips offline widget state from a notebook and embeds compressed
-pictures of each widget so GitHub's notebook preview can display it.
 ``show2d`` and ``show3d`` read image files through ``quantem.widget.io`` and
 write the widget's own ``export_html`` page: the same file the toolbar Export
 button saves, which opens offline, on phones and inside an ``<iframe>``.
@@ -28,8 +25,6 @@ not in the repository: it installs the Node packages once and runs the build.
 newest commits (fast-forward only) and builds.
 """
 import argparse
-import base64
-import copy
 import functools
 import http.server
 import importlib.util
@@ -41,10 +36,8 @@ import shutil
 import socketserver
 import subprocess
 import sys
-import tempfile
 import threading
 import webbrowser
-from io import BytesIO
 
 
 # ---------------------------------------------------------------------------
@@ -54,8 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="widget",
         description=("Write images as a shareable Show2D or Show3D HTML page, open 4D-STEM masters in "
-                     "Show4DSTEM, follow a folder of arriving scans, make a widget notebook GitHub-displayable, "
-                     "or build a source checkout."),
+                     "Show4DSTEM, follow a folder of arriving scans, or build a source checkout."),
     )
     # A missing command is a usage error (exit 2), as for quantem-gpu.
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -68,10 +60,6 @@ def main(argv: list[str] | None = None) -> int:
     _add_show4dstem_args(subparsers.add_parser(
         "show4dstem",
         help="Render 4D-STEM master(s) as Show4DSTEM (live notebook, or --html)."))
-    # `github` shrinks a widget notebook to a form GitHub can display: drop the heavy offline
-    # widget-state, keep the auto-snapshot widget render (re-encoded JPEG) + print outputs.
-    _add_github_args(subparsers.add_parser(
-        "github", help="Make a widget notebook GitHub-displayable (strip offline state, snapshots to JPEG)."))
     build = subparsers.add_parser(
         "build", help="Build the widgets' JavaScript in a source checkout (pip install -e); --watch rebuilds on save.")
     build.add_argument("--watch", action="store_true",
@@ -90,8 +78,6 @@ def main(argv: list[str] | None = None) -> int:
     # What a user can fix (a path, an argument, a missing package, too little memory) prints one
     # line and exits 1; anything else is a bug and keeps its traceback.
     try:
-        if args.command == "github":
-            return _prepare_github(args)
         if args.command == "show2d":
             return _show2d(args)
         if args.command == "show3d":
@@ -196,636 +182,6 @@ def _update() -> int:
 def _git(checkout: pathlib.Path, *arguments: str) -> str:
     """One line of ``git`` output from ``checkout`` (a commit, a branch name)."""
     return subprocess.run(["git", *arguments], cwd=checkout, capture_output=True, text=True, check=True).stdout.strip()
-
-
-# ---------------------------------------------------------------------------
-_WIDGET_STATE_MIME = "application/vnd.jupyter.widget-state+json"
-_WIDGET_VIEW_MIME = "application/vnd.jupyter.widget-view+json"
-
-
-def _add_github_args(parser: argparse.ArgumentParser) -> None:
-    """Attach options for the ``github`` subcommand."""
-    parser.add_argument("path", help="The .ipynb to make GitHub-displayable (edited in place).")
-    parser.add_argument("--no-execute", action="store_true",
-                        help="Use the notebook's existing outputs instead of re-running it.")
-    parser.add_argument("--quality", type=int, default=92,
-                        help="JPEG quality for the embedded renders (default 92).")
-    parser.add_argument("--max-width", type=int, default=1200,
-                        help="Maximum embedded UI width in pixels (default 1200).")
-    parser.add_argument("--timeout-s", type=int, default=600,
-                        help="Per-cell execution timeout in seconds (default 600).")
-
-
-def _strip_state(nb: dict) -> None:
-    """Drop the heavy offline live-widget manager-state + the dead widget-view output refs."""
-    nb.get("metadata", {}).pop("widgets", None)
-    for cell in nb.get("cells", []):
-        kept = []
-        for out in cell.get("outputs", []):
-            (out.get("data") or {}).pop(_WIDGET_VIEW_MIME, None)
-            if out.get("output_type") in {"display_data", "execute_result"} and not (
-                out.get("data") or {}
-            ):
-                continue
-            kept.append(out)
-        if "outputs" in cell:
-            cell["outputs"] = kept
-
-
-def _embed_jpeg(
-    cell: dict,
-    png_or_jpeg: bytes,
-    quality: int,
-    max_width: int = 1200,
-) -> bool:
-    """Replace a cell's visual output with one JPEG.
-
-    Widget outputs usually have only ``application/vnd.jupyter.widget-view+json``,
-    not an existing ``image/*`` slot.  For GitHub display we must add a normal
-    image output before stripping the widget MIME bundle.
-    """
-    from PIL import Image
-    encoded, width = _encode_jpeg(Image.open(BytesIO(png_or_jpeg)).convert("RGB"), quality, max_width)
-    github_metadata = {"github_full_ui": True, "github_quality": quality, "github_width": width}
-    for out in cell.get("outputs", []):
-        data = out.get("data")
-        if data and (_has_image(data) or _WIDGET_VIEW_MIME in data):
-            for key in [key for key in data if key.startswith("image/")]:
-                del data[key]
-            data["image/jpeg"] = encoded
-            out.setdefault("metadata", {}).setdefault("quantem.widget", {}).update(github_metadata)
-            return True
-    cell.setdefault("outputs", []).append({
-        "output_type": "display_data",
-        "metadata": {"quantem.widget": github_metadata},
-        "data": {"image/jpeg": encoded},
-    })
-    return True
-
-
-def _encode_jpeg(image, quality: int, max_width: int) -> tuple[str, int]:
-    """An RGB PIL image as base64 JPEG no wider than ``max_width`` (0 keeps its width), and the saved width.
-
-    GitHub stops rendering a notebook above a few MB, so every embedded
-    picture is a JPEG at a readable width rather than a full-size PNG.
-    """
-    from PIL import Image
-    if max_width > 0 and image.width > max_width:
-        height = max(1, round(image.height * max_width / image.width))
-        image = image.resize((max_width, height), Image.Resampling.LANCZOS)
-    buffer = BytesIO()
-    image.save(buffer, format="JPEG", quality=quality, optimize=True)
-    return base64.b64encode(buffer.getvalue()).decode("ascii"), image.width
-
-
-def _has_image(data: dict) -> bool:
-    """Whether one output's MIME bundle holds an image GitHub can render."""
-    return any(key.startswith("image/") for key in data)
-
-
-def _quantem_metadata(out: dict) -> dict:
-    """The ``quantem.widget`` metadata of one notebook output, {} when it has none."""
-    return (out.get("metadata") or {}).get("quantem.widget") or {}
-
-
-def _cell_has_marked_image(cell: dict, marker: str) -> bool:
-    """Whether one of the cell's image outputs carries the ``quantem.widget`` metadata flag ``marker``."""
-    return any(
-        _has_image(out.get("data") or {}) and _quantem_metadata(out).get(marker) is True
-        for out in cell.get("outputs", [])
-    )
-
-
-def _cell_has_image_output(cell: dict) -> bool:
-    """Return true when a notebook cell already has a GitHub-renderable image."""
-    return any(_has_image(out.get("data") or {}) for out in cell.get("outputs", []))
-
-
-def _cell_has_widget_view_output(cell: dict) -> bool:
-    """Return true when a notebook cell still depends on live widget MIME output."""
-    return any(_WIDGET_VIEW_MIME in (out.get("data") or {}) for out in cell.get("outputs", []))
-
-
-def _cell_has_full_ui_output(cell: dict) -> bool:
-    """Return true when ``widget github`` already embedded the full widget UI."""
-    return _cell_has_marked_image(cell, "github_full_ui")
-
-
-def _cell_has_static_preview_output(cell: dict) -> bool:
-    """Return true when a verified static scientific preview was embedded."""
-    return _cell_has_marked_image(cell, "github_static_preview")
-
-
-def _github_widget_cells(nb: dict) -> list[dict]:
-    """Find widget cells by their runtime output.
-
-    Public APIs such as ``drift.show()`` return QuantEM widgets without naming
-    ``Show2D`` in notebook source, so the widget MIME of the executed cell is
-    the signal; the metadata markers recognize a notebook already prepared by
-    this command.
-    """
-    return [
-        cell
-        for cell in nb.get("cells", [])
-        if cell.get("cell_type") == "code"
-        and (
-            _cell_has_widget_view_output(cell)
-            or _cell_has_full_ui_output(cell)
-            or _cell_has_static_preview_output(cell)
-        )
-    ]
-
-
-def _github_capture_cells(nb: dict) -> list[dict]:
-    """Return widget cells that still need a browser-captured full-UI image."""
-    return [
-        cell
-        for cell in _github_widget_cells(nb)
-        if not _cell_has_full_ui_output(cell)
-        and not _cell_has_static_preview_output(cell)
-        and (
-            _cell_has_widget_view_output(cell)
-            or not _cell_has_image_output(cell)
-        )
-    ]
-
-
-def _image_has_scientific_pixels(image_bytes: bytes) -> bool:
-    """Reject effectively blank canvas captures while tolerating any colormap.
-
-    The full widget screenshot contains controls, labels, and borders, so it can
-    look nonblank even when WebGPU failed to present the scientific raster. This
-    helper is intentionally run on each canvas screenshot, not the surrounding
-    UI. A nearly uniform canvas is not useful evidence and falls back to the
-    widget's Python-rendered notebook preview.
-    """
-    from PIL import Image, ImageStat
-
-    image = Image.open(BytesIO(image_bytes)).convert("RGB")
-    image.thumbnail((256, 256), Image.Resampling.BILINEAR)
-    if image.width < 2 or image.height < 2:
-        return False
-
-    # A range gate catches flat white/black captures. The standard-deviation
-    # and dominant-color gates reject canvases containing only a few
-    # antialiasing, resize-handle, or overlay pixels.
-    channel_range = max(high - low for low, high in image.getextrema())
-    channel_stddev = max(ImageStat.Stat(image).stddev)
-    palette = image.quantize(colors=32)
-    counts = palette.getcolors(maxcolors=32) or []
-    dominant_fraction = max(
-        (count for count, _ in counts), default=image.width * image.height
-    )
-    dominant_fraction /= image.width * image.height
-    return (
-        channel_range >= 12
-        and channel_stddev >= 2.0
-        and dominant_fraction <= 0.97
-    )
-
-
-def _promote_static_fallback(cell: dict) -> bool:
-    """Mark the widget's Python-rendered sibling as the GitHub preview."""
-    for out in cell.get("outputs", []):
-        if _quantem_metadata(out).get("static_fallback") is not True:
-            continue
-        if not _has_image(out.get("data") or {}):
-            continue
-        quantem_metadata = out.setdefault("metadata", {}).setdefault(
-            "quantem.widget", {}
-        )
-        quantem_metadata.pop("static_fallback", None)
-        quantem_metadata["github_static_preview"] = True
-        return True
-    return False
-
-
-def _widget_view_model_ids(cell: dict) -> list[str]:
-    """Return root widget model IDs referenced by one output cell."""
-    model_ids = []
-    for out in cell.get("outputs", []):
-        view = (out.get("data") or {}).get(_WIDGET_VIEW_MIME)
-        model_id = view.get("model_id") if isinstance(view, dict) else None
-        if model_id and model_id not in model_ids:
-            model_ids.append(model_id)
-    return model_ids
-
-
-def _widget_model_closure(state: dict, roots: list[str]) -> set[str]:
-    """Return each root model and every ``IPY_MODEL_`` dependency it references."""
-    found: set[str] = set()
-    pending = list(roots)
-
-    def references(value):
-        """Every ``IPY_MODEL_`` id inside one model state, at any depth."""
-        if isinstance(value, str) and value.startswith("IPY_MODEL_"):
-            yield value.removeprefix("IPY_MODEL_")
-        elif isinstance(value, dict):
-            for item in value.values():
-                yield from references(item)
-        elif isinstance(value, list):
-            for item in value:
-                yield from references(item)
-
-    while pending:
-        model_id = pending.pop()
-        if model_id in found:
-            continue
-        if model_id not in state:
-            raise ValueError(f"widget model {model_id!r} is absent from notebook state")
-        found.add(model_id)
-        pending.extend(ref for ref in references(state[model_id]) if ref not in found)
-    return found
-
-
-def _widget_capture_notebook(nb: dict, cell: dict) -> dict:
-    """Build a minimal notebook containing one live widget and its dependencies.
-
-    A scientific notebook can contain hundreds of megabytes of state per widget.
-    Rendering every model into one HTML document can exceed the browser's JSON
-    parser limit even though each widget renders correctly on its own.  This
-    temporary notebook keeps exactly the state required by one output view.
-    """
-    widget_payload = (
-        nb.get("metadata", {}).get("widgets", {}).get(_WIDGET_STATE_MIME)
-    )
-    state = widget_payload.get("state") if isinstance(widget_payload, dict) else None
-    roots = _widget_view_model_ids(cell)
-    if not roots:
-        raise ValueError("widget output has no model_id to capture")
-    if not isinstance(state, dict):
-        raise ValueError("notebook has no saved widget state; execute it before capture")
-    keep = _widget_model_closure(state, roots)
-
-    capture_cell = copy.deepcopy(cell)
-    capture_cell["source"] = []
-    capture_cell["outputs"] = [
-        {
-            "output_type": out.get("output_type", "display_data"),
-            "metadata": {},
-            "data": {_WIDGET_VIEW_MIME: copy.deepcopy((out.get("data") or {})[_WIDGET_VIEW_MIME])},
-        }
-        for out in cell.get("outputs", [])
-        if _WIDGET_VIEW_MIME in (out.get("data") or {})
-    ]
-    metadata = {
-        key: copy.deepcopy(value)
-        for key, value in nb.get("metadata", {}).items()
-        if key != "widgets"
-    }
-    capture_payload = {
-        key: copy.deepcopy(value)
-        for key, value in widget_payload.items()
-        if key != "state"
-    }
-    capture_payload["state"] = {
-        model_id: copy.deepcopy(state[model_id]) for model_id in keep
-    }
-    metadata["widgets"] = {_WIDGET_STATE_MIME: capture_payload}
-    return {
-        "cells": [capture_cell],
-        "metadata": metadata,
-        "nbformat": nb.get("nbformat", 4),
-        "nbformat_minor": nb.get("nbformat_minor", 5),
-    }
-
-
-def _capture_notebook_widget_uis(
-    notebook: pathlib.Path,
-    nb: dict,
-    capture_cells: list[dict],
-) -> list[bytes | None]:
-    """Render and capture widget cells independently to bound temporary HTML size."""
-    shots: list[bytes | None] = []
-    with tempfile.TemporaryDirectory(
-        prefix=f".{notebook.stem}-github-ui-", dir=notebook.parent
-    ) as folder:
-        temporary = pathlib.Path(folder)
-        for index, cell in enumerate(capture_cells, start=1):
-            capture_nb = temporary / f"widget-{index:02d}.ipynb"
-            capture_nb.write_text(
-                json.dumps(_widget_capture_notebook(nb, cell)), encoding="utf-8"
-            )
-            result = subprocess.run(
-                [
-                    "jupyter", "nbconvert", "--to", "html", str(capture_nb),
-                    "--output-dir", str(temporary), "--output", capture_nb.stem,
-                ]
-            )
-            if result.returncode != 0:
-                raise ValueError(
-                    f"nbconvert failed while preparing widget UI {index}"
-                )
-            html = temporary / f"{capture_nb.stem}.html"
-            print(
-                f"  widget {index}/{len(capture_cells)} temporary HTML: "
-                f"{html.stat().st_size / 1e6:.1f} MB"
-            )
-            captured = _capture_full_ui(html, 1)
-            if len(captured) != 1:
-                raise ValueError(
-                    f"captured {len(captured)} UI screenshot(s) for widget {index}"
-                )
-            shots.extend(captured)
-    return shots
-
-
-def _recompress_full_ui_outputs(nb: dict, quality: int, max_width: int) -> int:
-    """Re-encode previously prepared full-UI images at the requested quality."""
-    changed = 0
-    for cell in nb.get("cells", []):
-        for out in cell.get("outputs", []):
-            metadata = _quantem_metadata(out)
-            data = out.get("data") or {}
-            image = data.get("image/jpeg")
-            if (
-                metadata.get("github_full_ui") is True
-                and image
-                and (
-                    metadata.get("github_quality") != quality
-                    or metadata.get("github_width") != min(
-                        max_width, metadata.get("github_width", max_width + 1)
-                    )
-                )
-            ):
-                _embed_jpeg(cell, base64.b64decode(image), quality, max_width)
-                changed += 1
-                break
-    return changed
-
-
-def _prune_widget_fallbacks(nb: dict) -> int:
-    """Remove redundant auto-snapshots after a complete UI capture exists."""
-    removed = 0
-    for cell in _github_widget_cells(nb):
-        if not _cell_has_full_ui_output(cell):
-            continue
-        kept = []
-        for out in cell.get("outputs", []):
-            quantem_metadata = _quantem_metadata(out)
-            if (
-                quantem_metadata.get("static_fallback") is True
-                and quantem_metadata.get("github_full_ui") is not True
-            ):
-                removed += 1
-                continue
-            if quantem_metadata.get("github_full_ui") is True:
-                data = out.get("data") or {}
-                image = data.get("image/jpeg")
-                out["data"] = {"image/jpeg": image} if image else {}
-            kept.append(out)
-        cell["outputs"] = kept
-    return removed
-
-
-def _validate_github_widget_outputs(widget_cells: list[dict]) -> None:
-    """Require one nonblank GitHub preview and no duplicate widget render."""
-
-    problems = []
-    for index, cell in enumerate(widget_cells, start=1):
-        full_ui = []
-        static_previews = []
-        fallbacks = 0
-        widget_views = 0
-        for out in cell.get("outputs", []):
-            data = out.get("data") or {}
-            quantem_metadata = _quantem_metadata(out)
-            if quantem_metadata.get("github_full_ui") is True and _has_image(data):
-                full_ui.append(out)
-            if quantem_metadata.get("github_static_preview") is True and _has_image(data):
-                static_previews.append(out)
-            if quantem_metadata.get("static_fallback") is True:
-                fallbacks += 1
-            if _WIDGET_VIEW_MIME in data:
-                widget_views += 1
-        if len(full_ui) + len(static_previews) != 1 or fallbacks or widget_views:
-            problems.append(
-                f"cell {index}: full_ui={len(full_ui)}, "
-                f"static_previews={len(static_previews)}, "
-                f"fallbacks={fallbacks}, widget_views={widget_views}"
-            )
-    if problems:
-        raise ValueError(
-            "GitHub notebook preparation requires exactly one nonblank widget "
-            "preview per widget cell and no fallback duplicates: "
-            + "; ".join(problems)
-        )
-
-
-def _compress_large_raster_outputs(
-    nb: dict,
-    quality: int,
-    max_width: int,
-    threshold: int = 500_000,
-) -> int:
-    """JPEG-encode large ordinary PNG outputs while retaining readable dimensions."""
-    from PIL import Image
-
-    changed = 0
-    for cell in nb.get("cells", []):
-        for out in cell.get("outputs", []):
-            if _quantem_metadata(out).get("github_full_ui") is True:
-                continue
-            data = out.get("data") or {}
-            encoded = data.get("image/png")
-            if not encoded or len(encoded) <= threshold:
-                continue
-            image = Image.open(BytesIO(base64.b64decode(encoded)))
-            if image.mode in {"RGBA", "LA"}:
-                rgba = image.convert("RGBA")
-                background = Image.new("RGBA", rgba.size, "white")
-                background.alpha_composite(rgba)
-                image = background.convert("RGB")
-            else:
-                image = image.convert("RGB")
-            jpeg, width = _encode_jpeg(image, quality, max_width)
-            data.pop("image/png")
-            data["image/jpeg"] = jpeg
-            metadata = out.setdefault("metadata", {}).setdefault("quantem.widget", {})
-            metadata["github_compressed_from"] = "image/png"
-            metadata["github_quality"] = quality
-            metadata["github_width"] = width
-            changed += 1
-    return changed
-
-
-def _capture_full_ui(html: pathlib.Path, n_expected: int) -> list[bytes | None]:
-    """Screenshot each widget's FULL UI (toolbar + toggles + panels + histograms) from the
-    rendered live-widget HTML, deterministically, via Playwright on the real GPU. The widget
-    UI is React+MUI+WebGPU, so a browser engine is required; Playwright manages the lifecycle
-    (waits for mount + paint) and ``locator.screenshot`` grabs each widget element exactly."""
-    # Point Vulkan at the NVIDIA driver when it exists, so WebGPU uses the GPU rather than a software adapter.
-    nvidia_icd = pathlib.Path("/usr/share/vulkan/icd.d/nvidia_icd.json")
-    if nvidia_icd.is_file():
-        os.environ.setdefault("VK_ICD_FILENAMES", str(nvidia_icd))
-    # A headed browser needs a display; over SSH without one, Chromium renders headless.
-    headless = sys.platform != "darwin" and not os.environ.get("DISPLAY")
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError as exc:
-        raise ImportError("widget github needs Playwright to screenshot each widget: pip install playwright") from exc
-    shots: list[bytes | None] = []
-    launch_kwargs = {}
-    for candidate in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
-        executable = shutil.which(candidate)
-        if executable:
-            launch_kwargs["executable_path"] = executable
-            print(f"  browser executable: {executable}")
-            break
-    with sync_playwright() as playwright:
-        # No --use-angle=vulkan: on a real X display it leaves Canvas2D panels black.
-        browser = playwright.chromium.launch(headless=headless, args=[
-            "--enable-unsafe-webgpu", "--enable-features=Vulkan",
-            "--ignore-gpu-blocklist", "--disable-gpu-sandbox", "--no-sandbox"], **launch_kwargs)
-        page = browser.new_page(viewport={"width": 1300, "height": 2400}, device_scale_factor=2)
-        browser_errors = []
-        page.on("pageerror", lambda error: browser_errors.append(f"page: {error}"))
-        page.on(
-            "console",
-            lambda message: browser_errors.append(f"console: {message.text}")
-            if message.type == "error"
-            else None,
-        )
-        page.goto(html.as_uri(), wait_until="load", timeout=180000)
-        # Large scientific notebooks can carry hundreds of megabytes of
-        # temporary widget state. Wait for actual canvases instead of assuming
-        # that every browser mounts and paints them within a fixed 13 seconds.
-        canvas_count = 0
-        for _ in range(120):
-            canvas_count = page.locator(".jp-OutputArea-output canvas").count()
-            if canvas_count >= n_expected:
-                break
-            page.wait_for_timeout(1000)
-        if canvas_count < n_expected:
-            for error in browser_errors[-10:]:
-                print(f"  browser error: {error}")
-            print(f"  mounted canvases: {canvas_count}/{n_expected}")
-        else:
-            page.wait_for_timeout(2000)  # allow the first WebGPU frame to present
-        architecture = page.evaluate("async()=>{const a=await navigator.gpu?.requestAdapter();"
-                                     "return a?(a.info?.architecture||'?'):'none';}")
-        print(f"  GPU adapter: {architecture}")
-        if architecture == "swiftshader":
-            print("  warning: WebGPU reported SwiftShader; continuing because GitHub snapshots only need pixels")
-        outputs = page.locator(".jp-OutputArea-output")
-        for output_index in range(outputs.count()):
-            output = outputs.nth(output_index)
-            if output.locator("canvas").count() > 0:
-                output.scroll_into_view_if_needed()
-                page.wait_for_timeout(700)
-                canvases = output.locator("canvas:visible")
-                canvas_entries = []
-                for index in range(canvases.count()):
-                    canvas = canvases.nth(index)
-                    box = canvas.bounding_box()
-                    if box:
-                        canvas_entries.append((canvas, box["width"] * box["height"]))
-                largest_area = max((area for _, area in canvas_entries), default=0.0)
-                scientific_canvases = [
-                    canvas
-                    for canvas, area in canvas_entries
-                    if largest_area and area >= 0.25 * largest_area
-                ]
-                canvas_has_pixels = any(
-                    _image_has_scientific_pixels(canvas.screenshot())
-                    for canvas in scientific_canvases
-                )
-                if canvas_has_pixels:
-                    shots.append(output.screenshot())
-                else:
-                    print(
-                        "  warning: widget canvas contains no scientific pixels; "
-                        "using its static notebook preview"
-                    )
-                    shots.append(None)
-        browser.close()
-    if len(shots) != n_expected:
-        print(f"  warning: captured {len(shots)} widget UIs for {n_expected} widget cells")
-    return shots
-
-
-def _prepare_github(args: argparse.Namespace) -> int:
-    """Make a widget notebook display correctly on GitHub and in VS Code.
-
-    Prefer each widget's Python-rendered scientific preview. It is independent
-    of WebGPU presentation and therefore cannot silently publish a white or
-    black browser canvas. Widgets without a native preview use a browser-captured
-    full UI only after the canvas passes a scientific-pixel check. Offline widget
-    state is removed because GitHub cannot hydrate it.
-
-    Re-running the source notebook or ``jupyter nbconvert --to html`` remains the path to
-    the interactive widget.
-    """
-    notebook = pathlib.Path(args.path).expanduser().resolve()
-    if not notebook.exists():
-        raise FileNotFoundError(f"notebook not found: {notebook}")
-    if notebook.suffix.lower() != ".ipynb":
-        raise ValueError(f"expected a .ipynb, got {notebook.suffix!r}")
-    if shutil.which("jupyter") is None:
-        raise ValueError("jupyter not found; install jupyter")
-    before = notebook.stat().st_size
-    if not args.no_execute:
-        print(f"executing {notebook.name} ...")
-        if subprocess.run(["jupyter", "nbconvert", "--to", "notebook", "--execute", "--inplace",
-                           str(notebook), f"--ExecutePreprocessor.timeout={args.timeout_s}",
-                           "--ExecutePreprocessor.store_widget_state=True"]).returncode != 0:
-            raise ValueError("nbconvert --execute failed (see output above)")
-    nb = json.loads(notebook.read_text())
-    widget_cells = _github_widget_cells(nb)
-    capture_cells = _github_capture_cells(nb)
-    max_width = args.max_width
-    recompressed = _recompress_full_ui_outputs(nb, args.quality, max_width)
-    static_count = sum(_promote_static_fallback(cell) for cell in capture_cells)
-    capture_cells = [
-        cell for cell in capture_cells if not _cell_has_static_preview_output(cell)
-    ]
-    if capture_cells:
-        try:
-            print(f"capturing {len(capture_cells)} widget UI(s) on the GPU ...")
-            shots = _capture_notebook_widget_uis(notebook, nb, capture_cells)
-            full_ui_count = 0
-            for cell, shot in zip(capture_cells, shots):
-                if shot is not None:
-                    _embed_jpeg(cell, shot, args.quality, max_width)
-                    full_ui_count += 1
-                else:
-                    raise ValueError(
-                        "widget canvas was blank and the widget provided no static "
-                        "scientific preview; rerun after fixing its preview renderer"
-                    )
-            mode = (
-                f"{full_ui_count} full-UI screenshot(s), "
-                f"{static_count} verified static preview(s)"
-            )
-        except (ImportError, RuntimeError, OSError) as error:
-            raise ValueError(
-                "full-UI capture needs Playwright + a real GPU (NVIDIA Vulkan ICD + a display): "
-                f"{error}") from error
-    elif widget_cells:
-        mode = (
-            f"{static_count} verified static preview(s)"
-            if static_count
-            else f"{len(widget_cells)} existing image output(s)"
-        )
-    else:
-        mode = "no widget cells - state stripped only"
-    fallbacks = _prune_widget_fallbacks(nb)
-    rasters = _compress_large_raster_outputs(nb, args.quality, max_width)
-    _strip_state(nb)
-    _validate_github_widget_outputs(widget_cells)
-    notebook.write_text(json.dumps(nb, indent=1))
-    after = notebook.stat().st_size
-    print(f"github-ready: {notebook.name}  {before / 1e6:.1f} MB -> {after / 1e6:.1f} MB"
-          f"  ({mode}, JPEG q{args.quality}, max {max_width}px, offline state stripped)")
-    if recompressed:
-        print(f"  re-encoded {recompressed} existing full-UI image(s) at JPEG q{args.quality}")
-    if fallbacks:
-        print(f"  removed {fallbacks} redundant widget fallback image(s)")
-    if rasters:
-        print(f"  compressed {rasters} large raster output(s) for repository display")
-    if after > 5e6:
-        print("  warning: still > 5 MB - GitHub may not render. Lower --quality or the widget's panel_width_px=.")
-    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1497,39 +853,15 @@ def _lossless_pack_dtype(counts, stem: str) -> str:
     return "uint16"
 
 
-_HTML_PAYLOAD_LIMIT = 2 << 30  # packed counts one offline page can hold; 0.6 GB of uint8 made a 0.3 GB page
-
-
 def _check_html_payload(master: str, detector_bin: int, dtype: str) -> None:
-    """Refuse a master whose packed counts cannot fit one offline page, before reading it.
-
-    The page embeds the gzip of ``frames x (det_rows / detector_bin) x (det_cols / detector_bin)``
-    packed counts as one base64 string, and a browser string holds about 512 MiB, so a
-    payload above ``_HTML_PAYLOAD_LIMIT`` cannot load. Without the check the export reads
-    the whole acquisition for minutes and then fails on memory. The message names the
-    smallest ``--detector-bin`` whose payload is at most 768 MiB.
-    """
+    """Refuse a master whose packed counts cannot fit one offline page, before reading it."""
+    from quantem.widget.show4dstem.export import check_html_payload
     from quantem.widget.show4dstem.reader import master_layout
 
     layout = master_layout(master)
-    if layout is None:
-        return
-    frames, (det_rows, det_cols), _ = layout
-    itemsize = 1 if dtype == "uint8" else 2
-    payload = frames * (det_rows // detector_bin) * (det_cols // detector_bin) * itemsize
-    if payload <= _HTML_PAYLOAD_LIMIT:
-        return
-    fits = [
-        factor for factor in range(detector_bin + 1, min(det_rows, det_cols) + 1)
-        if det_rows % factor == 0 and det_cols % factor == 0
-        and frames * (det_rows // factor) * (det_cols // factor) * itemsize <= 3 << 28
-    ]
-    advice = f"pass --detector-bin {fits[0]}, " if fits else ""
-    raise ValueError(
-        f"an offline HTML at --detector-bin {detector_bin} packs {payload / 1e9:.1f} GB of {dtype} counts, more than "
-        f"one browser page can load; {advice}use --backend webgpu to read the HDF5 files in the browser, "
-        "or omit --html for a live notebook. Nothing was binned."
-    )
+    if layout is not None:
+        frames, det_shape, _ = layout
+        check_html_payload(frames, (1, 1), det_shape, dtype, detector_bin, 1, cli=True)
 
 
 def _master_to_binned_numpy(master: str, detector_bin: int, max_bytes: int | None = None):

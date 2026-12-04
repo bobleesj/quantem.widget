@@ -38,7 +38,7 @@ import FileDownloadIcon from "@mui/icons-material/FileDownload";
 import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import { useTheme, WIDGET_UI_FONT, WIDGET_TYPOGRAPHY as typography, type ThemeColors } from "../theme";
-import { SPACING, switchStyles, themedMenuProps as createThemedMenuProps } from "../controlStyles";
+import { compactButton as sharedCompactButton, container as sharedContainer, SPACING, switchStyles, themedMenuProps as createThemedMenuProps } from "../controlStyles";
 import { downloadBlob, extractFloat32, formatNumber } from "../format";
 import { percentileClip, percentileWindow } from "../display/stats";
 import { Histogram as SharedHistogram } from "../shared/Histogram";
@@ -63,19 +63,14 @@ import { WebGPUDirectBackend, deleteDirectFolderFile, readDirectFolderBytes, rea
 const widgetTheme = createTheme({ typography: { fontFamily: WIDGET_UI_FONT } });
 
 const container = {
-  root: { p: "4px", bgcolor: "transparent", color: "inherit", fontFamily: WIDGET_UI_FONT, overflow: "visible" },
+  root: { ...sharedContainer.root, p: "4px" },
   imageBox: { overflow: "hidden", position: "relative" as const },
 };
 
 function compactButton(tc: ThemeColors) {
   return {
-    ...typography.labelSmall,
-    textTransform: "none",
-    py: 0.25,
-    px: 1,
-    minWidth: 0,
+    ...sharedCompactButton,
     boxSizing: "border-box",
-    whiteSpace: "nowrap",
     flexShrink: 0,
     "&.Mui-disabled": { color: tc.textMuted, borderColor: tc.border },
   };

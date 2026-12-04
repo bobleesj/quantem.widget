@@ -111,7 +111,7 @@ def test_old_optional_shared_package_uses_widget_compatibility_resolver(monkeypa
     assert hub._shared_download("widget/ducky", revision="recorded") is None
 
 
-def test_existing_session_name_downloads_canonical_folder(tmp_path, monkeypatch):
+def test_canonical_session_name_downloads_folder_without_legacy_alias(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(hub, "_shared_download", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -122,8 +122,10 @@ def test_existing_session_name_downloads_canonical_folder(tmp_path, monkeypatch)
         huggingface_hub, "snapshot_download",
         lambda **kwargs: calls.append(kwargs) or str(tmp_path),
     )
-    assert hub.download("gold_haadf_session", verbose=False) == tmp_path / "widget/gold_session"
+    assert hub.download("widget/gold_session", verbose=False) == tmp_path / "widget/gold_session"
     assert calls[0]["allow_patterns"] == "widget/gold_session/*"
+    with pytest.raises(FileNotFoundError):
+        hub.download("gold_haadf_session", verbose=False)
 
 
 def test_quiet_download_hides_hub_progress_bars_and_restores_them(tmp_path, monkeypatch):

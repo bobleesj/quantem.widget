@@ -9,11 +9,9 @@ import csv
 import datetime
 import inspect
 import io
-import json
 import math
 import pathlib
 import time
-import warnings
 import zipfile
 from textwrap import dedent
 from typing import Self
@@ -22,11 +20,11 @@ import anywidget
 import numpy as np
 import traitlets
 
-from quantem.widget.export import HtmlExportMixin, export_slug, write_widget_html
+from quantem.widget.export import HtmlExportMixin, write_widget_html
 from quantem.widget.fallback import StaticFallbackMixin
 from quantem.widget.state import SavedStateMixin
 from quantem.widget.utils.array import as_float32 as _float32, to_numpy
-from quantem.widget.utils.state_io import resolve_widget_version, unwrap_state_payload
+from quantem.widget import __version__
 from quantem.widget.utils.ui import reject_unknown_kwargs
 
 _PDF_REQUIREMENT = (
@@ -118,38 +116,6 @@ def _load_pdf(data, **from_data_kwargs):
     if from_data_kwargs.get("device") is None:
         from_data_kwargs["device"] = "cpu"
     return pdf_class.from_data(_as_dataset(data), **from_data_kwargs), title
-
-
-def _migrate_state(state):
-    """A copy of a saved state with the values of earlier versions made loadable.
-
-    Returns (state, notice): notice is the warning for a migrated even line_width, else None.
-    """
-    state = dict(state)
-    if state.get("density_mode") == "estimated":
-        # This density_value was an automatic estimate, never supplied by the user, so it
-        # must not become the fixed density for g(r) and the damping.
-        state.pop("density_value", None)
-    density = state.get("density_value")
-    if isinstance(density, float) and not math.isfinite(density):
-        # NaN meant "not set" (save writes it as a NaN literal), so it loads as 0. The
-        # validator rejects a non-finite density everywhere else.
-        state["density_value"] = 0.0
-    notice = None
-    width = state.get("line_width")
-    if isinstance(width, int):
-        # Any width was allowed: an even width w selected w + 1 rows of a horizontal line and
-        # a width below 1 acted as 1, so load the odd width that selects the same rows.
-        if width < 1:
-            state["line_width"] = 1
-        elif width % 2 == 0:
-            state["line_width"] = width + 1
-            notice = (
-                f"The saved line_width {width} is even; it loads as line_width {width + 1}, "
-                "which selects the same positions of a horizontal or vertical line. "
-                "A diagonal band may include more positions than before."
-            )
-    return state, notice
 
 
 def _is_whole_number(value):
@@ -384,7 +350,6 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
 
     _esm = pathlib.Path(__file__).parent / "static" / "showpdf.js"
     # A notebook saved with save_state=False keeps this static picture instead of these traits.
-    _static_fallback_image = traitlets.Unicode("").tag(sync=True)
     _static_fallback_mime = traitlets.Unicode("image/png").tag(sync=True)
     _UNSAVED_HEAVY_KEYS = ("nav_image_bytes", "mask_b64", "mask_bytes", "linescan_bytes", "export_payload")
 
@@ -657,7 +622,7 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
         self._configure_static_fallback(notebook_preview_format="png")
         super().__init__(**kwargs)
         self._initializing = True
-        self.widget_version = resolve_widget_version()
+        self.widget_version = __version__
         t0 = time.perf_counter()
 
         self._pdf, input_title = _load_pdf(
@@ -749,7 +714,7 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
             self.status_message = f"Ready ({elapsed:.1f}s)"
 
         if state is not None:
-            self.load_state_dict(unwrap_state_payload(state, expected_widget="ShowPDF"))
+            self.load_state_dict(state)
 
     # =========================================================================
     # Dataset and navigation image
@@ -1645,9 +1610,9 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
         if self.title:
             fig.suptitle(self.title, fontsize=9)
         fig.tight_layout()
-        buffer = io.BytesIO()
-        fig.savefig(buffer, format="png")
-        return base64.b64encode(buffer.getvalue()).decode("ascii")
+        from quantem.widget.render.figure import figure_to_png_b64
+
+        return figure_to_png_b64(fig)
 
     def _invalidate_preview(self, change=None):
         """Drop the stored preview, so the next notebook save draws the current view."""
@@ -1686,13 +1651,9 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
         # matplotlib backend (matplotlib.use("Agg") would).
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib.figure import Figure
+        from quantem.widget.render.figure import normalize_save_format
 
-        path = pathlib.Path(path)
-        fmt = (format or path.suffix.lstrip(".").lower() or "png").lower()
-        if fmt == "tif":
-            fmt = "tiff"
-        if fmt not in ("png", "pdf", "tiff"):
-            raise ValueError(f"Unsupported format: {fmt!r}. Use 'png', 'pdf', or 'tiff'.")
+        path, fmt = normalize_save_format(path, format)
 
         mode = plot_mode if plot_mode is not None else self.plot_mode
         if mode not in ("Ik", "Fk", "Gr", "gr"):
@@ -1931,29 +1892,25 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
         "show_stats", "show_controls",
     )
 
-    def load_state_dict(self, state: dict) -> None:
-        """Restore a state dict from state_dict and recompute; unknown keys are ignored."""
-        state, width_notice = _migrate_state(state)
+    def load_state_dict(self, state: dict | str | pathlib.Path) -> None:
+        """Restore a state dict, envelope, or save file and recompute; unknown keys raise."""
+        state = self._read_state_dict(state)
         self._initializing = True
         try:
             # All or nothing: when a value is rejected with TraitError,
             # hold_trait_notifications rolls back every value set before it.
             with self.hold_trait_notifications():
-                allowed_keys = set(self.state_dict().keys())
                 for key, val in state.items():
-                    if key in allowed_keys and hasattr(self, key):
-                        try:
-                            setattr(self, key, val)
-                        except OverflowError as e:
-                            # An int too large for a Float trait: reject it as
-                            # TraitError too, so the rollback applies.
-                            raise traitlets.TraitError(f"{key}: {e}") from e
+                    try:
+                        setattr(self, key, val)
+                    except OverflowError as e:
+                        # An int too large for a Float trait: reject it as
+                        # TraitError too, so the rollback applies.
+                        raise traitlets.TraitError(f"{key}: {e}") from e
                 self._restore_mask_bytes()
         finally:
             # A rejected value raises; the widget must still respond to later changes.
             self._initializing = False
-        if width_notice:  # only now: a rejected load leaves the width unchanged
-            warnings.warn(width_notice, UserWarning, stacklevel=2)
         self._update_mask_stats()
         self._recompute_full()
 
@@ -2024,16 +1981,7 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
         pathlib.Path
             The written HTML file.
         """
-        encoding = _export_encoding(mode, encoding, downsample)
-        export_path = (
-            pathlib.Path(path) if path is not None else self._default_html_export_path(encoding=encoding)
-        )
-        self._write_html_export(export_path, title=title, encoding=encoding)
-        size_mb = export_path.stat().st_size / (1024 * 1024)
-        self.export_status = (
-            f"Exported {export_path.name} ({size_mb:.1f} MB, {self._export_mode_label(encoding)})"
-        )
-        return export_path
+        return self._write_export_and_report(path, title=title, encoding=_export_encoding(mode, encoding, downsample))
 
     def _html_export_options(self, payload: dict, mode: str) -> dict:
         """``export_html`` keywords from a toolbar request: the encoding."""
@@ -2047,8 +1995,7 @@ class ShowPDF(SavedStateMixin, HtmlExportMixin, StaticFallbackMixin, anywidget.A
     def _default_html_export_path(self, *, encoding: str = "full") -> pathlib.Path:
         """``<title>_<rows>x<cols>_<exact|quantized>.html`` in the working directory."""
         kind = "quantized" if encoding == "uint8" else "exact"
-        slug = export_slug(self.title, "showpdf")
-        return pathlib.Path.cwd() / f"{slug}_{self.scan_rows}x{self.scan_cols}_{kind}.html"
+        return self._default_export_path(f"_{self.scan_rows}x{self.scan_cols}_{kind}.html")
 
     def _write_html_export(
         self,

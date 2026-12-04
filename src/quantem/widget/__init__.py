@@ -24,7 +24,6 @@ warnings.filterwarnings("ignore", message=r"anywidget: Live-reloading feature is
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "DiffractionSim": ("quantem.widget.diffraction_sim", "DiffractionSim"),
-    "ScanControl": ("quantem.widget.scan_control", "ScanControl"),
     "ShowGPU": ("quantem.widget.showgpu", "ShowGPU"),
     "ShowReconstruction": ("quantem.widget.showreconstruction", "ShowReconstruction"),
     "CompareReconstruction": ("quantem.widget.showreconstruction", "CompareReconstruction"),
@@ -126,7 +125,6 @@ def release_cached_memory(verbose: bool = True) -> float:
 
 __all__ = [
     "DiffractionSim",
-    "ScanControl",
     "ShowGPU",
     "ShowReconstruction",
     "CompareReconstruction",

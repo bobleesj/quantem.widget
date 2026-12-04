@@ -1,7 +1,7 @@
 // GPU min/max reductions and 256-bin histograms of the engine's slots, and the
 // range-aware colormap passes that consume a reduced range without a readback.
 import type { GPUColormapEngine, GPUSlot } from "./colormapEngine";
-import { DISPLAY_NORMALIZE_WGSL, RANGE_REDUCE_WGSL } from "./displayShaders";
+import { DISPLAY_NORMALIZE_WGSL, minmaxTreeReduceWgsl, RANGE_REDUCE_WGSL, WGSL_READ_U8, WGSL_SIGNED_LOG1P } from "./displayShaders";
 import { computePipeline } from "./pipelines";
 
 /** Range and histogram passes over the engine's slots, with their pipelines and scratch buffers. */
@@ -36,18 +36,14 @@ export class GPURanges {
   recordLiveRange(encoder: GPUCommandEncoder, slot: GPUSlot, logScale: boolean): void {
     this.ensureRangePipeline();
     if (!this.rangeFinishPipeline) {
-      this.rangeFinishPipeline = computePipeline(this.device, /* wgsl */ `
+      this.rangeFinishPipeline = computePipeline(this.device, WGSL_SIGNED_LOG1P + /* wgsl */ `
 struct Config { count: u32, groups: u32, logScale: u32, _pad: u32 };
 @group(0) @binding(0) var<storage, read> partials: array<vec2<f32>>;
 @group(0) @binding(1) var<uniform> config: Config;
 @group(0) @binding(2) var<storage, read_write> output: array<vec4<f32>>;
 var<workgroup> lower: array<f32, 256>;
 var<workgroup> upper: array<f32, 256>;
-fn scaled(value: f32) -> f32 {
-  if (config.logScale == 0u) { return value; }
-  if (value >= 0.0) { return log(1.0 + value); }
-  return -log(1.0 - value);
-}
+fn scaled(value: f32) -> f32 { return select(value, signed_log1p(value), config.logScale != 0u); }
 @compute @workgroup_size(256)
 fn reduce(@builtin(local_invocation_index) lane: u32) {
   var lo = 3.4e38;
@@ -58,14 +54,7 @@ fn reduce(@builtin(local_invocation_index) lane: u32) {
   }
   lower[lane] = lo;
   upper[lane] = hi;
-  workgroupBarrier();
-  for (var stride = 128u; stride > 0u; stride >>= 1u) {
-    if (lane < stride) {
-      lower[lane] = min(lower[lane], lower[lane + stride]);
-      upper[lane] = max(upper[lane], upper[lane + stride]);
-    }
-    workgroupBarrier();
-  }
+${minmaxTreeReduceWgsl("lower", "upper", "lane")}
   if (lane == 0u) {
     if (upper[0] >= lower[0]) {
       output[0] = vec4<f32>(scaled(lower[0]), scaled(upper[0]), 0.0, 0.0);
@@ -141,14 +130,7 @@ ${readBody}
   }
   sMin[lid.x] = local_min;
   sMax[lid.x] = local_max;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid.x < s) {
-      sMin[lid.x] = min(sMin[lid.x], sMin[lid.x + s]);
-      sMax[lid.x] = max(sMax[lid.x], sMax[lid.x + s]);
-    }
-    workgroupBarrier();
-  }
+${minmaxTreeReduceWgsl("sMin", "sMax", "lid.x")}
   if (lid.x == 0u) {
     out[wid.x * 2u] = sMin[0];
     out[wid.x * 2u + 1u] = sMax[0];
@@ -271,7 +253,7 @@ ${readBody}
 
   /** One workgroup reduces a rectangular region of a slot to its finite (optionally log) min/max. */
   private ensureRangeRegionPipeline(): void {
-    this.rangeRegionPipeline ??= computePipeline(this.device, DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
+    this.rangeRegionPipeline ??= computePipeline(this.device, DISPLAY_NORMALIZE_WGSL + WGSL_SIGNED_LOG1P + /* wgsl */ `
 struct RangeOut { vmin: f32, vmax: f32, _p0: f32, _p1: f32 };
 struct RegionParams { region: vec4u, fullWidth: u32, log_scale: u32, _pad1: u32, _pad2: u32 };
 @group(0) @binding(0) var<storage, read> data: array<f32>;
@@ -288,21 +270,12 @@ fn reduce(@builtin(local_invocation_index) lid: u32) {
     let row = index / width; let col = index - row * width;
     var value = data[(params.region.y + row) * params.fullWidth + params.region.x + col];
     if (!display_is_finite(value)) { continue; }
-    if (params.log_scale == 1u) {
-      if (value >= 0.0) { value = log(1.0 + value); } else { value = -log(1.0 - value); }
-    }
+    if (params.log_scale == 1u) { value = signed_log1p(value); }
     if (value < low) { low = value; }
     if (value > high) { high = value; }
   }
   sMin[lid] = low; sMax[lid] = high;
-  workgroupBarrier();
-  for (var stride = 128u; stride > 0u; stride >>= 1u) {
-    if (lid < stride) {
-      sMin[lid] = min(sMin[lid], sMin[lid + stride]);
-      sMax[lid] = max(sMax[lid], sMax[lid + stride]);
-    }
-    workgroupBarrier();
-  }
+${minmaxTreeReduceWgsl("sMin", "sMax", "lid")}
   if (lid == 0u) {
     if (sMax[0] >= sMin[0]) { out.vmin = sMin[0]; out.vmax = sMax[0]; }
     else { out.vmin = 0.0; out.vmax = 0.0; }
@@ -452,106 +425,86 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   private histClearPipeline: GPUComputePipeline | null = null;
   private histRegionPipeline: GPUComputePipeline | null = null;
 
-  private ensureHistPipeline(): void {
-    if (this.histPipeline) return;
-    const code = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
-struct HistParams {
-  width: u32,
-  height: u32,
-  dmin: f32,
-  dmax: f32,
-  log_scale: u32,
-  _pad: u32,
-};
-@group(0) @binding(0) var<uniform> params: HistParams;
-@group(0) @binding(1) var<storage, read> data: array<f32>;
-@group(0) @binding(2) var<storage, read_write> bins: array<atomic<u32>>;
-
+  private buildHistCode(opts: {
+    paramsStruct: string;
+    bindings: string;
+    helpers?: string;
+    boundsCheck: string;
+    loadAndTransform: string;
+    dmin: string;
+    dmax: string;
+    extraEntry?: string;
+  }): string {
+    return DISPLAY_NORMALIZE_WGSL + WGSL_SIGNED_LOG1P + /* wgsl */ `
+${opts.paramsStruct}
+${opts.bindings}
+${opts.helpers ?? ""}
 @compute @workgroup_size(16, 16)
 fn histogram(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= params.width || gid.y >= params.height) { return; }
-  let idx = gid.y * params.width + gid.x;
-  var val = data[idx];
-  if (!display_is_finite(val)) { return; }
-  if (params.log_scale == 1u) { if (val >= 0.0) { val = log(1.0 + val); } else { val = -log(1.0 - val); } }
-  let t = display_normalize(val, params.dmin, params.dmax);
+  if (${opts.boundsCheck}) { return; }
+${opts.loadAndTransform}
+  let t = display_normalize(val, ${opts.dmin}, ${opts.dmax});
   let bin = min(u32(t * 256.0), 255u);
   atomicAdd(&bins[bin], 1u);
 }
+${opts.extraEntry ?? ""}`;
+  }
 
-@compute @workgroup_size(256)
+  private ensureHistPipeline(): void {
+    if (this.histPipeline) return;
+    const code = this.buildHistCode({
+      paramsStruct: "struct HistParams { width: u32, height: u32, dmin: f32, dmax: f32, log_scale: u32, _pad: u32 };",
+      bindings: `@group(0) @binding(0) var<uniform> params: HistParams;
+@group(0) @binding(1) var<storage, read> data: array<f32>;
+@group(0) @binding(2) var<storage, read_write> bins: array<atomic<u32>>;`,
+      boundsCheck: "gid.x >= params.width || gid.y >= params.height",
+      loadAndTransform: `  var val = data[gid.y * params.width + gid.x];
+  if (!display_is_finite(val)) { return; }
+  if (params.log_scale == 1u) { val = signed_log1p(val); }`,
+      dmin: "params.dmin",
+      dmax: "params.dmax",
+      extraEntry: `@compute @workgroup_size(256)
 fn clear_bins(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x < 256u) { atomicStore(&bins[gid.x], 0u); }
-}
-`;
+}`,
+    });
     this.histPipeline = computePipeline(this.device, code, "histogram");
     this.histClearPipeline = computePipeline(this.device, code, "clear_bins");
   }
 
   private ensureHistUint8Pipeline(): void {
     if (this.histUint8Pipeline) return;
-    const code = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
-struct HistParams {
-  width: u32,
-  height: u32,
-  dmin: f32,
-  dmax: f32,
-  log_scale: u32,
-  _pad: u32,
-};
-@group(0) @binding(0) var<uniform> params: HistParams;
+    const code = this.buildHistCode({
+      paramsStruct: "struct HistParams { width: u32, height: u32, dmin: f32, dmax: f32, log_scale: u32, _pad: u32 };",
+      bindings: `@group(0) @binding(0) var<uniform> params: HistParams;
 @group(0) @binding(1) var<storage, read> packed_data: array<u32>;
-@group(0) @binding(2) var<storage, read_write> bins: array<atomic<u32>>;
-
-fn read_u8(index: u32) -> f32 {
-  let word = packed_data[index >> 2u];
-  let shift = (index & 3u) * 8u;
-  return f32((word >> shift) & 255u);
-}
-
-@compute @workgroup_size(16, 16)
-fn histogram(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= params.width || gid.y >= params.height) { return; }
-  let idx = gid.y * params.width + gid.x;
-  var val = read_u8(idx);
-  if (params.log_scale == 1u) { val = log(1.0 + val); }
-  let t = display_normalize(val, params.dmin, params.dmax);
-  let bin = min(u32(t * 256.0), 255u);
-  atomicAdd(&bins[bin], 1u);
-}
-`;
+@group(0) @binding(2) var<storage, read_write> bins: array<atomic<u32>>;`,
+      helpers: WGSL_READ_U8,
+      boundsCheck: "gid.x >= params.width || gid.y >= params.height",
+      loadAndTransform: `  var val = read_u8(gid.y * params.width + gid.x);
+  if (params.log_scale == 1u) { val = log(1.0 + val); }`,
+      dmin: "params.dmin",
+      dmax: "params.dmax",
+    });
     this.histUint8Pipeline = computePipeline(this.device, code, "histogram");
   }
 
   private ensureHistRegionPipeline(): void {
     if (this.histRegionPipeline) return;
-    const code = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
-struct RegionParams {
-  region: vec4u,
-  full_width: u32,
-  log_scale: u32,
-  _pad0: u32,
-  _pad1: u32,
-};
-struct RangeIn { vmin: f32, vmax: f32, _p0: f32, _p1: f32 };
-
-@group(0) @binding(0) var<uniform> params: RegionParams;
+    const code = this.buildHistCode({
+      paramsStruct: `struct RegionParams { region: vec4u, full_width: u32, log_scale: u32, _pad0: u32, _pad1: u32 };
+struct RangeIn { vmin: f32, vmax: f32, _p0: f32, _p1: f32 };`,
+      bindings: `@group(0) @binding(0) var<uniform> params: RegionParams;
 @group(0) @binding(1) var<storage, read> data: array<f32>;
 @group(0) @binding(2) var<storage, read> range_in: RangeIn;
-@group(0) @binding(3) var<storage, read_write> bins: array<atomic<u32>>;
-
-@compute @workgroup_size(16, 16)
-fn histogram(@builtin(global_invocation_id) gid: vec3u) {
-  if (gid.x >= params.region.z || gid.y >= params.region.w) { return; }
-  let idx = (params.region.y + gid.y) * params.full_width + params.region.x + gid.x;
-  var val = data[idx];
+@group(0) @binding(3) var<storage, read_write> bins: array<atomic<u32>>;`,
+      boundsCheck: "gid.x >= params.region.z || gid.y >= params.region.w",
+      loadAndTransform: `  var val = data[(params.region.y + gid.y) * params.full_width + params.region.x + gid.x];
   if (!display_is_finite(val)) { return; }
-  if (params.log_scale == 1u) { if (val >= 0.0) { val = log(1.0 + val); } else { val = -log(1.0 - val); } }
-  let t = display_normalize(val, range_in.vmin, range_in.vmax);
-  let bin = min(u32(t * 256.0), 255u);
-  atomicAdd(&bins[bin], 1u);
-}
-`;
+  if (params.log_scale == 1u) { val = signed_log1p(val); }`,
+      dmin: "range_in.vmin",
+      dmax: "range_in.vmax",
+    });
     this.histRegionPipeline = computePipeline(this.device, code, "histogram");
   }
 

@@ -41,3 +41,40 @@ export function pinchGestureStart<S>(first: TouchPoint, second: TouchPoint, star
     startState,
   };
 }
+
+export type TouchZoomGesture<S> = ReturnType<typeof panGestureStart<S>> | ReturnType<typeof pinchGestureStart<S>>;
+
+export type ZoomPanView = { zoom: number; panX: number; panY: number };
+
+/** Compute the updated zoom/pan view for a 1-finger pan or 2-finger pinch over a canvas (top-left origin). */
+export function stepCanvasTouchZoomPan(
+  start: TouchZoomGesture<ZoomPanView>,
+  touches: ArrayLike<TouchPoint>,
+  canvas: HTMLCanvasElement,
+  minZoom: number,
+  maxZoom: number,
+): ZoomPanView | null {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / Math.max(1, rect.width);
+  const scaleY = canvas.height / Math.max(1, rect.height);
+  const base = start.startState;
+  if (start.mode === "pinch" && touches.length >= 2) {
+    const mid = touchMidpoint(touches[0], touches[1]);
+    const startX = (start.startMidX - rect.left) * scaleX;
+    const startY = (start.startMidY - rect.top) * scaleY;
+    const currX = (mid.x - rect.left) * scaleX;
+    const currY = (mid.y - rect.top) * scaleY;
+    const imageX = (startX - base.panX) / base.zoom;
+    const imageY = (startY - base.panY) / base.zoom;
+    const zoom = Math.max(minZoom, Math.min(maxZoom, base.zoom * (touchDistance(touches[0], touches[1]) / start.startDistance)));
+    return { zoom, panX: currX - imageX * zoom, panY: currY - imageY * zoom };
+  }
+  if (start.mode === "pan" && touches.length === 1) {
+    return {
+      zoom: base.zoom,
+      panX: base.panX + (touches[0].clientX - start.startX) * scaleX,
+      panY: base.panY + (touches[0].clientY - start.startY) * scaleY,
+    };
+  }
+  return null;
+}

@@ -36,15 +36,15 @@ def resolve_columns(count: int, *, columns: int | None = None, rows: int | None 
 def resolve_panel_width(size: ViewerSize, panel_width_px: int | None = None) -> int:
     """Resolve a named image-panel size, with an optional explicit CSS width.
 
-    A positive ``panel_width_px`` overrides the preset. ``None`` or the legacy
-    value 0 uses the preset. This changes display geometry, never source pixels.
+    A positive ``panel_width_px`` overrides the preset; ``None`` uses the preset.
+    This changes display geometry, never source pixels.
 
     Parameters
     ----------
     size : {"small", "medium", "large", "xlarge"}
         Named panel width.
     panel_width_px : int or None, optional
-        Explicit CSS width, or 0 to use the named preset.
+        Explicit CSS width in pixels (> 0), or ``None`` to use the named preset.
 
     Returns
     -------
@@ -57,9 +57,9 @@ def resolve_panel_width(size: ViewerSize, panel_width_px: int | None = None) -> 
         raise ValueError(f"Unknown size {size!r}; choose 'small', 'medium', 'large' or 'xlarge'.")
     if panel_width_px is None:
         return PANEL_WIDTHS[size]
-    if isinstance(panel_width_px, bool) or not isinstance(panel_width_px, numbers.Integral) or panel_width_px < 0:
-        raise ValueError("panel_width_px must be an integer >= 0; use size='medium' for the default.")
-    return int(panel_width_px) or PANEL_WIDTHS[size]
+    if isinstance(panel_width_px, bool) or not isinstance(panel_width_px, numbers.Integral) or panel_width_px <= 0:
+        raise ValueError("panel_width_px must be a positive integer; omit it to use size.")
+    return int(panel_width_px)
 
 
 UI_MODE_DEFAULTS: dict[str, dict[str, bool]] = {

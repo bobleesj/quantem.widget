@@ -25,14 +25,13 @@ import IconButton from "@mui/material/IconButton";
 import Badge from "@mui/material/Badge";
 import PlayArrowIcon from "@mui/icons-material/PlayArrow";
 import PauseIcon from "@mui/icons-material/Pause";
-import VisibilityIcon from "@mui/icons-material/Visibility";
 import VisibilityOffIcon from "@mui/icons-material/VisibilityOff";
 import DragIndicatorIcon from "@mui/icons-material/DragIndicator";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import { PANEL_WIDTHS, useTheme, WIDGET_TYPOGRAPHY as typography, WIDGET_UI_FONT } from "../theme";
 import { SPACING, controlRow, compactButton, switchStyles, sliderStyles, themedMenuProps as createThemedMenuProps, reorderBadgeSx, panelStarButtonSx } from "../controlStyles";
 import { useCanvasRepaintSignal } from "../canvasLifecycle";
-import { drawColorbar, drawScaleBarInRegion, formatZoomLabel, roundToNiceValue, scaleBarGeometry, strokePeakMarker } from "../figure";
+import { drawColorbar, drawScaleBarInRegion, formatZoomLabel, scaleBarGeometry, strokePeakMarker } from "../figure";
 import { angstromsPerUnit, unitSymbol } from "../units";
 import {
   applyStandaloneWidgetViewState,
@@ -82,9 +81,15 @@ import { downloadStandaloneHtml, type PendingSave, requestHtmlExport, type SaveF
 import { pointToSegmentDistance, panGestureStart, pinchGestureStart, touchDistance, touchMidpoint } from "../shared/geometry";
 import { shouldIgnoreWidgetShortcut } from "../shared/widgetShortcuts";
 import { type RichTitleSpan, renderRichTitle, richTitlePlainText } from "../shared/latexTitle";
-import { type PanelAnnotationSpec, type PanelOverlaySpec, type OverlaySelection, type OverlayDragState, styleNumber, styleString, panelAnnotationSx, drawROI, drawPanelOverlays, panelOverlayHit, updateOverlayFromDrag, drawPanelOverlaySelection, normalizeHiddenPageSlots, clonePanelOverlays, renderPanelAnnotation, sameNumberArray, useHiddenPageSlots } from "../shared/panelOverlays";
+import { type PanelAnnotationSpec, type PanelOverlaySpec, type OverlaySelection, type OverlayDragState, styleNumber, styleString, panelAnnotationSx, drawROI, drawPanelOverlays, panelOverlayHit, updateOverlayFromDrag, drawPanelOverlaySelection, clonePanelOverlays, renderPanelAnnotation, sameNumberArray, useHiddenPageSlots } from "../shared/panelOverlays";
 import { Histogram } from "../shared/Histogram";
-import { ProfileSparkline } from "../shared/ProfileSparkline";
+import { drawMultiProfileHover, drawMultiProfileSparkline, ProfileSparkline, restoreProfileBase, type ProfileLayout, type ProfileSeries } from "../shared/ProfileSparkline";
+import { PageNavigationBar } from "../shared/PageNavigationBar";
+import { PanelVisibilityMenu } from "../shared/PanelVisibilityMenu";
+import { RoiEditorList } from "../shared/RoiEditorList";
+import { rotationMenuItems } from "../shared/RotationMenu";
+import { computePanelSelectionClick, computePanelsHiddenUpdate, normalizePanelOrder } from "../shared/galleryPanels";
+import { createRoiResizeAnchor, hitTestRoiList, isNearRoiEdge, isNearRoiInnerEdge } from "../shared/roiHitTest";
 import {
   GALLERY_FFT_CACHE_MAX_BYTES,
   GALLERY_FFT_CACHE_MAX_ENTRIES,
@@ -169,7 +174,6 @@ import {
   panelTitleChromeSx,
   draggableAnnotationSpec,
   updateAnnotationFromDrag,
-  validIndexSet,
   quarterTurns,
   makeHtmlExportFilename,
   makeSvgExportFilename,
@@ -1583,7 +1587,7 @@ function Show2D() {
   profileDataAllRef.current = profileDataAll;
   const profileCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const profileBaseImageRef = React.useRef<ImageData | null>(null);
-  const profileLayoutRef = React.useRef<{ padLeft: number; plotW: number; padTop: number; plotH: number; globalMin: number; globalMax: number; totalDist: number; xUnit: string } | null>(null);
+  const profileLayoutRef = React.useRef<ProfileLayout | null>(null);
   const profilePoints = profileLine || [];
   const liveProfileDraftRef = React.useRef<{ row: number; col: number }[] | null>(null);
   const liveRoiListDraftRef = React.useRef<ROIItem[] | null>(null);
@@ -1967,7 +1971,6 @@ function Show2D() {
     () => visibleImageIndices.filter((panel) => selectedPanelSet.has(panel)),
     [selectedPanelSet, visibleImageIndices],
   );
-  const selectedVisibleCount = selectedVisiblePanels.length;
   const visibleDiffPlan = React.useMemo(
     () => resolveVisibleDiffPlan(visibleImageIndices, isRgbFlags, diffReference),
     [diffReference, isRgbFlags, visibleImageIndices],
@@ -1991,97 +1994,35 @@ function Show2D() {
   const panelTitleText = React.useCallback((idx: number) => (
     richTitlePlainText(imageResizePending(idx) ? completedMainPanelsRef.current[idx]!.titleSpans : panelTitleSpans?.[idx], panelLabel(idx))
   ), [panelLabel, panelTitleSpans]);
-  const setPanelHidden = React.useCallback((panel: number, hidden: boolean) => {
-    if (isPaged) {
-      if (panel < activePageStart || panel >= activePageEnd) return;
-      const slot = panel - activePageStart;
-      const next = validIndexSet(hiddenPageSlots, activePanelCount, Math.trunc);
-      if (hidden) {
-        if (!next.has(slot) && activePanelCount - next.size <= 1) return;
-        next.add(slot);
-      } else {
-        next.delete(slot);
-      }
-      const slots = normalizeHiddenPageSlots(Array.from(next), activePanelCount);
-      setHiddenPageSlots(slots);
-      setHiddenPageSlotsTrait(slots);
-      return;
-    }
-    const next = validIndexSet(hiddenPanels, totalPanelCount, Math.round);
-    if (hidden) next.add(panel);
-    else next.delete(panel);
-    if (next.size >= totalPanelCount) return;
-    setHiddenPanels(Array.from(next).sort((a, b) => a - b));
-  }, [activePageEnd, activePageStart, activePanelCount, hiddenPageSlots, hiddenPanels, totalPanelCount, isPaged, setHiddenPanels, setHiddenPageSlotsTrait]);
   const setPanelsHidden = React.useCallback((panels: number[], hidden: boolean) => {
-    const panelSet = new Set(
-      panels
-        .map((panel) => Math.round(Number(panel)))
-        .filter((panel) => Number.isFinite(panel) && panel >= 0 && panel < totalPanelCount),
-    );
-    if (panelSet.size === 0) return;
-    if (isPaged) {
-      const next = validIndexSet(hiddenPageSlots, activePanelCount, Math.trunc);
-      for (const panel of panelSet) {
-        if (panel < activePageStart || panel >= activePageEnd) continue;
-        const slot = panel - activePageStart;
-        if (hidden) next.add(slot);
-        else next.delete(slot);
-      }
-      if (activePanelCount - next.size <= 0) return;
-      const slots = normalizeHiddenPageSlots(Array.from(next), activePanelCount);
-      setHiddenPageSlots(slots);
-      setHiddenPageSlotsTrait(slots);
-      return;
+    const update = computePanelsHiddenUpdate(panels, hidden, {
+      isPaged, activePageStart, activePageEnd, activePanelCount, totalPanelCount, hiddenPageSlots, hiddenPanels,
+    }, Math.round);
+    if (!update) return;
+    if (update.kind === "pageSlots") {
+      setHiddenPageSlots(update.slots);
+      setHiddenPageSlotsTrait(update.slots);
+    } else {
+      setHiddenPanels(update.panels);
     }
-    const next = validIndexSet(hiddenPanels, totalPanelCount, Math.round);
-    for (const panel of panelSet) {
-      if (hidden) next.add(panel);
-      else next.delete(panel);
-    }
-    if (next.size >= totalPanelCount) return;
-    setHiddenPanels(Array.from(next).sort((a, b) => a - b));
   }, [activePageEnd, activePageStart, activePanelCount, hiddenPageSlots, hiddenPanels, totalPanelCount, isPaged, setHiddenPanels, setHiddenPageSlotsTrait]);
+  const setPanelHidden = React.useCallback((panel: number, hidden: boolean) => setPanelsHidden([panel], hidden), [setPanelsHidden]);
   const handlePanelSelectionMouseDown = React.useCallback((event: React.MouseEvent, panel: number): boolean => {
     if (!isGallery || reorderMode) return false;
     const orderedVisible = orderedImageIndices.filter((idx) => visibleImageIndices.includes(idx));
-    const current = new Set(selectedPanelSet);
-    let next: number[];
-    if (event.shiftKey) {
-      const anchor = lastSelectedPanelRef.current !== null && orderedVisible.includes(lastSelectedPanelRef.current)
-        ? lastSelectedPanelRef.current
-        : (selectedVisiblePanels[selectedVisiblePanels.length - 1] ?? selectedIdx);
-      const anchorPos = orderedVisible.indexOf(anchor);
-      const panelPos = orderedVisible.indexOf(panel);
-      if (anchorPos >= 0 && panelPos >= 0) {
-        const [start, end] = anchorPos < panelPos ? [anchorPos, panelPos] : [panelPos, anchorPos];
-        next = orderedVisible.slice(start, end + 1);
-      } else {
-        next = [panel];
-      }
+    const hasMod = event.shiftKey || event.metaKey || event.ctrlKey;
+    if (hasMod) {
       event.preventDefault();
       event.stopPropagation();
-    } else if (event.metaKey || event.ctrlKey) {
-      if (current.has(panel) && current.size > 1) current.delete(panel);
-      else current.add(panel);
-      next = orderedVisible.filter((idx) => current.has(idx));
-      event.preventDefault();
-      event.stopPropagation();
-    } else {
-      next = [panel];
-      if (
-        selectedIdx === panel &&
-        selectedVisiblePanels.length === 1 &&
-        selectedVisiblePanels[0] === panel
-      ) {
-        lastSelectedPanelRef.current = panel;
-        return false;
-      }
+    } else if (selectedIdx === panel && selectedVisiblePanels.length === 1 && selectedVisiblePanels[0] === panel) {
+      lastSelectedPanelRef.current = panel;
+      return false;
     }
+    const next = computePanelSelectionClick(panel, orderedVisible, selectedPanelSet, selectedVisiblePanels, lastSelectedPanelRef.current, selectedIdx, event);
     lastSelectedPanelRef.current = panel;
     setSelectedIdx(panel);
     setSelectedPanels(next);
-    return event.shiftKey || event.metaKey || event.ctrlKey;
+    return hasMod;
   }, [isGallery, orderedImageIndices, reorderMode, selectedIdx, selectedPanelSet, selectedVisiblePanels, setSelectedIdx, setSelectedPanels, visibleImageIndices]);
   const togglePanelStar = React.useCallback((panel: number) => {
     const next = Array.from({ length: totalPanelCount }, (_, idx) => starred?.[idx] ? 1 : 0);
@@ -2089,10 +2030,8 @@ function Show2D() {
     setStarred(next);
   }, [starred, totalPanelCount, setStarred]);
   const applyPanelOrder = React.useCallback((order: number[]) => {
-    const clean = order.filter((value) => Number.isInteger(value) && value >= 0 && value < totalPanelCount);
-    if (clean.length !== totalPanelCount || new Set(clean).size !== totalPanelCount) return;
-    const natural = clean.every((value, idx) => value === idx);
-    setPanelOrder(natural ? [] : clean);
+    const clean = normalizePanelOrder(order, totalPanelCount);
+    if (clean !== null) setPanelOrder(clean);
   }, [setPanelOrder, totalPanelCount]);
   const movePanelBefore = React.useCallback((source: number, target: number) => {
     if (source === target) return;
@@ -4661,152 +4600,41 @@ function Show2D() {
   // -------------------------------------------------------------------------
   // Render sparkline for line profile (callable directly during rAF drags)
   // -------------------------------------------------------------------------
-  const paintProfileSparkline = (profiles: (Float32Array | null)[], points: { row: number; col: number }[]) => {
-    const canvas = profileCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const dpr = window.devicePixelRatio || 1;
-    const cssW = profileCanvasWidth;
-    const cssH = profileHeight;
-    canvas.width = cssW * dpr;
-    canvas.height = cssH * dpr;
-    ctx.scale(dpr, dpr);
-
-    const isDark = themeInfo.theme === "dark";
-    ctx.fillStyle = isDark ? "#1a1a1a" : "#f0f0f0";
-    ctx.fillRect(0, 0, cssW, cssH);
-
+  const buildProfileSeries = React.useCallback((profiles: (Float32Array | null)[], activeIdx: number): ProfileSeries[] => {
     const activePanels = visibleImageIndices.length > 0 ? visibleImageIndices : [0];
     const plottedPanels = activePanels.filter(panel => profiles[panel] && profiles[panel]!.length >= 2);
-    const hasData = plottedPanels.length > 0;
-    if (!hasData) {
-      ctx.font = `10px ${SYSTEM_FONT}`;
-      ctx.fillStyle = isDark ? "#555" : "#999";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText("Click two points on the image to draw a profile", cssW / 2, cssH / 2);
-      return;
-    }
-
-    const padLeft = 40;
-    const padRight = 8;
-    const padTop = 6;
-    const padBottom = 18;
-    const plotW = cssW - padLeft - padRight;
-    const plotH = cssH - padTop - padBottom;
-
-    let globalMin = Infinity, globalMax = -Infinity;
-    for (const panel of plottedPanels) {
-      const profile = profiles[panel];
-      if (!profile) continue;
-      const flipPanel = Boolean(valueFlip) && !isRgbPanel(panel);
-      for (let i = 0; i < profile.length; i++) {
-        const val = shownValue(profile[i], flipPanel);
-        if (val < globalMin) globalMin = val;
-        if (val > globalMax) globalMax = val;
-      }
-    }
-    const range = globalMax - globalMin || 1;
-
     const colors = activePanels.length <= 1 ? [themeColors.accent] : SERIES_COLORS;
-    for (const panel of plottedPanels) {
-      const profile = profiles[panel];
-      if (!profile || profile.length < 2) continue;
+    return plottedPanels.map((panel) => {
       const flipPanel = Boolean(valueFlip) && !isRgbPanel(panel);
-      ctx.strokeStyle = colors[panel % colors.length];
-      ctx.lineWidth = panel === selectedIdx || plottedPanels.length === 1 ? 1.5 : 1;
-      ctx.globalAlpha = panel === selectedIdx || plottedPanels.length === 1 ? 1 : 0.5;
-      ctx.beginPath();
-      for (let i = 0; i < profile.length; i++) {
-        const val = shownValue(profile[i], flipPanel);
-        const x = padLeft + (i / (profile.length - 1)) * plotW;
-        const y = padTop + plotH - ((val - globalMin) / range) * plotH;
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
+      return {
+        values: profiles[panel]!,
+        color: colors[panel % colors.length],
+        active: panel === activeIdx || plottedPanels.length === 1,
+        label: labels?.[panel] || `#${panel + 1}`,
+        transform: flipPanel ? (v: number) => shownValue(v, true) : undefined,
+      };
+    });
+  }, [visibleImageIndices, themeColors.accent, valueFlip, isRgbFlags, labels]);
 
-    const firstProfile = plottedPanels.length > 0 ? profiles[plottedPanels[0]] : null;
-    let totalDist = (firstProfile?.length ?? 2) - 1;
-    let xUnit = "px";
+  const paintProfileSparkline = (profiles: (Float32Array | null)[], points: { row: number; col: number }[]) => {
+    const canvas = profileCanvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+    let distance: { total: number; unit: string } | null = null;
     if (points.length === 2) {
-      const deltaCol = points[1].col - points[0].col;
-      const deltaRow = points[1].row - points[0].row;
-      const distPx = Math.sqrt(deltaCol * deltaCol + deltaRow * deltaRow);
-      if (pixelSize > 0) {
-        totalDist = distPx * pixelSize;
-        xUnit = pixelUnit;
-      } else {
-        totalDist = distPx;
-      }
+      const distPx = Math.hypot(points[1].col - points[0].col, points[1].row - points[0].row);
+      distance = pixelSize > 0 ? { total: distPx * pixelSize, unit: pixelUnit } : { total: distPx, unit: "px" };
     }
-
-    const tickY = padTop + plotH;
-    ctx.strokeStyle = isDark ? "#555" : "#bbb";
-    ctx.lineWidth = 0.5;
-    const idealTicks = Math.max(2, Math.floor(plotW / 70));
-    const tickStep = roundToNiceValue(totalDist / idealTicks);
-    ctx.font = `9px ${SYSTEM_FONT}`;
-    ctx.fillStyle = isDark ? "#888" : "#666";
-    ctx.textBaseline = "top";
-    const ticks: number[] = [];
-    for (let tickValue = 0; tickValue <= totalDist + tickStep * 0.01; tickValue += tickStep) {
-      if (tickValue > totalDist * 1.001) break;
-      ticks.push(tickValue);
-    }
-    for (let i = 0; i < ticks.length; i++) {
-      const tickValue = ticks[i];
-      const frac = totalDist > 0 ? tickValue / totalDist : 0;
-      const x = padLeft + frac * plotW;
-      ctx.beginPath(); ctx.moveTo(x, tickY); ctx.lineTo(x, tickY + 3); ctx.stroke();
-      ctx.textAlign = frac < 0.05 ? "left" : frac > 0.95 ? "right" : "center";
-      const tickLabel = tickValue % 1 === 0 ? tickValue.toFixed(0) : tickValue.toFixed(1);
-      ctx.fillText(i === ticks.length - 1 ? `${tickLabel} ${xUnit}` : tickLabel, x, tickY + 4);
-    }
-
-    ctx.font = `9px ${SYSTEM_FONT}`;
-    ctx.fillStyle = isDark ? "#888" : "#666";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "top";
-    ctx.fillText(formatNumber(globalMax), padLeft - 3, padTop);
-    ctx.textBaseline = "bottom";
-    ctx.fillText(formatNumber(globalMin), padLeft - 3, padTop + plotH);
-
-    ctx.strokeStyle = isDark ? "#555" : "#bbb";
-    ctx.lineWidth = 0.5;
-    ctx.beginPath();
-    ctx.moveTo(padLeft, padTop);
-    ctx.lineTo(padLeft, padTop + plotH);
-    ctx.lineTo(padLeft + plotW, padTop + plotH);
-    ctx.stroke();
-
-    if (plottedPanels.length > 1) {
-      ctx.textAlign = "right";
-      ctx.textBaseline = "top";
-      ctx.font = `9px ${SYSTEM_FONT}`;
-      let legendX = cssW - 4;
-      for (let k = plottedPanels.length - 1; k >= 0; k--) {
-        const panel = plottedPanels[k];
-        if (!profiles[panel]) continue;
-        const label = labels?.[panel] || `#${panel + 1}`;
-        const color = colors[panel % colors.length];
-        const textW = ctx.measureText(label).width;
-        ctx.globalAlpha = panel === selectedIdx ? 1 : 0.5;
-        ctx.fillStyle = color;
-        ctx.fillRect(legendX - textW - 10, 2, 6, 6);
-        ctx.fillStyle = isDark ? "#aaa" : "#555";
-        ctx.fillText(label, legendX, 1);
-        legendX -= textW + 16;
-      }
-      ctx.globalAlpha = 1;
-    }
-
-    profileBaseImageRef.current = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    profileLayoutRef.current = { padLeft, plotW, padTop, plotH, globalMin, globalMax, totalDist, xUnit };
+    const painted = drawMultiProfileSparkline(
+      canvas, ctx, profileCanvasWidth, profileHeight,
+      buildProfileSeries(profiles, selectedIdx),
+      distance,
+      "Click two points on the image to draw a profile",
+      themeInfo.theme === "dark",
+      { fontFamily: SYSTEM_FONT },
+    );
+    profileBaseImageRef.current = painted?.base ?? null;
+    profileLayoutRef.current = painted?.layout ?? null;
   };
   const paintProfileSparklineRef = React.useRef(paintProfileSparkline);
   paintProfileSparklineRef.current = paintProfileSparkline;
@@ -4819,83 +4647,15 @@ function Show2D() {
     const canvas = profileCanvasRef.current;
     const base = profileBaseImageRef.current;
     const layout = profileLayoutRef.current;
-    if (!canvas || !base || !layout) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !base || !layout || !ctx) return;
     const rect = canvas.getBoundingClientRect();
     const cssX = (e.clientX - rect.left) * (profileCanvasWidth / Math.max(1, rect.width));
-    const { padLeft, plotW, padTop, plotH, globalMin, globalMax, totalDist, xUnit } = layout;
-    const range = globalMax - globalMin || 1;
-
-    ctx.putImageData(base, 0, 0);
-
-    if (cssX < padLeft || cssX > padLeft + plotW) return;
-    const frac = (cssX - padLeft) / plotW;
-
-    const dpr = window.devicePixelRatio || 1;
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    // Vertical crosshair
-    ctx.strokeStyle = themeInfo.theme === "dark" ? "rgba(255,255,255,0.3)" : "rgba(0,0,0,0.3)";
-    ctx.lineWidth = 1;
-    ctx.setLineDash([2, 2]);
-    ctx.beginPath();
-    ctx.moveTo(cssX, padTop);
-    ctx.lineTo(cssX, padTop + plotH);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Dot on each plotted profile line + collect values
-    const activePanels = visibleImageIndices.length > 0 ? visibleImageIndices : [0];
-    const plottedPanels = activePanels.filter(panel => profileDataAll[panel] && profileDataAll[panel]!.length >= 2);
-    const colors = activePanels.length <= 1 ? [themeColors.accent] : SERIES_COLORS;
-    const activeIdx = isGallery ? selectedIdx : 0;
-    let displayVal: number | null = null;
-    for (const panel of plottedPanels) {
-      const profile = profileDataAll[panel];
-      if (!profile || profile.length < 2) continue;
-      const flipPanel = Boolean(valueFlip) && !(isRgbFlags?.[panel]);
-      const dataIdx = Math.min(profile.length - 1, Math.max(0, Math.round(frac * (profile.length - 1))));
-      const value = shownValue(profile[dataIdx], flipPanel);
-      const y = padTop + plotH - ((value - globalMin) / range) * plotH;
-      ctx.fillStyle = colors[panel % colors.length];
-      ctx.globalAlpha = panel === activeIdx || plottedPanels.length === 1 ? 1 : 0.5;
-      ctx.beginPath();
-      ctx.arc(cssX, y, 3, 0, Math.PI * 2);
-      ctx.fill();
-      if (panel === activeIdx || plottedPanels.length === 1) displayVal = value;
-    }
-    ctx.globalAlpha = 1;
-
-    // Value readout label
-    if (displayVal !== null) {
-      const dist = frac * totalDist;
-      const label = `${formatNumber(displayVal)}  @  ${dist.toFixed(1)} ${xUnit}`;
-      const isDark = themeInfo.theme === "dark";
-      ctx.font = `bold 9px ${SYSTEM_FONT}`;
-      const textW = ctx.measureText(label).width;
-      const labelX = Math.min(cssX + 6, padLeft + plotW - textW - 2);
-      const labelY = padTop + 2;
-      ctx.fillStyle = isDark ? "rgba(0,0,0,0.7)" : "rgba(255,255,255,0.8)";
-      ctx.fillRect(labelX - 2, labelY - 1, textW + 4, 11);
-      ctx.fillStyle = isDark ? "#fff" : "#000";
-      ctx.textAlign = "left";
-      ctx.textBaseline = "top";
-      ctx.fillText(label, labelX, labelY);
-    }
-
-    ctx.restore();
-  }, [profileDataAll, themeInfo.theme, themeColors.accent, isGallery, selectedIdx, profileCanvasWidth, valueFlip, visibleImageIndices, isRgbFlags]);
+    drawMultiProfileHover(ctx, base, layout, buildProfileSeries(profileDataAll, isGallery ? selectedIdx : 0), cssX, themeInfo.theme === "dark", SYSTEM_FONT);
+  }, [profileDataAll, themeInfo.theme, isGallery, selectedIdx, profileCanvasWidth, buildProfileSeries]);
 
   const handleProfileMouseLeave = React.useCallback(() => {
-    const canvas = profileCanvasRef.current;
-    const base = profileBaseImageRef.current;
-    if (!canvas || !base) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.putImageData(base, 0, 0);
+    restoreProfileBase(profileCanvasRef.current, profileBaseImageRef.current);
   }, []);
 
   const fftDisplayFailedRef = React.useRef(false);
@@ -6384,84 +6144,26 @@ function Show2D() {
     return next;
   };
 
-  const hitTestROI = (imgCol: number, imgRow: number): number => {
-    if (!roiActive || !roiList) return -1;
-    for (let roiIndex = roiList.length - 1; roiIndex >= 0; roiIndex--) {
-      const roi = roiList[roiIndex];
-      const shape = roi.shape || "circle";
-      if (shape === "circle" || shape === "annular") {
-        if (Math.sqrt((imgCol - roi.col) ** 2 + (imgRow - roi.row) ** 2) <= roi.radius) return roiIndex;
-      } else if (shape === "square") {
-        if (Math.abs(imgCol - roi.col) <= roi.radius && Math.abs(imgRow - roi.row) <= roi.radius) return roiIndex;
-      } else if (shape === "rectangle") {
-        if (Math.abs(imgCol - roi.col) <= roi.width / 2 && Math.abs(imgRow - roi.row) <= roi.height / 2) return roiIndex;
-      }
-    }
-    return -1;
-  };
+  const hitTestROI = (imgCol: number, imgRow: number): number =>
+    roiActive ? hitTestRoiList(roiList, imgCol, imgRow) : -1;
 
-  const getHitArea = () => {
-    const zoom = getZoomState(selectedIdx).zoom;
-    return RESIZE_HIT_AREA_PX / (displayScale * zoom);
-  };
+  const getHitArea = () => RESIZE_HIT_AREA_PX / (displayScale * getZoomState(selectedIdx).zoom);
 
-  const isNearEdge = (imgCol: number, imgRow: number, roi: ROIItem): boolean => {
-    const hitArea = getHitArea();
-    const shape = roi.shape || "circle";
-    if (shape === "circle" || shape === "annular") {
-      const dist = Math.sqrt((imgCol - roi.col) ** 2 + (imgRow - roi.row) ** 2);
-      return Math.abs(dist - roi.radius) < hitArea;
-    }
-    if (shape === "square") {
-      const deltaCol = Math.abs(imgCol - roi.col);
-      const deltaRow = Math.abs(imgRow - roi.row);
-      const radius = roi.radius;
-      return (deltaCol <= radius + hitArea && deltaRow <= radius + hitArea) && (Math.abs(deltaCol - radius) < hitArea || Math.abs(deltaRow - radius) < hitArea);
-    }
-    if (shape === "rectangle") {
-      const deltaCol = Math.abs(imgCol - roi.col);
-      const deltaRow = Math.abs(imgRow - roi.row);
-      const halfWidth = roi.width / 2;
-      const halfHeight = roi.height / 2;
-      return (deltaCol <= halfWidth + hitArea && deltaRow <= halfHeight + hitArea) && (Math.abs(deltaCol - halfWidth) < hitArea || Math.abs(deltaRow - halfHeight) < hitArea);
-    }
-    return false;
-  };
+  const isNearEdge = (imgCol: number, imgRow: number, roi: ROIItem): boolean =>
+    isNearRoiEdge(imgCol, imgRow, roi, getHitArea());
 
-  const isNearResizeHandle = (imgCol: number, imgRow: number): boolean => {
-    if (!roiActive || !selectedRoi) return false;
-    return isNearEdge(imgCol, imgRow, selectedRoi);
-  };
+  const isNearResizeHandle = (imgCol: number, imgRow: number): boolean =>
+    Boolean(roiActive && selectedRoi && isNearEdge(imgCol, imgRow, selectedRoi));
 
-  const isNearAnyEdge = (imgCol: number, imgRow: number): boolean => {
-    if (!roiActive || !roiList) return false;
-    return roiList.some(roi => isNearEdge(imgCol, imgRow, roi));
-  };
+  const isNearAnyEdge = (imgCol: number, imgRow: number): boolean =>
+    Boolean(roiActive && roiList && roiList.some((roi) => isNearEdge(imgCol, imgRow, roi)));
 
-  // The press that starts a ROI resize: the size then follows the pointer's
-  // movement from here, so a press anywhere on the edge band never jumps it.
-  // A rectangle resizes along the edges the press is on (both at a corner).
   const beginRoiResize = (roi: ROIItem, imgCol: number, imgRow: number) => {
-    const hitArea = getHitArea();
-    const rectangle = roi.shape === "rectangle";
-    roiResizeStartRef.current = {
-      pointerRow: imgRow,
-      pointerCol: imgCol,
-      radius: roi.radius,
-      radiusInner: roi.radius_inner,
-      width: roi.width,
-      height: roi.height,
-      rows: !rectangle || Math.abs(Math.abs(imgRow - roi.row) - roi.height / 2) < hitArea,
-      cols: !rectangle || Math.abs(Math.abs(imgCol - roi.col) - roi.width / 2) < hitArea,
-    };
+    roiResizeStartRef.current = createRoiResizeAnchor(roi, imgCol, imgRow, getHitArea());
   };
 
-  const isNearResizeHandleInner = (imgCol: number, imgRow: number): boolean => {
-    if (!roiActive || !selectedRoi || selectedRoi.shape !== "annular") return false;
-    const hitArea = getHitArea();
-    const dist = Math.sqrt((imgCol - selectedRoi.col) ** 2 + (imgRow - selectedRoi.row) ** 2);
-    return Math.abs(dist - selectedRoi.radius_inner) < hitArea;
-  };
+  const isNearResizeHandleInner = (imgCol: number, imgRow: number): boolean =>
+    Boolean(roiActive && selectedRoi && isNearRoiInnerEdge(imgCol, imgRow, selectedRoi, getHitArea()));
 
   const beginInsetPlotDrag = React.useCallback((e: React.MouseEvent, idx: number): boolean => {
     if (showInsetPlots === false || !hasInsetPlots) return false;
@@ -8461,111 +8163,30 @@ function Show2D() {
           </Typography>}
           {/* Page navigation sits above the analysis toolbar, matching Show3D. */}
           {controlsVisible && isPaged && (
-            <Box
-              data-show2d-page-controls="comparison"
-              aria-label="Page navigation"
-              sx={{
-                display: "flex",
-                alignItems: "center",
-                flexWrap: "wrap",
-                columnGap: "8px",
-                rowGap: "3px",
-                mb: "3px",
-                minHeight: 26,
-                pb: "3px",
-                borderBottom: `1px solid ${themeColors.border}`,
-              }}
-            >
-              <Box sx={{ display: "flex", alignItems: "baseline", gap: "5px", flex: "1 1 240px", minWidth: 0 }}>
-                <Typography sx={{ ...typography.label, fontSize: 10, flexShrink: 0 }}>Page</Typography>
-                <Typography
-                  data-show2d-page-status="true"
-                  title={pageControlStatus}
-                  sx={{
-                    ...typography.label,
-                    fontSize: 10,
-                    lineHeight: 1.25,
-                    color: themeColors.accent,
-                    minWidth: 0,
-                    whiteSpace: "normal",
-                    overflowWrap: "anywhere",
-                    fontVariantNumeric: "tabular-nums",
-                  }}
-                >
-                  {pageControlStatus}
-                </Typography>
-              </Box>
-              <Box sx={{ display: "flex", alignItems: "center", gap: "4px", flex: "0 1 auto", minWidth: 0 }}>
-                <Slider
-                  value={pageControlIdx}
-                  min={0}
-                  max={Math.max(0, (nPages || 1) - 1)}
-                  step={1}
-                  onPointerDownCapture={() => {
-                    stopPagePlayback();
-                    setPageSliderPreviewIdx(currentPageIdx);
-                  }}
-                  onKeyDown={() => stopPagePlayback()}
-                  onChange={(_, value) => {
-                    const raw = Array.isArray(value) ? value[0] : value;
-                    const next = clampPageIdx(Number(raw));
-                    setPageSliderPreviewIdx(next);
-                    commitPageIdx(next);
-                  }}
-                  onChangeCommitted={(_, value) => {
-                    const raw = Array.isArray(value) ? value[0] : value;
-                    const next = clampPageIdx(Number(raw));
-                    stopPagePlayback();
-                    setPageSliderPreviewIdx(next);
-                    commitPageIdx(next, true);
-                  }}
-                  size="small"
-                  sx={{ ...sliderStyles.small, width: 150, flex: "0 1 150px", minWidth: 92, color: themeColors.accent }}
-                  aria-label="Page"
-                />
-                <IconButton
-                  size="small"
-                  onClick={() => setPagePlaying((value) => !value)}
-                  title={pagePlaying ? "Pause page playback" : "Play pages"}
-                  aria-label={pagePlaying ? "Pause page playback" : "Play pages"}
-                  sx={{ width: 24, height: 24, p: 0, color: themeColors.accent }}
-                >
-                  {pagePlaying ? <PauseIcon sx={{ fontSize: 16 }} /> : <PlayArrowIcon sx={{ fontSize: 16 }} />}
-                </IconButton>
-                <Select
-                  value={String(pagePlayFps)}
-                  onChange={(e) => setPagePlayFps(Number(e.target.value) || 8)}
-                  size="small"
-                  sx={{ ...themedSelect, minWidth: 48, fontSize: 10 }}
-                  MenuProps={themedTopMenuProps}
-                  inputProps={{ "aria-label": "Page playback frames per second" }}
-                  title="Page playback speed"
-                >
-                  {PAGE_PLAY_FPS_OPTIONS.map((fps) => (
-                    <MenuItem key={fps} value={String(fps)}>{fps} fps</MenuItem>
-                  ))}
-                </Select>
-                <IconButton
-                  size="small"
-                  onClick={() => {
-                    const next = Array.from({ length: Math.max(1, nPages || 1) }, (_, idx) => pageStarred?.[idx] ? 1 : 0);
-                    next[pageControlIdx] = next[pageControlIdx] ? 0 : 1;
-                    setPageStarred(next);
-                  }}
-                  title={(pageStarred?.[pageControlIdx] ? "Unstar " : "Star ") + pageControlLabel}
-                  aria-label={(pageStarred?.[pageControlIdx] ? "Unstar " : "Star ") + pageControlLabel}
-                  sx={{
-                    width: 24,
-                    height: 24,
-                    p: 0,
-                    color: pageStarred?.[pageControlIdx] ? "#ffc107" : themeColors.textMuted,
-                    "&:hover": { color: pageStarred?.[pageControlIdx] ? "#ffc107" : themeColors.text },
-                  }}
-                >
-                  {pageStarred?.[pageControlIdx] ? "★" : "☆"}
-                </IconButton>
-              </Box>
-            </Box>
+            <PageNavigationBar
+              rootAttrs={{ "data-show2d-page-controls": "comparison" }}
+              statusAttrs={{ "data-show2d-page-status": "true" }}
+              pageControlStatus={pageControlStatus}
+              pageControlLabel={pageControlLabel}
+              pageControlIdx={pageControlIdx}
+              currentPageIdx={currentPageIdx}
+              nPages={nPages}
+              clampPageIdx={clampPageIdx}
+              stopPagePlayback={stopPagePlayback}
+              setPageSliderPreviewIdx={setPageSliderPreviewIdx}
+              commitPageIdx={commitPageIdx}
+              pagePlaying={pagePlaying}
+              onTogglePagePlaying={() => setPagePlaying((value) => !value)}
+              pagePlayFps={pagePlayFps}
+              defaultFps={8}
+              fpsOptions={PAGE_PLAY_FPS_OPTIONS}
+              onChangePagePlayFps={setPagePlayFps}
+              pageStarred={pageStarred}
+              onChangePageStarred={setPageStarred}
+              themeColors={themeColors}
+              selectSx={themedSelect}
+              menuProps={themedTopMenuProps}
+            />
           )}
           {/* Analysis and display controls row. */}
           {controlsVisible && (
@@ -8655,97 +8276,35 @@ function Show2D() {
                   >
                     Reorder
                   </Button>}
-                  <Button
-                    size="small"
-                    sx={{ ...compactButton, "& .MuiButton-startIcon": { mr: 0.4 } }}
-                    startIcon={<VisibilityIcon sx={{ fontSize: 14 }} />}
-                    onClick={(e) => setPanelMenuAnchor(e.currentTarget)}
-                    aria-label="Choose visible panels"
-                    aria-controls={panelMenuAnchor ? "show2d-panels-menu" : undefined}
-                    aria-expanded={panelMenuAnchor ? "true" : undefined}
-                    aria-haspopup="menu"
-                  >
-                    {allCurrentPanelsVisible ? "Panels" : `Panels ${visibleImageCount}/${panelMenuTotal}`}
-                  </Button>
-                  {selectedVisibleCount > 1 && selectedVisibleCount < visibleImageCount && (
-                    <Button
-                      size="small"
-                      sx={compactButton}
-                      onClick={() => setPanelsHidden(selectedVisiblePanels, true)}
-                      aria-label={`Hide ${selectedVisibleCount} selected panels`}
-                      title={`Hide ${selectedVisibleCount} selected panels`}
-                    >
-                      Hide {selectedVisibleCount}
-                    </Button>
-                  )}
-                  <Menu
-                    id="show2d-panels-menu"
+                  <PanelVisibilityMenu
+                    menuId="show2d-panels-menu"
                     anchorEl={panelMenuAnchor}
-                    open={Boolean(panelMenuAnchor)}
+                    onOpen={setPanelMenuAnchor}
                     onClose={() => setPanelMenuAnchor(null)}
-                    sx={themedTopMenuProps.sx}
-                    slotProps={{ ...themedTopMenuProps.slotProps, list: { "aria-label": "Panel visibility options" } }}
-                  >
-                    {orderedImageIndices.map((panel) => {
-                      const hidden = hiddenPanelSet.has(panel);
-                      const disabled = !hidden && visibleImageCount <= 1;
-                      return (
-                        <MenuItem
-                          key={`show2d-panel-menu-${panel}`}
-                          dense
-                          disabled={disabled}
-                          onClick={() => setPanelHidden(panel, !hidden)}
-                          title={disabled ? "At least one panel must remain visible" : undefined}
-                        >
-                          {hidden
-                            ? <VisibilityOffIcon sx={{ fontSize: 16, mr: 1, color: themeColors.textMuted }} />
-                            : <VisibilityIcon sx={{ fontSize: 16, mr: 1, color: themeColors.accent }} />}
-                          <Typography sx={{ fontSize: 11, color: disabled ? themeColors.textMuted : themeColors.text }}>
-                            {panelTitleContent(panel)}
-                          </Typography>
-                        </MenuItem>
-                      );
-                    })}
-                    <MenuItem
-                      dense
-                      disabled={hiddenPanelSet.size === 0}
-                      onClick={() => {
-                        if (isPaged) {
-                          setHiddenPageSlots([]);
-                          setHiddenPageSlotsTrait([]);
-                        }
-                        setHiddenPanels([]);
-                      }}
-                    >
-                      <VisibilityIcon sx={{ fontSize: 16, mr: 1, color: themeColors.accent }} />
-                      <Typography sx={{ fontSize: 11 }}>Show all panels</Typography>
-                    </MenuItem>
-                    <MenuItem
-                      dense
-                      disabled={selectedVisibleCount <= 1 || selectedVisibleCount >= visibleImageCount}
-                      onClick={() => setPanelsHidden(selectedVisiblePanels, true)}
-                      title={selectedVisibleCount >= visibleImageCount ? "At least one panel must remain visible" : undefined}
-                    >
-                      <VisibilityOffIcon sx={{ fontSize: 16, mr: 1, color: themeColors.accent }} />
-                      <Typography sx={{ fontSize: 11 }}>Hide selected ({selectedVisibleCount})</Typography>
-                    </MenuItem>
-                    <MenuItem
-                      dense
-                      disabled={selectedVisibleCount <= 1}
-                      onClick={() => setSelectedPanels([selectedIdx])}
-                    >
-                      <VisibilityIcon sx={{ fontSize: 16, mr: 1, color: themeColors.textMuted }} />
-                      <Typography sx={{ fontSize: 11 }}>Clear selection</Typography>
-                    </MenuItem>
-                    <MenuItem
-                      dense
-                      disabled={(panelOrder || []).length === 0}
-                      onClick={resetPanelOrder}
-                    >
-                      <DragIndicatorIcon sx={{ fontSize: 16, mr: 1, color: themeColors.accent }} />
-                      <Typography sx={{ fontSize: 11 }}>Reset order</Typography>
-                    </MenuItem>
-                  </Menu>
+                    allCurrentPanelsVisible={allCurrentPanelsVisible}
+                    visiblePanelCount={visibleImageCount}
+                    panelMenuTotal={panelMenuTotal}
+                    orderedPanels={orderedImageIndices}
+                    hiddenPanelSet={hiddenPanelSet}
+                    selectedVisiblePanels={selectedVisiblePanels}
+                    showResetOrder
+                    panelOrderLength={(panelOrder || []).length}
+                    panelTitleContent={panelTitleContent}
+                    onTogglePanelHidden={setPanelHidden}
+                    onShowAllPanels={() => {
+                      if (isPaged) {
+                        setHiddenPageSlots([]);
+                        setHiddenPageSlotsTrait([]);
+                      }
+                      setHiddenPanels([]);
+                    }}
+                    onHideSelectedPanels={() => setPanelsHidden(selectedVisiblePanels, true)}
+                    onClearSelection={() => setSelectedPanels([selectedIdx])}
+                    onResetOrder={resetPanelOrder}
+                    themeColors={themeColors}
+                    compactButtonSx={compactButton}
+                    menuProps={{ sx: themedTopMenuProps.sx, slotProps: themedTopMenuProps.slotProps }}
+                  />
                 </>
               )}
               {/* Overflow "More" menu: ROI, Denoise, Filter, Diff and display toggles. The badge keeps
@@ -8953,78 +8512,24 @@ function Show2D() {
                     slotProps={{ input: { "aria-label": "Toggle vertical flip for selected panel" } }}
                   />
                 </MenuItem>
-                <MenuItem
-                  dense
-                  onClick={() => {
-                    if (rotationActive) clearRotations();
-                    else setShowRotationSettings(!showRotationSettings);
-                  }}
-                  sx={{ fontSize: 12, gap: 1, color: (rotationActive || showRotationSettings) ? themeColors.accent : themeColors.text }}
-                >
-                  <Typography sx={{ flex: 1, fontSize: 12, color: "inherit" }} title="Display-only orientation review. Turn on to choose angle and scope.">Rotate</Typography>
-                  <Switch
-                    checked={rotationActive || showRotationSettings}
-                    onClick={(event) => event.stopPropagation()}
-                    onChange={(event) => {
-                      if (event.target.checked) setShowRotationSettings(true);
-                      else clearRotations();
-                    }}
-                    size="small"
-                    sx={switchStyles.small}
-                    slotProps={{ input: { "aria-label": "Toggle rotation settings" } }}
-                  />
-                </MenuItem>
-                {(rotationActive || showRotationSettings) && (
-                  <Box
-                    onClick={(event) => event.stopPropagation()}
-                    sx={{
-                      px: 1.5,
-                      pb: 1,
-                      minWidth: 250,
-                      display: "grid",
-                      gridTemplateColumns: "auto 1fr",
-                      gap: 0.75,
-                      alignItems: "center",
-                    }}
-                  >
-                    <Typography sx={{ fontSize: 12, color: themeColors.textMuted }}>Angle</Typography>
-                    <Select
-                      value={String(((rotationScope || "all") === "panel" ? rotationForPanel(selectedIdx) : rotationForPanel(0)) * 90)}
-                      onChange={(event) => setRotationForScope(Number(event.target.value) / 90)}
-                      size="small"
-                      sx={{ ...themedSelect, minWidth: 92 }}
-                      MenuProps={themedMenuProps}
-                      inputProps={{ "aria-label": "Display rotation" }}
-                      title="Display-only rotation; raw data coordinates stay unchanged"
-                    >
-                      <MenuItem value="0">0°</MenuItem>
-                      <MenuItem value="90">90°</MenuItem>
-                      <MenuItem value="180">180°</MenuItem>
-                      <MenuItem value="270">270°</MenuItem>
-                    </Select>
-                    {isGallery && (
-                      <>
-                        <Typography sx={{ fontSize: 12, color: themeColors.textMuted }}>Scope</Typography>
-                        <Select
-                          value={rotationScope || "all"}
-                          onChange={(event) => setRotationScope(String(event.target.value))}
-                          size="small"
-                          sx={{ ...themedSelect, minWidth: 92 }}
-                          MenuProps={themedMenuProps}
-                          inputProps={{ "aria-label": "Rotation scope" }}
-                        >
-                          <MenuItem value="all">All</MenuItem>
-                          <MenuItem value="panel">Panel</MenuItem>
-                        </Select>
-                      </>
-                    )}
-                    <Typography sx={{ gridColumn: "1 / -1", fontSize: 10, color: themeColors.textMuted }}>
-                      {isGallery && (rotationScope || "all") === "panel"
-                        ? `Selected panel: ${panelLabel(selectedIdx)}`
-                        : "Applies to every visible panel"}
-                    </Typography>
-                  </Box>
-                )}
+                {rotationMenuItems({
+                  rotationActive,
+                  showRotationSettings,
+                  onToggleRotationSettings: setShowRotationSettings,
+                  onClearRotations: clearRotations,
+                  angleDeg: ((rotationScope || "all") === "panel" ? rotationForPanel(selectedIdx) : rotationForPanel(0)) * 90,
+                  onChangeAngleTurns: setRotationForScope,
+                  showScope: isGallery,
+                  scope: rotationScope || "all",
+                  scopeOptions: [{ value: "all", label: "All" }, { value: "panel", label: "Panel" }],
+                  onChangeScope: setRotationScope,
+                  scopeHint: isGallery && (rotationScope || "all") === "panel"
+                    ? `Selected panel: ${panelLabel(selectedIdx)}`
+                    : "Applies to every visible panel",
+                  themeColors,
+                  selectSx: themedSelect,
+                  menuProps: themedMenuProps,
+                })}
                 {isGallery && (
                   <MenuItem
                     dense
@@ -9879,88 +9384,27 @@ function Show2D() {
                     <Box sx={{ flex: 1 }} />
                     <Button size="small" sx={{ ...compactButton, fontSize: 9, minWidth: 24, color: "#ef5350" }} disabled={!roiList?.length} onClick={() => { setRoiList([]); setRoiSelectedIdx(-1); }}>Clear</Button>
                   </Box>
-                  {/* Selected ROI details */}
-                  {selectedRoi && (
-                    <Box sx={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: `${SPACING.SM}px`, borderTop: `1px solid ${themeColors.border}`, pt: `${SPACING.XS}px` }}>
-                      <Typography sx={{ ...typography.label, fontSize: 10, color: selectedRoi.color }}>#{roiSelectedIdx + 1}/{roiList?.length ?? 0}</Typography>
-                      <Select
-                        size="small"
-                        value={selectedRoi.shape || "circle"}
-                        onChange={(e) => updateSelectedRoi({ shape: e.target.value })}
-                        inputProps={{ "aria-label": "Selected ROI shape" }} MenuProps={themedMenuProps} sx={{ ...themedSelect, minWidth: 85, fontSize: 10 }}
-                      >
-                        {(["square", "rectangle", "circle", "annular"] as const).map((shape) => (<MenuItem key={shape} value={shape}>{shape.charAt(0).toUpperCase() + shape.slice(1)}</MenuItem>))}
-                      </Select>
-                      {selectedRoi.shape === "rectangle" && (
-                        <>
-                          <Typography sx={{ ...typography.label, fontSize: 10 }}>W</Typography>
-                          <Slider aria-label="ROI width (px)" value={selectedRoi.width} min={5} max={width} onChange={(_, value) => updateSelectedRoi({ width: value as number })} size="small" sx={{ ...sliderStyles.small, width: 40 }} />
-                          <Typography sx={{ ...typography.label, fontSize: 10 }}>H</Typography>
-                          <Slider aria-label="ROI height (px)" value={selectedRoi.height} min={5} max={height} onChange={(_, value) => updateSelectedRoi({ height: value as number })} size="small" sx={{ ...sliderStyles.small, width: 40 }} />
-                        </>
-                      )}
-                      {selectedRoi.shape === "annular" && (
-                        <>
-                          <Typography sx={{ ...typography.label, fontSize: 10 }}>Inner</Typography>
-                          <Slider aria-label="ROI inner radius (px)" value={selectedRoi.radius_inner} min={1} max={selectedRoi.radius - 1} onChange={(_, value) => updateSelectedRoi({ radius_inner: value as number })} size="small" sx={{ ...sliderStyles.small, width: 40 }} />
-                          <Typography sx={{ ...typography.label, fontSize: 10 }}>Outer</Typography>
-                          <Slider aria-label="ROI outer radius (px)" value={selectedRoi.radius} min={selectedRoi.radius_inner + 1} max={Math.max(width, height)} onChange={(_, value) => updateSelectedRoi({ radius: value as number })} size="small" sx={{ ...sliderStyles.small, width: 40 }} />
-                        </>
-                      )}
-                      {selectedRoi.shape !== "rectangle" && selectedRoi.shape !== "annular" && (
-                        <>
-                          <Typography sx={{ ...typography.label, fontSize: 10 }}>Size</Typography>
-                          <Slider aria-label="ROI radius (px)" value={selectedRoi.radius} min={5} max={Math.max(width, height)} onChange={(_, value) => updateSelectedRoi({ radius: value as number })} size="small" sx={{ ...sliderStyles.small, width: 50 }} />
-                        </>
-                      )}
-                      <Box sx={{ display: "flex", gap: "2px" }}>
-                        {SERIES_COLORS.map(swatch => (
-                          <Box key={swatch} onClick={() => updateSelectedRoi({ color: swatch })} sx={{ width: 12, height: 12, bgcolor: swatch, cursor: "pointer", border: swatch === selectedRoi.color ? `2px solid ${themeColors.text}` : "1px solid transparent", "&:hover": { opacity: 0.8 } }} />
-                        ))}
-                      </Box>
-                      <Typography sx={{ ...typography.label, fontSize: 10 }}>Border</Typography>
-                      <Slider aria-label="ROI line width (px)" value={selectedRoi.line_width} min={1} max={6} step={1} onChange={(_, value) => updateSelectedRoi({ line_width: value as number })} size="small" sx={{ ...sliderStyles.small, width: 30 }} />
-                      <Box
-                        onClick={() => updateSelectedRoi({ highlight: !selectedRoi.highlight })}
-                        sx={{ cursor: "pointer", fontSize: 10, color: selectedRoi.highlight ? themeColors.accentGreen : themeColors.textMuted, "&:hover": { opacity: 0.8 } }}
-                        title="Focus (dim outside)"
-                      >{selectedRoi.highlight ? "\u25C9 Focus" : "\u25CB Focus"}</Box>
-                      <Button size="small" sx={{ ...compactButton, fontSize: 9, minWidth: 20, color: "#ef5350" }} onClick={() => {
-                        const newList = roiList!.filter((_, j) => j !== roiSelectedIdx);
-                        setRoiList(newList);
-                        setRoiSelectedIdx(newList.length > 0 ? Math.min(roiSelectedIdx, newList.length - 1) : -1);
-                      }}>&times;</Button>
-                    </Box>
-                  )}
-                  {/* ROI list */}
-                  {roiList && roiList.length > 0 && (
-                    <Box sx={{ display: "flex", flexDirection: "column", borderTop: `1px solid ${themeColors.border}`, pt: `${SPACING.XS}px` }}>
-                      {roiList.map((roi, i) => {
-                        const roiColor = roi.color || SERIES_COLORS[i % SERIES_COLORS.length];
-                        const isSelected = i === roiSelectedIdx;
-                        const shapeLabel = roi.shape === "rectangle" ? `${roi.width}×${roi.height}` : roi.shape === "annular" ? `r${roi.radius_inner}-${roi.radius}` : `r${roi.radius}`;
-                        return (
-                          <Box key={i} onClick={() => setRoiSelectedIdx(i)} sx={{ display: "flex", alignItems: "center", gap: "3px", lineHeight: 1.6, cursor: "pointer", "&:hover .roi-delete": { opacity: 1 } }}>
-                            <Box sx={{ width: 8, height: 8, borderRadius: roi.shape === "square" || roi.shape === "rectangle" ? 0 : "50%", bgcolor: roiColor, border: isSelected ? "2px solid #fff" : "1px solid transparent", flexShrink: 0 }} />
-                            <Typography component="span" sx={{ fontSize: 10, fontFamily: WIDGET_UI_FONT, fontVariantNumeric: "tabular-nums", color: isSelected ? themeColors.text : themeColors.textMuted, fontWeight: isSelected ? "bold" : "normal" }}>
-                              <Box component="span" sx={{ color: roiColor }}>{i + 1}</Box>{" "}
-                              {roi.shape} ({roi.row}, {roi.col}) {shapeLabel}
-                            </Typography>
-                            <Box
-                              onClick={(e) => { e.stopPropagation(); const newList = roiList.map((item, j) => ({ ...item, highlight: j === i ? !item.highlight : false })); setRoiList(newList); }}
-                              sx={{ cursor: "pointer", fontSize: 10, color: roi.highlight ? themeColors.accentGreen : themeColors.textMuted, lineHeight: 1, opacity: roi.highlight ? 1 : 0.5, "&:hover": { opacity: 1 } }}
-                              title="Focus (dim outside)"
-                            >{roi.highlight ? "\u25C9" : "\u25CB"}</Box>
-                            <Box
-                              className="roi-delete"
-                              onClick={(e) => { e.stopPropagation(); const newList = roiList.filter((_, j) => j !== i); setRoiList(newList); setRoiSelectedIdx(newList.length > 0 ? Math.min(roiSelectedIdx, newList.length - 1) : -1); }}
-                              sx={{ opacity: 0, cursor: "pointer", fontSize: 10, color: themeColors.textMuted, ml: 0.5, lineHeight: 1, "&:hover": { color: "#f44336" } }}
-                            >&times;</Box>
-                          </Box>
-                        );
-                      })}
-                    </Box>
-                  )}
+                  <RoiEditorList
+                    roiList={roiList || []}
+                    roiSelectedIdx={roiSelectedIdx}
+                    selectedRoi={selectedRoi}
+                    width={width}
+                    height={height}
+                    palette={SERIES_COLORS}
+                    themeColors={themeColors}
+                    compactButtonSx={compactButton}
+                    selectSx={themedSelect}
+                    menuProps={themedMenuProps}
+                    showInlineFocus
+                    onSelectRoi={setRoiSelectedIdx}
+                    onUpdateSelected={updateSelectedRoi}
+                    onDeleteSelected={() => {
+                      const newList = roiList!.filter((_, j) => j !== roiSelectedIdx);
+                      setRoiList(newList);
+                      setRoiSelectedIdx(newList.length > 0 ? Math.min(roiSelectedIdx, newList.length - 1) : -1);
+                    }}
+                    onSetRoiList={setRoiList}
+                  />
                 </Box>
               )}
             </Box>

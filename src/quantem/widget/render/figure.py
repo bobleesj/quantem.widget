@@ -7,9 +7,13 @@ label. Keep the thresholds in step with js/figure.ts; the unit table is
 ``quantem.widget.units``.
 """
 
+import base64
+import io
 import math
+import pathlib
 
 from matplotlib import font_manager
+from PIL import Image
 
 from quantem.widget.units import LENGTH_LADDER, unit_entry
 
@@ -71,3 +75,55 @@ def static_overlay_font() -> list[str]:
         preferred = ("Helvetica Neue", "Segoe UI", "Arial", "Liberation Sans")
         OVERLAY_FONT = [name for name in preferred if name in installed] + ["DejaVu Sans"]
     return OVERLAY_FONT
+
+
+def figure_to_png_b64(fig, **savefig_kwargs) -> str:
+    """Render a standalone Matplotlib ``Figure`` to a base64-encoded PNG string."""
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format="png", **savefig_kwargs)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def pil_to_png_b64(image: Image.Image, **save_kwargs) -> str:
+    """Encode a PIL ``Image`` to a base64-encoded PNG string."""
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", **save_kwargs)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def normalize_save_format(
+    path: str | pathlib.Path,
+    format: str | None = None,
+    *,
+    allowed: tuple[str, ...] = ("png", "pdf", "tiff"),
+) -> tuple[pathlib.Path, str]:
+    """Resolve and validate ``save_image`` output path and canonical format name."""
+    out = pathlib.Path(path)
+    fmt = (format or out.suffix.lstrip(".") or "png").lower()
+    if fmt == "tif" and "tiff" in allowed:
+        fmt = "tiff"
+    if fmt not in allowed:
+        choices = ", ".join(f"'{item}'" for item in allowed)
+        raise ValueError(f"Unsupported format: {fmt!r}. Use {choices}.")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    return out, fmt
+
+
+def save_rgb_image(rgb, path: str | pathlib.Path, *, format: str | None = None, dpi: int = 150) -> pathlib.Path:
+    """Save an RGB/RGBA uint8 array directly as PNG, PDF, or TIFF."""
+    out, fmt = normalize_save_format(path, format)
+    image = Image.fromarray(rgb)
+    if fmt == "pdf" and image.mode != "RGB":
+        image = image.convert("RGB")
+    image.save(str(out), dpi=(dpi, dpi))
+    return out
+
+
+def parse_hex_rgb(color: str, fallback: tuple[float, float, float] = (0.31, 0.76, 0.97)) -> tuple[float, float, float]:
+    """Parse ``#rgb`` or ``#rrggbb`` into normalized ``(r, g, b)`` floats."""
+    text = str(color or "").lstrip("#")
+    if len(text) == 3:
+        text = "".join(digit * 2 for digit in text)
+    if len(text) != 6:
+        return fallback
+    return (int(text[0:2], 16) / 255.0, int(text[2:4], 16) / 255.0, int(text[4:6], 16) / 255.0)

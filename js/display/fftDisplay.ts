@@ -10,7 +10,13 @@
 
 import { type GPUColormapEngine } from "./colormapEngine";
 import { guardGPUMemory, onGPULost } from "./device";
-import { DISPLAY_NORMALIZE_WGSL, FULLSCREEN_VERTEX_WGSL } from "./displayShaders";
+import {
+  countedMinMaxFinishShader,
+  countedMinMaxPartialsShader,
+  DISPLAY_NORMALIZE_WGSL,
+  stridedHistBinShader,
+  zoomedRangeRenderShader,
+} from "./displayShaders";
 import { nextPow2, requireWebGPUFFT, type WebGPUFFT } from "./fft";
 import { computePipeline, renderPipeline } from "./pipelines";
 
@@ -234,128 +240,41 @@ fn is_masked_dc(idx: u32, pw: u32, ph: u32, dc_radius_sq: u32) -> bool {
 }
 `;
 
-const FFT_MINMAX_REDUCE_WGSL = /* wgsl */ `
-  s_min[lid.x] = lo;
-  s_max[lid.x] = hi;
-  s_cnt[lid.x] = cnt;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid.x < s) {
-      let c_other = s_cnt[lid.x + s];
-      if (c_other > 0u) {
-        if (s_cnt[lid.x] == 0u) {
-          s_min[lid.x] = s_min[lid.x + s];
-          s_max[lid.x] = s_max[lid.x + s];
-        } else {
-          s_min[lid.x] = min(s_min[lid.x], s_min[lid.x + s]);
-          s_max[lid.x] = max(s_max[lid.x], s_max[lid.x + s]);
-        }
-        s_cnt[lid.x] = s_cnt[lid.x] + c_other;
-      }
-    }
-    workgroupBarrier();
-  }
-`;
-
-const FFT_MINMAX_PARTIALS_WGSL = FFT_RANGE_COMMON_WGSL + /* wgsl */ `
-@group(0) @binding(0) var<uniform> p: RangeParams;
-@group(0) @binding(1) var<storage, read> mag_data: array<f32>;
-@group(0) @binding(2) var<storage, read_write> partials: array<vec4<f32>>;
-
-var<workgroup> s_min: array<f32, 256>;
-var<workgroup> s_max: array<f32, 256>;
-var<workgroup> s_cnt: array<u32, 256>;
-
-@compute @workgroup_size(256)
-fn main(
-  @builtin(global_invocation_id) gid: vec3u,
-  @builtin(local_invocation_id) lid: vec3u,
-  @builtin(workgroup_id) wid: vec3u,
-) {
-  var lo = 3.4e38;
-  var hi = -3.4e38;
-  var cnt = 0u;
-  let mask_dc = select(0u, p.dc_radius_sq, p.auto_clip == 1u);
-  let stride = max(p.groups, 1u) * 256u;
-  let steps = min(p.count / stride + 1u, 1024u);
-  for (var step = 0u; step < steps; step = step + 1u) {
-    let i = gid.x + step * stride;
-    if (i >= p.count) { break; }
-    if (is_masked_dc(i, p.pw, p.ph, mask_dc)) { continue; }
+const FFT_MINMAX_PARTIALS_WGSL = countedMinMaxPartialsShader({
+  common: FFT_RANGE_COMMON_WGSL,
+  dataVar: "mag_data",
+  setup: "  let mask_dc = select(0u, p.dc_radius_sq, p.auto_clip == 1u);\n",
+  loopBody: `    if (is_masked_dc(i, p.pw, p.ph, mask_dc)) { continue; }
     let val = fft_sample_val(mag_data[i], p.log_scale);
     if (display_is_finite(val)) {
       if (cnt == 0u) { lo = val; hi = val; } else { lo = min(lo, val); hi = max(hi, val); }
       cnt = cnt + 1u;
-    }
-  }
-${FFT_MINMAX_REDUCE_WGSL}
-  if (lid.x == 0u) {
-    partials[wid.x] = vec4<f32>(s_min[0], s_max[0], bitcast<f32>(s_cnt[0]), 0.0);
-  }
-}
-`;
+    }`,
+});
 
-const FFT_MINMAX_FINISH_WGSL = FFT_RANGE_COMMON_WGSL + /* wgsl */ `
-@group(0) @binding(0) var<uniform> p: RangeParams;
-@group(0) @binding(1) var<storage, read> partials: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> minmax_out: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> range_out: array<vec4<f32>>;
+const FFT_MINMAX_FINISH_WGSL = countedMinMaxFinishShader({
+  common: FFT_RANGE_COMMON_WGSL,
+  fallbackRangeBody: "      range_out[0] = vec4<f32>(final_lo, final_hi, final_lo, final_hi);",
+});
 
-var<workgroup> s_min: array<f32, 256>;
-var<workgroup> s_max: array<f32, 256>;
-var<workgroup> s_cnt: array<u32, 256>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) lid: vec3u) {
-  var lo = 3.4e38;
-  var hi = -3.4e38;
-  var cnt = 0u;
-  if (lid.x < p.groups) {
-    let entry = partials[lid.x];
-    let c = bitcast<u32>(entry.z);
-    if (c > 0u) { lo = entry.x; hi = entry.y; cnt = c; }
-  }
-${FFT_MINMAX_REDUCE_WGSL}
-  if (lid.x == 0u) {
-    let total = s_cnt[0];
-    let final_lo = select(0.0, s_min[0], total > 0u);
-    let final_hi = select(0.0, s_max[0], total > 0u);
-    minmax_out[0] = vec4<f32>(final_lo, final_hi, bitcast<f32>(total), 0.0);
-    if (p.auto_clip == 0u || total == 0u || !(final_hi > final_lo)) {
-      range_out[0] = vec4<f32>(final_lo, final_hi, final_lo, final_hi);
-    }
-  }
-}
-`;
-
-const FFT_COARSE_HIST_WGSL = FFT_RANGE_COMMON_WGSL + /* wgsl */ `
-@group(0) @binding(0) var<uniform> p: RangeParams;
-@group(0) @binding(1) var<storage, read> mag_data: array<f32>;
-@group(0) @binding(2) var<storage, read> minmax_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> bins: array<atomic<u32>>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let m = minmax_in[0];
+const FFT_COARSE_HIST_WGSL = stridedHistBinShader({
+  common: FFT_RANGE_COMMON_WGSL,
+  dataVar: "mag_data",
+  boundsVar: "minmax_in",
+  binsVar: "bins",
+  setup: `  let m = minmax_in[0];
   let total = bitcast<u32>(m.z);
   let span = m.y - m.x;
   if (total == 0u || !(span > 0.0)) { return; }
   let scale = ${HIST_BINS}.0 / span;
-  let mask_dc = select(0u, p.dc_radius_sq, p.auto_clip == 1u);
-  let stride = max(p.groups, 1u) * 256u;
-  let steps = min(p.count / stride + 1u, 1024u);
-  for (var step = 0u; step < steps; step = step + 1u) {
-    let i = gid.x + step * stride;
-    if (i >= p.count) { break; }
-    if (is_masked_dc(i, p.pw, p.ph, mask_dc)) { continue; }
+  let mask_dc = select(0u, p.dc_radius_sq, p.auto_clip == 1u);`,
+  loopBody: `    if (is_masked_dc(i, p.pw, p.ph, mask_dc)) { continue; }
     let val = fft_sample_val(mag_data[i], p.log_scale);
     if (display_is_finite(val)) {
       let bin = min(${HIST_BINS - 1}u, u32(max(0.0, floor((val - m.x) * scale))));
       atomicAdd(&bins[bin], 1u);
-    }
-  }
-}
-`;
+    }`,
+});
 
 const FFT_COARSE_SELECT_WGSL = FFT_RANGE_COMMON_WGSL + /* wgsl */ `
 @group(0) @binding(0) var<uniform> p: RangeParams;
@@ -391,37 +310,27 @@ fn main() {
 }
 `;
 
-const FFT_REFINED_HIST_WGSL = FFT_RANGE_COMMON_WGSL + /* wgsl */ `
-@group(0) @binding(0) var<uniform> p: RangeParams;
-@group(0) @binding(1) var<storage, read> mag_data: array<f32>;
-@group(0) @binding(2) var<storage, read> coarse_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> refined_bins: array<atomic<u32>>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  if (p.auto_clip == 0u) { return; }
+const FFT_REFINED_HIST_WGSL = stridedHistBinShader({
+  common: FFT_RANGE_COMMON_WGSL,
+  dataVar: "mag_data",
+  boundsVar: "coarse_in",
+  binsVar: "refined_bins",
+  setup: `  if (p.auto_clip == 0u) { return; }
   let c = coarse_in[0];
   let coarse_min = c.x;
   let coarse_max = c.y;
   let coarse_bin = bitcast<u32>(c.w);
   let span = coarse_max - coarse_min;
   if (!(span > 0.0)) { return; }
-  let scale = ${HIST_BINS}.0 / span;
-  let stride = max(p.groups, 1u) * 256u;
-  let steps = min(p.count / stride + 1u, 1024u);
-  for (var step = 0u; step < steps; step = step + 1u) {
-    let i = gid.x + step * stride;
-    if (i >= p.count) { break; }
-    if (is_masked_dc(i, p.pw, p.ph, p.dc_radius_sq)) { continue; }
+  let scale = ${HIST_BINS}.0 / span;`,
+  loopBody: `    if (is_masked_dc(i, p.pw, p.ph, p.dc_radius_sq)) { continue; }
     let val = fft_sample_val(mag_data[i], p.log_scale);
     let in_bin = val >= coarse_min && select(val < coarse_max, val <= coarse_max, coarse_bin == ${HIST_BINS - 1}u);
     if (display_is_finite(val) && in_bin) {
       let bin = min(${HIST_BINS - 1}u, u32(max(0.0, floor((val - coarse_min) * scale))));
       atomicAdd(&refined_bins[bin], 1u);
-    }
-  }
-}
-`;
+    }`,
+});
 
 const FFT_QUANTILE_FINISH_WGSL = FFT_RANGE_COMMON_WGSL + /* wgsl */ `
 @group(0) @binding(0) var<uniform> p: RangeParams;
@@ -458,39 +367,28 @@ fn main() {
 }
 `;
 
-const FFT_DISPLAY_HIST_WGSL = FFT_RANGE_COMMON_WGSL + /* wgsl */ `
-@group(0) @binding(0) var<uniform> p: RangeParams;
-@group(0) @binding(1) var<storage, read> mag_data: array<f32>;
-@group(0) @binding(2) var<storage, read> range_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> display_bins: array<atomic<u32>>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let r = range_in[0];
+const FFT_DISPLAY_HIST_WGSL = stridedHistBinShader({
+  common: FFT_RANGE_COMMON_WGSL,
+  dataVar: "mag_data",
+  boundsVar: "range_in",
+  binsVar: "display_bins",
+  setup: `  let r = range_in[0];
   let lo = r.x;
   let hi = r.y;
   let half_span = hi * 0.5 - lo * 0.5;
   if (!(half_span > 0.0)) { return; }
   let scale = ${DISPLAY_HIST_BINS}.0 / (half_span * 2.0);
-  let mask_dc = select(0u, p.dc_radius_sq, p.auto_clip == 1u);
-  let stride = max(p.groups, 1u) * 256u;
-  let steps = min(p.count / stride + 1u, 1024u);
-  for (var step = 0u; step < steps; step = step + 1u) {
-    let i = gid.x + step * stride;
-    if (i >= p.count) { break; }
-    if (is_masked_dc(i, p.pw, p.ph, mask_dc)) { continue; }
+  let mask_dc = select(0u, p.dc_radius_sq, p.auto_clip == 1u);`,
+  loopBody: `    if (is_masked_dc(i, p.pw, p.ph, mask_dc)) { continue; }
     let val = fft_sample_val(mag_data[i], p.log_scale);
     if (display_is_finite(val) && val >= lo && val <= hi) {
       let bin = min(${DISPLAY_HIST_BINS - 1}u, u32(max(0.0, floor((val - lo) * scale))));
       atomicAdd(&display_bins[bin], 1u);
-    }
-  }
-}
-`;
+    }`,
+});
 
-const FFT_RENDER_WGSL = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
-struct RenderParams {
-  fft_w: u32,
+const FFT_RENDER_WGSL = zoomedRangeRenderShader({
+  structFields: `  fft_w: u32,
   fft_h: u32,
   canvas_w: u32,
   canvas_h: u32,
@@ -505,63 +403,19 @@ struct RenderParams {
   vmax_pct: f32,
   _pad1: f32,
   _pad2: f32,
-  _pad3: f32,
-};
-
-@group(0) @binding(0) var<uniform> p: RenderParams;
-@group(0) @binding(1) var<storage, read> mag_data: array<f32>;
-@group(0) @binding(2) var<storage, read> range_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> lut: array<u32>;
-
-${FULLSCREEN_VERTEX_WGSL}
-
+  _pad3: f32,`,
+  dataVar: "mag_data",
+  wField: "fft_w",
+  hField: "fft_h",
+  helpers: `
 fn fft_log1p(x: f32) -> f32 {
   let u = 1.0 + x;
   if (u == 1.0) { return x; }
   return log(u) * (x / (u - 1.0));
 }
-
-@fragment fn fs(in: VSOut) -> @location(0) vec4f {
-  if (p.fft_w == 0u || p.fft_h == 0u || p.canvas_w == 0u || p.canvas_h == 0u) {
-    return unpack_rgb(p.bg_rgb);
-  }
-  let cw = f32(p.canvas_w);
-  let ch = f32(p.canvas_h);
-  let image_x = (in.pos.x - p.pan_x) / max(p.zoom, 1e-6);
-  let image_y = (in.pos.y - p.pan_y) / max(p.zoom, 1e-6);
-  if (image_x < 0.0 || image_y < 0.0 || image_x >= cw || image_y >= ch) {
-    return unpack_rgb(p.bg_rgb);
-  }
-  var raw_val: f32;
-  if (p.smooth_sample == 1u) {
-    let src_fx = clamp(image_x * f32(p.fft_w) / cw - 0.5, 0.0, f32(p.fft_w - 1u));
-    let src_fy = clamp(image_y * f32(p.fft_h) / ch - 0.5, 0.0, f32(p.fft_h - 1u));
-    let x0 = u32(floor(src_fx));
-    let y0 = u32(floor(src_fy));
-    let x1 = min(x0 + 1u, p.fft_w - 1u);
-    let y1 = min(y0 + 1u, p.fft_h - 1u);
-    let tx = src_fx - f32(x0);
-    let ty = src_fy - f32(y0);
-    let row0 = y0 * p.fft_w;
-    let row1 = y1 * p.fft_w;
-    let v0 = mag_data[row0 + x0] + (mag_data[row0 + x1] - mag_data[row0 + x0]) * tx;
-    let v1 = mag_data[row1 + x0] + (mag_data[row1 + x1] - mag_data[row1 + x0]) * tx;
-    raw_val = v0 + (v1 - v0) * ty;
-  } else {
-    let src_x = nearest_texel(image_x, p.fft_w, cw);
-    let src_y = nearest_texel(image_y, p.fft_h, ch);
-    raw_val = mag_data[src_y * p.fft_w + src_x];
-  }
-  let val = select(raw_val, fft_log1p(raw_val), p.log_scale == 1u);
-  let r = range_in[0];
-  let half_span = r.y * 0.5 - r.x * 0.5;
-  let vmin = r.x + half_span * (2.0 * clamp(p.vmin_pct, 0.0, 100.0) / 100.0);
-  let vmax = r.x + half_span * (2.0 * clamp(p.vmax_pct, 0.0, 100.0) / 100.0);
-  let t = display_normalize(val, vmin, vmax);
-  let lut_idx = min(u32(t * 255.0), 255u);
-  return unpack_rgb(lut[lut_idx]);
-}
-`;
+`,
+  transformVal: "  if (p.log_scale == 1u) { val = fft_log1p(val); }",
+});
 
 export class GPUFftDisplayEngine {
   private readonly engine: GPUColormapEngine;

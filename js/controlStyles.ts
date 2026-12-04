@@ -65,7 +65,49 @@ export function themedMenuProps(
 
 export const controlPanel = {
   select: { minWidth: 90, fontFamily: WIDGET_UI_FONT, fontSize: 11, "& .MuiSelect-select": { py: 0.5 } },
+  selectNoClip: {
+    minWidth: 96,
+    flexShrink: 0,
+    fontFamily: WIDGET_UI_FONT,
+    fontSize: 11,
+    "& .MuiSelect-select": { py: 0.5, textOverflow: "clip", overflow: "visible" },
+  },
 };
+
+/** Standard widget typography tokens. */
+export const typography = {
+  label: { fontFamily: WIDGET_UI_FONT, fontSize: 11 },
+  labelSmall: { fontFamily: WIDGET_UI_FONT, fontSize: 10 },
+  value: { fontFamily: WIDGET_UI_FONT, fontSize: 10, fontVariantNumeric: "tabular-nums" as const },
+  title: { fontFamily: WIDGET_UI_FONT, fontWeight: "bold" as const },
+};
+
+/** Standard root container and image box styles. */
+export const container = {
+  root: { p: 2, bgcolor: "transparent", color: "inherit", fontFamily: WIDGET_UI_FONT, overflow: "visible" },
+  imageBox: { bgcolor: "#000", border: "1px solid #444", overflow: "hidden", position: "relative" as const },
+};
+
+/** Compact segmented toggle button used for view/plane switches (Top/Side/Tilt). */
+export const planeToggleButtonSx = {
+  minWidth: 30,
+  height: 18,
+  px: 0.7,
+  py: 0.1,
+  fontFamily: WIDGET_UI_FONT,
+  fontSize: 10,
+  lineHeight: 1,
+  color: "primary.main",
+  borderColor: "divider",
+  textTransform: "none",
+  letterSpacing: 0,
+  "&.Mui-selected": {
+    color: "primary.contrastText",
+    bgcolor: "primary.main",
+    "&:hover": { bgcolor: "primary.dark" },
+  },
+  "&:hover": { bgcolor: "action.hover" },
+} as const;
 
 /** The drag handle drawn on a panel in reorder mode. */
 export const reorderBadgeSx = {

@@ -1,12 +1,8 @@
 """Show1D view state: the JSON-safe dict behind ``save`` / ``state=``."""
 
-import pathlib
-
-from quantem.widget.utils.state_io import read_state
-
 
 class Show1DState:
-    """Mixin: state dict round trip; the saved-notebook trim is ``SavedStateMixin``."""
+    """Mixin: state dict keys; round-trip and saved-notebook trim live in ``SavedStateMixin``."""
 
     # Bulk buffers dropped from the saved-notebook snapshot when save_state is
     # False. y_bytes / x_bytes stay: they are the trace itself (normally KBs)
@@ -36,8 +32,3 @@ class Show1DState:
         "hidden_snapshot_image_labels",
         "profile_line", "profile_width",
     )
-
-    def load_state_dict(self, state: dict | str | pathlib.Path) -> None:
-        """Restore a ``state_dict``, its envelope or a ``save`` file; the trait validators clamp and normalise every value, an unknown key raises."""
-        for key, value in read_state(state, "Show1D", self._STATE_KEYS).items():
-            setattr(self, key, value)

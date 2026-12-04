@@ -1,15 +1,12 @@
 import * as React from "react";
 import { createRender, useModel, useModelState } from "@anywidget/react";
 import { useTheme, WIDGET_UI_FONT } from "../theme";
-import { SPACING } from "../controlStyles";
 import { COLORMAPS } from "../display/luts";
-import { GPUColormapEngine } from "../display/colormaps";
-import { createColormapEngine, createCPUColormapEngine, type DisplayColormapEngine } from "../display/cpuColormap";
-import { onGPULost } from "../display/device";
-import { applyHannWindow2D, fftshift, getDisplayFFT, zeroPadTopLeft, type DisplayFFT } from "../display/fft";
+import { type DisplayColormapEngine } from "../display/cpuColormap";
 import { InfoTooltip } from "../shared/InfoTooltip";
 import { bySize, ComplexCanvas, SizeControl, type ViewSize } from "../shared/viewSize";
 import { useViewLink, ViewLink, ZoomFrame } from "../shared/zoomPan";
+import { floatsOf, ON_IMAGE as SHARED_ON_IMAGE, Panel, PLATE, RUN_PANEL_GAP as GAP, RUN_PANEL_TEXT as TEXT, useDisplayEngine, usePowerSpectrum, useWidth, type Spectrum } from "../shared/runPanels";
 import { scaleBarGeometry } from "../figure";
 import { contrastOf, groupsOf, plain, signed, type Candidate } from "./search";
 
@@ -40,23 +37,14 @@ function middleOf(frame: Frame | undefined, zoom: number): Frame | undefined {
 }
 const ZOOMS = [1, 2, 4];
 
-const TEXT = 11;
-const GAP = SPACING.XS;
 const STAGE_COLORS: { [stage: string]: string } = { geometry: "#8c8c8c", slices: "#6f8fb3", refocus: "#b09a72", refinement: "#9a7fb0" };
 // A thickness for a label: three significant figures (21.0, not 21.04166364182265).
 function sig3(value: number | null | undefined): string {
   return value == null || !Number.isFinite(value) ? "–" : String(Number(value.toPrecision(3)));
 }
 
-const PLATE: React.CSSProperties = { background: "rgba(0,0,0,0.6)", padding: "0 3px", borderRadius: 2, textShadow: "none" };  // a label readable over any image, inside its own tile
-const ON_IMAGE: React.CSSProperties = { position: "absolute", fontSize: TEXT, color: "#fff", textShadow: "0 0 3px #000, 0 0 2px #000", pointerEvents: "none", lineHeight: "13px", whiteSpace: "nowrap" };
+const ON_IMAGE: React.CSSProperties = { ...SHARED_ON_IMAGE, lineHeight: "13px", whiteSpace: "nowrap" };
 const MARKS: { [mark: string]: [string, string] } = { best: ["★", "the pick of its stage: lowest held-out"], tie: ["▲", "within 2 standard errors of the pick"] };
-
-function floatsOf(view: DataView | ArrayBuffer | null | undefined): Float32Array {
-  if (!view || view.byteLength === 0) return new Float32Array(0);
-  if (view instanceof ArrayBuffer) return new Float32Array(view.slice(0));
-  return new Float32Array(view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength));
-}
 
 function clock(seconds: number | null | undefined): string {
   if (seconds == null || !Number.isFinite(seconds)) return "";
@@ -130,21 +118,7 @@ function useStore(): Store {
 
 const Engine = React.createContext<{ engine: DisplayColormapEngine | null; slot: () => number }>({ engine: null, slot: () => 0 });
 
-function useEngine() {
-  const [engine, setEngine] = React.useState<DisplayColormapEngine | null>(null);
-  const slots = React.useRef(0);
-  React.useEffect(() => {
-    let disposed = false, current: DisplayColormapEngine | null = null;
-    createColormapEngine().then((made) => { if (disposed) made.destroy(); else { current = made; setEngine(made); } })
-      .catch((error) => console.error("[ShowSearch] colormap engine failed to start", error));
-    const stop = onGPULost(() => {
-      if (disposed || !(current instanceof GPUColormapEngine)) return;
-      const lost = current; current = createCPUColormapEngine(); setEngine(current); lost.destroy();
-    });
-    return () => { disposed = true; stop(); current?.destroy(); };
-  }, []);
-  return React.useMemo(() => ({ engine, slot: () => slots.current++ }), [engine]);
-}
+const useEngine = () => useDisplayEngine("ShowSearch");
 
 // One image at its native pixels, stretched into width × height (the depth cut) or square; contrast from its own
 // percentiles unless low and high are given.
@@ -176,38 +150,9 @@ function Picture({ data, rows, cols, width, height, cmap = "gray", low, high, tr
   return <canvas ref={ref} style={{ width, height, display: "block", imageRendering: "pixelated" }} />;
 }
 
-// The power spectrum of a projection through the package's display FFT, as ShowReconstruction draws it: mean removed,
-// Hann window, padded to a power of two of at least 256, log10 |F|², centred and cropped to ±2.6 1/Å.
-type Spectrum = { image: Float32Array; size: number; low: number; high: number };
 function useSpectrum(frame: Frame | undefined, pixelA: number): Spectrum | null {
-  const [spectrum, setSpectrum] = React.useState<Spectrum | null>(null);
-  const fft = React.useRef<DisplayFFT | null>(null);
-  const generation = React.useRef(0);
-  React.useEffect(() => {
-    if (!frame || frame.shape.length !== 2) { setSpectrum(null); return; }
-    const mine = ++generation.current;
-    const [rows, cols] = frame.shape;
-    (async () => {
-      const engine = fft.current || (fft.current = await getDisplayFFT());
-      const crop = Float32Array.from(frame.data.subarray(0, rows * cols));
-      let mean = 0; for (const value of crop) mean += value; mean /= crop.length;
-      for (let index = 0; index < crop.length; index++) crop[index] -= mean;
-      applyHannWindow2D(crop, cols, rows);
-      let n = 256; while (n < Math.max(rows, cols)) n <<= 1;
-      const out = await engine.fft2D(zeroPadTopLeft(crop, cols, rows, n, n), new Float32Array(n * n), n, n, false);
-      if (mine !== generation.current) return;
-      fftshift(out.real, n, n); fftshift(out.imag, n, n);
-      const half = Math.max(4, Math.min(n / 2, Math.round(2.6 * n * pixelA)));
-      const size = 2 * half, image = new Float32Array(size * size);
-      for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) {
-        const index = (n / 2 - half + r) * n + (n / 2 - half + c);
-        image[r * size + c] = Math.log10(out.real[index] ** 2 + out.imag[index] ** 2 + 1e-12);
-      }
-      const sorted = Float32Array.from(image).sort();
-      setSpectrum({ image, size, low: sorted[Math.floor(0.5 * sorted.length)], high: sorted[Math.floor(0.9995 * (sorted.length - 1))] });
-    })().catch((error) => console.error("[ShowSearch] spectrum failed", error));
-  }, [frame, pixelA]);
-  return spectrum;
+  const is2D = Boolean(frame && frame.shape.length === 2);
+  return usePowerSpectrum(is2D ? frame!.data : null, is2D ? frame!.shape[0] : 0, is2D ? frame!.shape[1] : 0, pixelA, { tag: "ShowSearch" });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -283,35 +228,6 @@ function Curves({ series, hovered, width, height, colors }: {
         );
       })}
     </svg>
-  );
-}
-
-function useWidth(fallback: number): [React.RefCallback<HTMLDivElement>, number] {
-  const [width, setWidth] = React.useState(fallback);
-  const observer = React.useRef<ResizeObserver | null>(null);
-  // A callback ref: the element can be replaced (a view first draws a "reading the runs" line, then its real root), and
-  // an observer set once on the first element would keep the view at its first width when the window narrows or turns.
-  const ref = React.useCallback((element: HTMLDivElement | null) => {
-    observer.current?.disconnect();
-    observer.current = null;
-    if (!element) return;
-    observer.current = new ResizeObserver(([entry]) => { const next = Math.round(entry.contentRect.width); if (next > 0) setWidth(next); });
-    observer.current.observe(element);
-  }, []);
-  return [ref, width];
-}
-
-function Panel({ title, hint, info, children, colors, theme, style }: {
-  title: string; hint?: React.ReactNode; info?: React.ReactNode; children: React.ReactNode; colors: any; theme: "light" | "dark"; style?: React.CSSProperties;
-}) {
-  return (
-    <div style={{ borderRadius: 4, padding: `${GAP}px 6px 6px`, minWidth: 0, background: colors.bgAlt, display: "flex", flexDirection: "column", ...style }}>
-      <div style={{ fontSize: 12, lineHeight: "17px", marginBottom: 2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-        <b>{title}</b>{hint && <span style={{ color: colors.textMuted, fontSize: TEXT }}> · {hint}</span>}
-        {info && <InfoTooltip text={info} theme={theme} toggleOnClick />}
-      </div>
-      {children}
-    </div>
   );
 }
 

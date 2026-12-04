@@ -1,6 +1,6 @@
 import { sliderRange } from "../display/stats";
 import { asFloat32, type VolumeArray } from "../format";
-import { exportTitleSlug } from "../shared/exportFormat";
+import { makeExportFilename as sharedMakeExportFilename } from "../shared/exportFormat";
 
 // A position in the volume is (row, col) in voxels; x and y are kept for canvas and pointer positions.
 export type ImagePoint = { row: number; col: number };
@@ -278,9 +278,7 @@ export function makeExportFilename(
   numCols: number,
   encoding: "full" | "uint8",
 ): string {
-  const slug = exportTitleSlug(title, "show3dslices");
-  const suffix = encoding === "uint8" ? "quantized" : "exact";
-  return `${slug}_${numSlices}x${numRows}x${numCols}_${suffix}.html`;
+  return sharedMakeExportFilename(title, "show3dslices", [numSlices, numRows, numCols], "html", encoding === "uint8" ? "quantized" : "exact");
 }
 
 export function maybeFlip(data: Float32Array, flip: boolean): Float32Array {

@@ -9,13 +9,16 @@
  */
 import * as React from "react";
 import {
-  compactButton as sharedCompactButton,
+  compactButton,
+  container as sharedContainer,
   controlPanel as sharedControlPanel,
   controlRow as sharedControlRow,
+  planeToggleButtonSx,
   sliderStyles,
   SPACING,
   switchStyles,
   themedMenuProps as createThemedMenuProps,
+  typography,
 } from "../controlStyles";
 import { createRender, useModel, useModelState } from "@anywidget/react";
 import Box from "@mui/material/Box";
@@ -30,10 +33,9 @@ import ToggleButton from "@mui/material/ToggleButton";
 import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
-import PlayArrowIcon from "@mui/icons-material/PlayArrow";
-import PauseIcon from "@mui/icons-material/Pause";
 import FastRewindIcon from "@mui/icons-material/FastRewind";
 import StopIcon from "@mui/icons-material/Stop";
+import { PlayPauseButton } from "../PlayPauseButton";
 import { useTheme, WIDGET_UI_FONT } from "../theme";
 import { VolumeRenderer, CameraState, DEFAULT_CAMERA } from "./webgpu-volume";
 import { drawScaleBarHiDPI, drawFFTScaleBarHiDPI, drawColorbar } from "../figure";
@@ -100,41 +102,11 @@ const controlRow = {
   ...sharedControlRow,
   whiteSpace: "nowrap" as const,
 };
-const compactButton = {
-  ...sharedCompactButton,
-  whiteSpace: "nowrap" as const,
-};
-const planeToggleButtonSx = {
-  minWidth: 30,
-  height: 18,
-  px: 0.7,
-  py: 0.1,
-  fontFamily: WIDGET_UI_FONT,
-  fontSize: 10,
-  lineHeight: 1,
-  color: "primary.main",
-  borderColor: "divider",
-  textTransform: "none",
-  letterSpacing: 0,
-  "&.Mui-selected": {
-    color: "primary.contrastText",
-    bgcolor: "primary.main",
-    "&:hover": { bgcolor: "primary.dark" },
-  },
-  "&:hover": { bgcolor: "action.hover" },
-} as const;
 
 const typographyLabel = {
-  fontFamily: WIDGET_UI_FONT,
-  fontSize: 10,
+  ...typography.labelSmall,
   textTransform: "none" as const,
   letterSpacing: 0,
-};
-const typography = {
-  label: { fontFamily: WIDGET_UI_FONT, fontSize: 11 },
-  labelSmall: { fontFamily: WIDGET_UI_FONT, fontSize: 10 },
-  value: { fontFamily: WIDGET_UI_FONT, fontSize: 10, fontVariantNumeric: "tabular-nums" as const },
-  title: { fontFamily: WIDGET_UI_FONT, fontWeight: "bold" as const },
 };
 
 type CachedHistStats = {
@@ -774,14 +746,14 @@ const controlPanel = {
   ...sharedControlPanel,
   // flexShrink 0 + overflow visible so the view label ("Top"/"Side") is never
   // compressed below its width and truncated to "S..." in a narrow column.
-  select: { ...sharedControlPanel.select, minWidth: 96, flexShrink: 0, "& .MuiSelect-select": { py: 0.5, textOverflow: "clip", overflow: "visible" } },
+  select: sharedControlPanel.selectNoClip,
 };
 
 const container = {
+  ...sharedContainer,
   // overflowX:auto so panels stay reachable via horizontal scroll on narrow
   // viewport instead of being silently clipped past the cell edge.
-  root: { p: 2, bgcolor: "transparent", color: "inherit", fontFamily: WIDGET_UI_FONT, overflowX: "auto", overflowY: "visible" },
-  imageBox: { bgcolor: "#000", border: "1px solid #444", overflow: "hidden", position: "relative" as const },
+  root: { ...sharedContainer.root, overflowX: "auto", overflowY: "visible" },
 };
 
 // The volume-slice shader caps its per-pixel average at this zoom, so the view never zooms out further.
@@ -4993,15 +4965,15 @@ function Show3DSlices() {
             />
           </Box>
           <Box sx={{ display: "inline-flex", alignItems: "center", gap: `${SPACING.XS}px` }}>
-            <IconButton
-              size="small"
-              onClick={() => setPagePlaying((value) => !value)}
+            <PlayPauseButton
+              playing={pagePlaying}
+              onToggle={() => setPagePlaying((value) => !value)}
+              color={themeColors.accent}
+              iconSize={16}
+              label={pagePlaying ? "Pause page playback" : "Play pages"}
               title={pagePlaying ? "Pause page playback" : "Play pages"}
-              aria-label={pagePlaying ? "Pause page playback" : "Play pages"}
-              sx={{ width: 24, height: 24, p: 0, color: themeColors.accent }}
-            >
-              {pagePlaying ? <PauseIcon sx={{ fontSize: 16 }} /> : <PlayArrowIcon sx={{ fontSize: 16 }} />}
-            </IconButton>
+              sx={{ width: 24, height: 24, p: 0 }}
+            />
             <Select
               value={String(pagePlayFps)}
               onChange={(event) => setPagePlayFps(Number(event.target.value) || 2)}
@@ -5696,9 +5668,7 @@ function Show3DSlices() {
           <IconButton size="small" onClick={() => setReverse(!reverse)} sx={{ color: reverse ? themeColors.accent : themeColors.textMuted, p: 0.25 }} aria-label={reverse ? "Playback direction reverse" : "Playback direction forward"} aria-pressed={reverse} title={reverse ? "Direction: reverse" : "Direction: forward"}>
             <FastRewindIcon sx={{ fontSize: 18, transform: reverse ? "none" : "scaleX(-1)" }} />
           </IconButton>
-          <IconButton size="small" onClick={() => setPlaying(!playing)} sx={{ color: themeColors.accent, p: 0.3 }} aria-label={playing ? "Pause playback" : "Play"} title={playing ? "Pause (Space)" : "Play (Space)"}>
-            {playing ? <PauseIcon sx={{ fontSize: 20 }} /> : <PlayArrowIcon sx={{ fontSize: 20 }} />}
-          </IconButton>
+          <PlayPauseButton playing={playing} onToggle={() => setPlaying(!playing)} color={themeColors.accent} iconSize={20} sx={{ p: 0.3 }} />
           <IconButton size="small" onClick={stopPlaybackAndRewind} sx={{ color: themeColors.textMuted, p: 0.25 }} aria-label="Stop and rewind to loop start" title="Stop">
             <StopIcon sx={{ fontSize: 16 }} />
           </IconButton>

@@ -248,8 +248,6 @@ export function createLiveRows() {
   };
 }
 
-export type LiveRows = ReturnType<typeof createLiveRows>;
-
 /** A same-size Live frame keeps the preceding Live pixels while its own rows are in flight. */
 export function liveImageAvailable(image: LiveRowImage | null, preview: LiveInfo): boolean {
   if (!image) return false;

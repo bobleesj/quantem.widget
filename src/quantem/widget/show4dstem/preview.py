@@ -6,13 +6,11 @@ the virtual-image pages of a report export. Both map pixels to colors exactly
 like the frontend (same scale mode, same percentile window, same colormap).
 """
 
-import base64
-import io
-
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from quantem.widget.colormap import colorize
+from quantem.widget.colormap import colorize_window
+from quantem.widget.render.figure import pil_to_png_b64
 from quantem.widget.render.gif import _draw_scalebar as _gif_draw_scalebar
 
 
@@ -34,16 +32,13 @@ def display_range(values: np.ndarray, vmin_pct: float, vmax_pct: float) -> tuple
 
 def colormap_rgb(values: np.ndarray, cmap_name: str, vmin: float, vmax: float) -> np.ndarray:
     """uint8 RGB image of ``values`` through a matplotlib colormap between ``vmin`` and ``vmax``."""
-    values = np.asarray(values, dtype=np.float32)
-    normalized = np.zeros_like(values) if vmax <= vmin else np.clip((values - vmin) / (vmax - vmin), 0.0, 1.0)
-    return colorize(normalized, cmap_name)
+    return colorize_window(np.asarray(values, dtype=np.float32), vmin, vmax, cmap_name, empty_zero=True)
 
 
 def png_data_uri(rgb: np.ndarray) -> str:
     """Inline PNG data URI for a report page."""
-    buffer = io.BytesIO()
-    Image.fromarray(np.asarray(rgb, dtype=np.uint8), mode="RGB").save(buffer, format="PNG", optimize=True)
-    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+    image = Image.fromarray(np.asarray(rgb, dtype=np.uint8), mode="RGB")
+    return "data:image/png;base64," + pil_to_png_b64(image, optimize=True)
 
 
 def diffraction_rgb(widget) -> np.ndarray:
@@ -94,9 +89,7 @@ def static_png_b64(widget, *, max_px: int = 384, dpi: int = 160) -> str | None:
         ImageDraw.Draw(composite).text((2, 2), title, fill=(0, 0, 0), font=ImageFont.load_default())
     composite.paste(virtual, (0, title_h))
     composite.paste(diffraction, (panel_px, title_h))
-    buffer = io.BytesIO()
-    composite.save(buffer, format="PNG", dpi=(dpi, dpi))
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
+    return pil_to_png_b64(composite, dpi=(dpi, dpi))
 
 
 def _panel(widget, panel_key: str, panel_px: int) -> Image.Image:

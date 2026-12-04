@@ -6,6 +6,7 @@
 // the small buffer into the thumbnail canvas. Nothing is read back to the CPU,
 // and the viewer's slots, ranges and data are left as they are.
 import type { GPUColormapEngine } from "./colormapEngine";
+import { FULLSCREEN_VERTEX_WGSL } from "./displayShaders";
 import { computePipeline, renderPipeline } from "./pipelines";
 
 // Samples per block side: a 2048 px panel shown 100 px wide averages a 20x20 block from 8x8 samples.
@@ -117,33 +118,21 @@ struct Params {
 @group(0) @binding(2) var<storage, read> ranges: array<f32>;
 @group(0) @binding(3) var<storage, read> lut: array<u32>;
 
-struct VSOut { @builtin(position) pos: vec4f };
-@vertex fn vs(@builtin(vertex_index) vi: u32) -> VSOut {
-  var out: VSOut;
-  let x = f32(i32(vi & 1u)) * 4.0 - 1.0;
-  let y = f32(i32(vi >> 1u)) * 4.0 - 1.0;
-  out.pos = vec4f(x, y, 0.0, 1.0);
-  return out;
-}
-
-fn rgb(packed: u32) -> vec4f {
-  return vec4f(f32(packed & 0xFFu) / 255.0, f32((packed >> 8u) & 0xFFu) / 255.0, f32((packed >> 16u) & 0xFFu) / 255.0, 1.0);
-}
-
+${FULLSCREEN_VERTEX_WGSL}
 @fragment fn fs(in: VSOut) -> @location(0) vec4f {
   let x = u32(in.pos.x);
   let y = min(u32(in.pos.y), params.thumb_height - 1u);
   let cell = params.thumb_width + params.gap;
   let panel = x / cell;
   let px = x % cell;
-  if (panel >= params.panels || px >= params.thumb_width) { return rgb(params.bg_rgb); }
+  if (panel >= params.panels || px >= params.thumb_width) { return unpack_rgb(params.bg_rgb); }
   let v = small[(panel * params.thumb_height + y) * params.thumb_width + px];
-  if (v < -3.0e38) { return rgb(params.bg_rgb); }
+  if (v < -3.0e38) { return unpack_rgb(params.bg_rgb); }
   let lo = ranges[panel * 2u];
   let hi = ranges[panel * 2u + 1u];
   var t = 0.5;
   if (hi > lo) { t = clamp((v - lo) / (hi - lo), 0.0, 1.0); }
-  return rgb(lut[min(u32(t * 255.0), 255u)]);
+  return unpack_rgb(lut[min(u32(t * 255.0), 255u)]);
 }
 `;
 
@@ -166,15 +155,6 @@ export type ThumbnailLayout = {
   lutName: string;
   lut: Uint8Array;
 };
-
-/** The canvas size, in device pixels, that `layout` draws into. */
-export function thumbnailCanvasSize(layout: ThumbnailLayout): { width: number; height: number } {
-  const panels = Math.max(1, Math.round(layout.panels));
-  return {
-    width: panels * Math.max(1, Math.round(layout.thumbWidth)) + (panels - 1) * Math.max(0, Math.round(layout.gap)),
-    height: Math.max(1, Math.round(layout.thumbHeight)),
-  };
-}
 
 /** Draws frame thumbnails from the engine's resident float32 slots into small WebGPU canvases. */
 export class ThumbnailRenderer {

@@ -1,4 +1,4 @@
-"""Tests for the ``quantem`` CLI: Show2D/Show3D pages, Show4DSTEM routing and the GitHub notebook copy.
+"""Tests for the ``quantem`` CLI: Show2D/Show3D pages and Show4DSTEM routing.
 
 4D-STEM rendering needs a GPU + real master files, so it is exercised manually
 (see docs); here we cover the routing logic, which runs on CPU.
@@ -18,367 +18,11 @@ def _png(path, shape=(32, 32)):
     Image.fromarray((np.random.rand(*shape) * 255).astype("uint8")).save(path)
 
 
-def test_embed_jpeg_adds_image_to_widget_only_output(tmp_path):
-    png = tmp_path / "shot.png"
-    _png(png, (24, 24))
-    cell = {
-        "cell_type": "code",
-        "outputs": [{
-            "output_type": "display_data",
-            "metadata": {},
-            "data": {
-                "application/vnd.jupyter.widget-view+json": {
-                    "model_id": "abc",
-                    "version_major": 2,
-                    "version_minor": 1,
-                }
-            },
-        }],
-    }
-
-    assert cli._embed_jpeg(cell, png.read_bytes(), quality=80)
-    output = cell["outputs"][0]
-    data = output["data"]
-    assert "image/jpeg" in data
-    assert "application/vnd.jupyter.widget-view+json" in data
-    assert output["metadata"]["quantem.widget"]["github_full_ui"] is True
-    assert output["metadata"]["quantem.widget"]["github_quality"] == 80
-    assert output["metadata"]["quantem.widget"]["github_width"] == 24
-
-
-def test_scientific_pixel_gate_rejects_uniform_canvas(tmp_path):
-    from PIL import Image
-
-    blank = tmp_path / "blank.png"
-    Image.new("RGB", (64, 64), "white").save(blank)
-
-    assert not cli._image_has_scientific_pixels(blank.read_bytes())
-
-
-def test_scientific_pixel_gate_rejects_blank_canvas_with_resize_handle(tmp_path):
-    from PIL import Image
-
-    blank = tmp_path / "blank-with-handle.png"
-    image = Image.new("RGB", (128, 128), "white")
-    for row in range(4):
-        for col in range(4):
-            image.putpixel((64 + col, 120 + row), (66, 153, 225))
-    image.save(blank)
-
-    assert not cli._image_has_scientific_pixels(blank.read_bytes())
-
-
-def test_scientific_pixel_gate_accepts_image_content(tmp_path):
-    from PIL import Image
-
-    content = tmp_path / "content.png"
-    image = Image.new("L", (64, 64))
-    image.putdata([(row * 4 + col * 2) % 256 for row in range(64) for col in range(64)])
-    image.save(content)
-
-    assert cli._image_has_scientific_pixels(content.read_bytes())
-
-
-def test_promote_static_fallback_marks_single_github_preview():
-    cell = {
-        "cell_type": "code",
-        "source": ["viewer"],
-        "outputs": [{
-            "output_type": "display_data",
-            "metadata": {"quantem.widget": {"static_fallback": True}},
-            "data": {"image/jpeg": "fallback"},
-        }],
-    }
-
-    assert cli._promote_static_fallback(cell)
-    metadata = cell["outputs"][0]["metadata"]["quantem.widget"]
-    assert metadata == {"github_static_preview": True}
-    assert cli._cell_has_static_preview_output(cell)
-
-
-def test_promote_static_fallback_does_not_mutate_stream_outputs():
-    stream = {
-        "output_type": "stream",
-        "name": "stdout",
-        "text": "progress",
-    }
-    cell = {
-        "cell_type": "code",
-        "source": ["viewer"],
-        "outputs": [
-            stream,
-            {
-                "output_type": "display_data",
-                "metadata": {"quantem.widget": {"static_fallback": True}},
-                "data": {"image/jpeg": "fallback"},
-            },
-        ],
-    }
-
-    assert cli._promote_static_fallback(cell)
-    assert stream == {
-        "output_type": "stream",
-        "name": "stdout",
-        "text": "progress",
-    }
-
-
-def test_github_widget_cell_detector_uses_runtime_widget_output_for_public_api():
-    cell = {
-        "cell_type": "code",
-        "source": ["drift.show(mode='interactive')"],
-        "outputs": [{
-            "output_type": "display_data",
-            "metadata": {},
-            "data": {
-                "application/vnd.jupyter.widget-view+json": {"model_id": "abc"},
-                "image/jpeg": "fallback",
-            },
-        }],
-    }
-    notebook = {"cells": [cell]}
-
-    assert cli._github_widget_cells(notebook) == [cell]
-    assert cli._github_capture_cells(notebook) == [cell]
-
-
-def test_github_capture_reuses_only_marked_full_ui_output():
-    cell = {
-        "cell_type": "code",
-        "source": ["drift.show(mode='interactive')"],
-        "outputs": [{
-            "output_type": "display_data",
-            "metadata": {"quantem.widget": {"github_full_ui": True}},
-            "data": {"image/jpeg": "full-ui"},
-        }],
-    }
-    notebook = {"cells": [cell]}
-
-    assert cli._github_widget_cells(notebook) == [cell]
-    assert cli._github_capture_cells(notebook) == []
-
-
-def test_widget_model_closure_includes_layout_dependency():
-    state = {
-        "root": {"state": {"layout": "IPY_MODEL_layout"}},
-        "layout": {"state": {}},
-        "unrelated": {"state": {}},
-    }
-
-    assert cli._widget_model_closure(state, ["root"]) == {"root", "layout"}
-
-
-def test_widget_capture_notebook_keeps_only_required_models():
-    view = {"model_id": "root", "version_major": 2, "version_minor": 0}
-    cell = {
-        "cell_type": "code",
-        "execution_count": 1,
-        "metadata": {},
-        "source": ["drift.show()"],
-        "outputs": [{
-            "output_type": "display_data",
-            "metadata": {},
-            "data": {cli._WIDGET_VIEW_MIME: view, "image/jpeg": "fallback"},
-        }],
-    }
-    notebook = {
-        "cells": [cell],
-        "metadata": {"widgets": {cli._WIDGET_STATE_MIME: {
-            "version_major": 2,
-            "version_minor": 0,
-            "state": {
-                "root": {"state": {"layout": "IPY_MODEL_layout"}},
-                "layout": {"state": {}},
-                "unrelated": {"state": {}},
-            },
-        }}},
-        "nbformat": 4,
-        "nbformat_minor": 5,
-    }
-
-    capture = cli._widget_capture_notebook(notebook, cell)
-    payload = capture["metadata"]["widgets"][cli._WIDGET_STATE_MIME]
-    assert set(payload["state"]) == {"root", "layout"}
-    assert capture["cells"][0]["source"] == []
-    assert capture["cells"][0]["outputs"][0]["data"] == {
-        cli._WIDGET_VIEW_MIME: view
-    }
-
-
-def test_prune_widget_fallbacks_keeps_only_full_ui_visual():
-    cell = {
-        "cell_type": "code",
-        "source": ["drift.show()"],
-        "outputs": [
-            {
-                "output_type": "display_data",
-                "metadata": {"quantem.widget": {"github_full_ui": True}},
-                "data": {"image/jpeg": "ui", "text/html": "redundant"},
-            },
-            {
-                "output_type": "display_data",
-                "metadata": {"quantem.widget": {"static_fallback": True}},
-                "data": {"image/jpeg": "fallback", "text/html": "fallback"},
-            },
-        ],
-    }
-
-    assert cli._prune_widget_fallbacks({"cells": [cell]}) == 1
-    assert len(cell["outputs"]) == 1
-    assert cell["outputs"][0]["data"] == {"image/jpeg": "ui"}
-
-
-def test_github_validation_rejects_duplicate_fallback():
-    cell = {
-        "cell_type": "code",
-        "source": ["drift.show()"],
-        "outputs": [
-            {
-                "output_type": "display_data",
-                "metadata": {"quantem.widget": {"github_full_ui": True}},
-                "data": {"image/jpeg": "ui"},
-            },
-            {
-                "output_type": "display_data",
-                "metadata": {"quantem.widget": {"static_fallback": True}},
-                "data": {"image/jpeg": "fallback"},
-            },
-        ],
-    }
-
-    with pytest.raises(ValueError, match="fallbacks=1"):
-        cli._validate_github_widget_outputs([cell])
-
-    assert cli._prune_widget_fallbacks({"cells": [cell]}) == 1
-    cli._validate_github_widget_outputs([cell])
-
-
-def test_github_prepare_reuses_existing_full_ui_output(tmp_path, monkeypatch):
-    notebook = tmp_path / "show2d_github.ipynb"
-    notebook.write_text(
-        """{
- "cells": [
-  {
-   "cell_type": "code",
-   "execution_count": 1,
-   "metadata": {},
-   "outputs": [
-    {
-     "output_type": "display_data",
-     "metadata": {
-      "quantem.widget": {
-       "github_full_ui": true,
-       "github_quality": 90,
-       "github_width": 1200
-      }
-     },
-     "data": {
-      "text/plain": "<quantem.widget.show2d.Show2D>",
-      "image/jpeg": "/9j/4AAQSkZJRgABAQAAAQABAAD/2w=="
-     }
-    }
-   ],
-   "source": [
-    "from quantem.widget import Show2D\\n",
-    "Show2D(data)"
-   ]
-  }
- ],
- "metadata": {
-  "widgets": {
-   "application/vnd.jupyter.widget-state+json": {}
-  }
- },
- "nbformat": 4,
- "nbformat_minor": 5
-}
-""",
-        encoding="utf-8",
-    )
-
-    def fail_capture(*args, **kwargs):
-        raise AssertionError("existing full-UI output should not trigger capture")
-
-    monkeypatch.setattr(cli, "_capture_full_ui", fail_capture)
-    args = type("Args", (), {
-        "path": str(notebook),
-        "no_execute": True,
-        "quality": 90,
-        "max_width": 1200,
-        "timeout": 600,
-    })()
-
-    assert cli._prepare_github(args) == 0
-    text = notebook.read_text(encoding="utf-8")
-    assert "image/jpeg" in text
-    assert text.count("github_full_ui") == 1
-    assert "application/vnd.jupyter.widget-state+json" not in text
-
-
-def test_github_prepare_prefers_static_scientific_preview(tmp_path, monkeypatch):
-    notebook = tmp_path / "show2d_github.ipynb"
-    notebook.write_text(
-        json.dumps({
-            "cells": [{
-                "cell_type": "code",
-                "execution_count": 1,
-                "metadata": {},
-                "source": ["viewer"],
-                "outputs": [
-                    {
-                        "output_type": "display_data",
-                        "metadata": {},
-                        "data": {
-                            "application/vnd.jupyter.widget-view+json": {
-                                "model_id": "root"
-                            }
-                        },
-                    },
-                    {
-                        "output_type": "display_data",
-                        "metadata": {
-                            "quantem.widget": {"static_fallback": True}
-                        },
-                        "data": {"image/jpeg": "scientific-preview"},
-                    },
-                ],
-            }],
-            "metadata": {
-                "widgets": {cli._WIDGET_STATE_MIME: {"state": {}}}
-            },
-            "nbformat": 4,
-            "nbformat_minor": 5,
-        }),
-        encoding="utf-8",
-    )
-
-    def fail_capture(*args, **kwargs):
-        raise AssertionError("native static preview should avoid browser capture")
-
-    monkeypatch.setattr(cli, "_capture_notebook_widget_uis", fail_capture)
-    args = type("Args", (), {
-        "path": str(notebook),
-        "no_execute": True,
-        "quality": 90,
-        "max_width": 1200,
-        "timeout": 600,
-    })()
-
-    assert cli._prepare_github(args) == 0
-    prepared = json.loads(notebook.read_text(encoding="utf-8"))
-    outputs = prepared["cells"][0]["outputs"]
-    assert len(outputs) == 1
-    assert outputs[0]["data"] == {"image/jpeg": "scientific-preview"}
-    assert outputs[0]["metadata"]["quantem.widget"] == {
-        "github_static_preview": True
-    }
-
-
 # ---------------------------------------------------------------------------
 
 
-def test_cli_exposes_the_page_viewer_and_github_commands(capsys):
-    """Top-level help lists show2d, show3d, show4dstem and github; no command is a usage error."""
+def test_cli_exposes_the_page_and_viewer_commands(capsys):
+    """Top-level help lists show2d, show3d and show4dstem; no command is a usage error."""
 
     with pytest.raises(SystemExit) as missing:
         cli.main([])
@@ -389,9 +33,9 @@ def test_cli_exposes_the_page_viewer_and_github_commands(capsys):
     assert shown.value.code == 0
     output = capsys.readouterr().out
 
-    for command in ("show2d", "show3d", "show4dstem", "github"):
+    for command in ("show2d", "show3d", "show4dstem"):
         assert command in output
-    for retired in ("showptycho", "showdiffraction", "html"):
+    for retired in ("showptycho", "showdiffraction", "html", "github"):
         assert f" {retired} " not in output
 
 
@@ -415,16 +59,16 @@ def test_user_errors_print_one_line_and_bugs_keep_their_traceback(tmp_path, monk
             raise error
         return command
 
-    monkeypatch.setattr(cli, "_prepare_github", raises(ImportError("widget github needs Playwright: pip install playwright")))
-    assert cli.main(["github", str(tmp_path / "x.ipynb")]) == 1
-    assert capsys.readouterr().err == "widget: widget github needs Playwright: pip install playwright\n"
-    monkeypatch.setattr(cli, "_prepare_github", raises(MemoryError()))
-    assert cli.main(["github", str(tmp_path / "x.ipynb")]) == 1
+    monkeypatch.setattr(cli, "_show2d", raises(ImportError("optional package missing")))
+    assert cli.main(["show2d", str(tmp_path / "x.png")]) == 1
+    assert capsys.readouterr().err == "widget: optional package missing\n"
+    monkeypatch.setattr(cli, "_show2d", raises(MemoryError()))
+    assert cli.main(["show2d", str(tmp_path / "x.png")]) == 1
     assert capsys.readouterr().err == "widget: MemoryError\n"
     for bug in (TypeError("unsupported operand"), ImportError("cannot import name 'x'", name="quantem.widget.show2d")):
-        monkeypatch.setattr(cli, "_prepare_github", raises(bug))
+        monkeypatch.setattr(cli, "_show2d", raises(bug))
         with pytest.raises(type(bug)):
-            cli.main(["github", str(tmp_path / "x.ipynb")])
+            cli.main(["show2d", str(tmp_path / "x.png")])
 
 
 def test_show4dstem_cli_count_defaults_to_full_detector(tmp_path, monkeypatch):
@@ -732,7 +376,9 @@ def test_show4dstem_html_refuses_a_payload_no_page_can_hold_before_reading(tmp_p
         handle.create_dataset("entry/data/data", data=counts, chunks=(1, 8, 8), **hdf5plugin.Bitshuffle(nelems=0, cname="lz4"))
     with h5py.File(tmp_path / "scan_master.h5", "w") as handle:
         handle.require_group("entry/data")["data_000001"] = h5py.ExternalLink("scan_data_000001.h5", "entry/data/data")
-    monkeypatch.setattr(cli, "_HTML_PAYLOAD_LIMIT", 16 * 8 * 8 - 1)
+    from quantem.widget.show4dstem import export as show4dstem_export
+
+    monkeypatch.setattr(show4dstem_export, "HTML_PAYLOAD_LIMIT", 16 * 8 * 8 - 1)
     monkeypatch.setattr(cli, "_master_to_binned_numpy", lambda *args, **kwargs: pytest.fail("read before refusing"))
     command = ["show4dstem", str(tmp_path / "scan_master.h5"), "--html", "--no-open", "--save-dir", str(tmp_path / "out")]
 

@@ -243,10 +243,7 @@ export function drawScaleBarHiDPI(
   pixelSize: number,
   unit: string,
   imageWidth: number,
-  options: {
-    position?: "bottom-right" | "bottom-left";
-    showZoomIndicator?: boolean;
-  } = {},
+  options: ScaleBarOptions = {},
 ) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;

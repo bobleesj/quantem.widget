@@ -103,8 +103,6 @@ def _download(name, *, repo, out, verbose, revision, cache_dir, force_download) 
     from huggingface_hub import list_repo_files, snapshot_download
 
     repo_id = repo or os.environ.get("QUANTEM_DATA_REPO") or DEFAULT_REPO
-    if repo_id == DEFAULT_REPO and name == "gold_haadf_session":
-        name = "widget/gold_session"
     shared = _shared_download(
         name, repo=repo_id, out=out, verbose=verbose, revision=revision,
         cache_dir=cache_dir, force_download=force_download,

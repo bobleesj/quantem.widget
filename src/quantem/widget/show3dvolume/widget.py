@@ -448,7 +448,7 @@ class Show3DVolume(_VolumeWidgetBase):
                     size_preset = name
                     break
         else:
-            resolved_width_px = resolve_panel_width(size, int(panel_width_px))  # type: ignore[arg-type]
+            resolved_width_px = resolve_panel_width(size, int(panel_width_px) if panel_width_px else None)  # type: ignore[arg-type]
             size_preset = str(size)
 
         volume, title, panel_titles, n_pages, panels_per_page, page_labels, voxel_size_A = self._ingest_volume(

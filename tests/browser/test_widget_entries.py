@@ -31,7 +31,6 @@ WIDGETS = {
     "showreconstruction": lambda: qw.ShowReconstruction(),
     "showsearch": lambda: qw.ShowSearch(),
     "diffractionsim": lambda: qw.DiffractionSim(),
-    "scancontrol": lambda: qw.ScanControl(),
 }
 
 

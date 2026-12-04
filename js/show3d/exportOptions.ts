@@ -1,5 +1,5 @@
 /** Show3D export options: file names and types, GIF presets, output scale and the frame list of an animation. */
-import { exportTitleSlug } from "../shared/exportFormat";
+import { makeExportFilename as sharedMakeExportFilename } from "../shared/exportFormat";
 
 /** What an export menu entry writes: a page in one of ``export_html``'s encodings, or a GIF. */
 export type ExportKind = "full" | "uint8" | "gif";
@@ -13,11 +13,9 @@ export function makeExportFilename(
   quality = "medium",
   imageBin = 1,
 ): string {
-  const slug = exportTitleSlug(title, "show3d");
-  if (kind === "gif") return `${slug}_${nSlices}x${height}x${width}_${quality}.gif`;
+  if (kind === "gif") return sharedMakeExportFilename(title, "show3d", [nSlices, height, width], "gif", quality);
   const binSuffix = kind === "uint8" && imageBin > 1 ? `_image_bin${imageBin}` : "";
-  const suffix = kind === "uint8" ? `quantized${binSuffix}` : "exact";
-  return `${slug}_${nSlices}x${height}x${width}_${suffix}.html`;
+  return sharedMakeExportFilename(title, "show3d", [nSlices, height, width], "html", kind === "uint8" ? `quantized${binSuffix}` : "exact");
 }
 
 export function exportPickerType(kind: ExportKind): { description: string; accept: Record<string, string[]> } {

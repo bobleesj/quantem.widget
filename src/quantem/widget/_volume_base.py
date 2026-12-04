@@ -1,6 +1,5 @@
 """Shared volume ingestion, traits, validators, paging, state, and HTML export for Show3DSlices & Show3DVolume."""
 
-import copy
 import gc
 import math
 import pathlib
@@ -13,12 +12,11 @@ import traitlets
 
 from quantem.widget.adapters import core as core_adapter
 from quantem.widget.colormap import validate_cmap
-from quantem.widget.export import HtmlExportMixin, export_slug
+from quantem.widget.export import HtmlExportMixin
 from quantem.widget.pages import resolve_page_labels
-from quantem.widget.state import StateFileMixin
+from quantem.widget.state import DisplayTraitsMixin, StateFileMixin
 from quantem.widget.units import axis_step, image_axes, per_axis, stated
 from quantem.widget.utils.array import to_numpy
-from quantem.widget.utils.state_io import read_state
 from quantem.widget.utils.ui import validate_display_limits
 
 # Sample types the browser and the GPU hold as they are, every value exact; any other type becomes float32.
@@ -107,8 +105,10 @@ def validate_finite_clamped(name: str, value, low: float, high: float) -> float:
     return max(low, min(high, num))
 
 
-class _VolumeWidgetBase(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
+class _VolumeWidgetBase(DisplayTraitsMixin, StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     """Shared base for 3D volume viewers (``Show3DSlices`` and ``Show3DVolume``)."""
+
+    _STATE_WIDGET_MARKER = True
 
     volume_shape = traitlets.List(traitlets.Int(), default_value=[1, 1, 1]).tag(sync=True)
     panel_count = traitlets.CInt(1).tag(sync=True)
@@ -122,12 +122,9 @@ class _VolumeWidgetBase(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     volume_bytes = traitlets.Any(b"").tag(sync=True)
     volume_dtype = traitlets.Unicode("float32").tag(sync=True)
     offline = traitlets.Bool(False).tag(sync=True)
-    _export_light = traitlets.Bool(False).tag(sync=True)
     _offline_min = traitlets.Float(0.0).tag(sync=True)
     _offline_max = traitlets.Float(1.0).tag(sync=True)
 
-    title = traitlets.Unicode("").tag(sync=True)
-    show_title = traitlets.Bool(True).tag(sync=True)
     cmap = traitlets.Unicode("plasma").tag(sync=True)
     log_scale = traitlets.Bool(False).tag(sync=True)
     flip = traitlets.Bool(False).tag(sync=True)
@@ -137,13 +134,10 @@ class _VolumeWidgetBase(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
     image_vmin_pct = traitlets.Float(0.0).tag(sync=True)
     image_vmax_pct = traitlets.Float(100.0).tag(sync=True)
     voxel_size_A = traitlets.List(traitlets.Float(), default_value=[0.0, 0.0, 0.0]).tag(sync=True)
-    show_scale_bar = traitlets.Bool(True).tag(sync=True)
     slice_stretch = traitlets.Float(10.0).tag(sync=True)
     view = traitlets.Unicode("tilted").tag(sync=True)
     panel_width_px = traitlets.Int(0).tag(sync=True)
     view_state = traitlets.Dict(default_value={}).tag(sync=True)
-    show_controls = traitlets.Bool(True).tag(sync=True)
-    controls_collapsed = traitlets.Bool(False).tag(sync=True)
     orthographic = traitlets.Bool(False).tag(sync=True)
     show_colorbar = traitlets.Bool(False).tag(sync=True)
     volume_opacity = traitlets.Float(0.6).tag(sync=True)
@@ -247,33 +241,15 @@ class _VolumeWidgetBase(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         self.observe(self._on_active_panel_change, names=["active_panel"])
         self.observe(self._on_export_request_change, names=["export_request"])
 
-    def state_dict(self) -> dict:
-        """JSON-serializable snapshot of every user-tunable trait (no voxels)."""
-        state = {"_widget": type(self).__name__}
-        for key in self._STATE_KEYS:
-            value = getattr(self, key)
-            state[key] = copy.deepcopy(value) if isinstance(value, (dict, list)) else value
-        return state
-
     def load_state_dict(self, state: dict | str | pathlib.Path) -> None:
         """Apply a ``state_dict`` snapshot, envelope, or ``save`` file onto this widget."""
-        name = type(self).__name__
-        parsed = dict(read_state(state, name, ("_widget", *self._STATE_KEYS)))
-        marker = parsed.pop("_widget", None)
-        if marker is not None and marker != name:
-            raise ValueError(f"load_state_dict: state was saved from {marker!r}, not {name}.")
+        parsed = self._read_state_dict(state)
         if "page_labels" in parsed and len(parsed["page_labels"]) != int(self.n_pages):
             parsed.pop("page_labels")
         for key in ("panel_titles", "panel_shifts_px_per_slice"):
             if key in parsed and len(parsed[key]) not in (0, int(self.panel_count)):
                 parsed.pop(key)
-        if "vmin" in parsed or "vmax" in parsed:
-            new_vmin = parsed.pop("vmin", self.vmin)
-            new_vmax = parsed.pop("vmax", self.vmax)
-            self.vmin = None
-            self.vmax = None
-            self.vmin = None if new_vmin is None else float(new_vmin)
-            self.vmax = None if new_vmax is None else float(new_vmax)
+        self._apply_vmin_vmax(parsed)
         for key, value in parsed.items():
             setattr(self, key, value)
 
@@ -315,9 +291,8 @@ class _VolumeWidgetBase(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
         return self._write_export_and_report(path, title=title, **self._html_export_choice(encoding, None))
 
     def _default_html_export_path(self, quantized: bool) -> pathlib.Path:
-        slug = export_slug(self.title, type(self).__name__.lower())
         mode = "quantized" if quantized else "exact"
-        return pathlib.Path.cwd() / f"{slug}_{'x'.join(map(str, self.volume_shape))}_{mode}.html"
+        return self._default_export_path(f"_{'x'.join(map(str, self.volume_shape))}_{mode}.html")
 
     def _export_clone_data(self) -> np.ndarray:
         if int(self.n_pages) > 1:
@@ -338,9 +313,7 @@ class _VolumeWidgetBase(StateFileMixin, HtmlExportMixin, anywidget.AnyWidget):
             **self._clone_kwargs(quantized=quantized),
         )
         clone.load_state_dict(self.state_dict())
-        clone.export_enabled = False
-        clone._export_light = True
-        return clone
+        return self._finalize_export_clone(clone, save_state=False)
 
     def _release_export_clone(self, clone) -> None:
         clone.free()

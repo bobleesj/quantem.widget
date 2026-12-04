@@ -1,6 +1,5 @@
 """The versioned JSON envelope around a widget's ``state_dict``: ``save`` writes it, ``load_state_dict`` reads it."""
 
-import importlib.metadata
 import json
 import pathlib
 
@@ -51,34 +50,6 @@ def read_state(state: dict | str | pathlib.Path, widget_name: str, keys) -> dict
         raise ValueError(f"{source} has keys {widget_name} does not save: {unknown}. Nothing was applied; "
                          f"remove them, or read the keys of {widget_name}.state_dict().")
     return state
-
-
-def resolve_widget_version() -> str:
-    """Installed quantem.widget version; a source checkout without metadata is ``0.0.0+local`` (ShowPDF's state)."""
-    try:
-        return importlib.metadata.version("quantem.widget")
-    except importlib.metadata.PackageNotFoundError:
-        return "0.0.0+local"
-
-
-def unwrap_state_payload(payload: dict | str | pathlib.Path, *, require_envelope: bool = False, expected_widget: str | None = None) -> dict:
-    """The state dict inside a ``save`` file or envelope, or a bare state dict as given."""
-    if isinstance(payload, (str, pathlib.Path)):
-        payload = json.loads(pathlib.Path(payload).read_text())
-        require_envelope = True
-    if not isinstance(payload, dict):
-        raise ValueError("State payload must be a dict.")
-    if "state" in payload:
-        state = payload["state"]
-        if not isinstance(state, dict):
-            raise ValueError("State envelope field 'state' must be a dict.")
-        written_by = payload.get("widget_name")
-        if expected_widget is not None and written_by is not None and written_by != expected_widget:
-            raise ValueError(f"State envelope is for {written_by!r}, cannot load into {expected_widget!r}")
-        return state
-    if require_envelope:
-        raise ValueError("State JSON file must be a versioned envelope with top-level 'state'.")
-    return payload
 
 
 def _numpy_safe(value):

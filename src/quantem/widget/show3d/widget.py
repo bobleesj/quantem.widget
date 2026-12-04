@@ -19,7 +19,7 @@ import torch
 import traitlets
 
 from quantem.widget.adapters import core as core_adapter
-from quantem.widget.colormap import VALID_CMAPS, Colormap, cmap_to_name
+from quantem.widget.colormap import VALID_CMAPS, Colormap, cmap_to_name, validate_cmap
 from quantem.widget.export import HtmlExportMixin
 from quantem.widget.fallback import StaticFallbackMixin
 from quantem.widget.pages import PagesMixin
@@ -31,18 +31,16 @@ from quantem.widget.show2d.options import (
     _validate_panel_overlays_trait,
     _normalize_panel_overlays,
 )
-from quantem.widget.show2d.widget import _BROWSER_DENOISE_MODES, _nonnegative_int
+from quantem.widget.show2d.widget import _nonnegative_int
 from quantem.widget.show3d.export import Show3DExport
 from quantem.widget.show3d.fallback import Show3DFallback
 from quantem.widget.show3d.playback import Show3DPlayback
 from quantem.widget.show3d.streaming import Show3DStream
 from quantem.widget.utils.array import bin2d, to_numpy
 from quantem.widget.utils.display_filter import format_display_filter_banner
-from quantem.widget.utils.state_io import read_state
-from quantem.widget.state import SavedStateMixin, announce_browser_limit
+from quantem.widget.state import GalleryTraitsMixin, SavedStateMixin, announce_browser_limit
 from quantem.widget.units import image_axes, per_axis, unit_entry
 from quantem.widget.utils.ui import (
-    PANEL_WIDTHS,
     DisplayMode,
     ViewerSize,
     resolve_panel_width,
@@ -169,6 +167,7 @@ class Show3D(
     Show3DFallback,
     Show3DExport,
     Show3DPlayback,
+    GalleryTraitsMixin,
     SavedStateMixin,
     HtmlExportMixin,
     PagesMixin,
@@ -257,7 +256,7 @@ class Show3D(
         ratio and source resolution are preserved; controls keep the shared font.
     panel_width_px : int or None, optional
         Display width per panel in CSS pixels. The medium default is 450 px;
-        this changes display size only. A positive panel_width_px overrides size; 0 uses size.
+        this changes display size only. A positive panel_width_px overrides size; None uses size.
     columns : int, optional
         Image panels across each page; four by default for compatibility.
         Rows are calculated automatically. Set ``viewer.columns`` to change
@@ -293,37 +292,10 @@ class Show3D(
     """
 
     _esm = pathlib.Path(__file__).parent.parent / "static" / "show3d.js"
+    _STATE_WIDGET_MARKER = True
 
     slice_idx = traitlets.CInt(0).tag(sync=True)
     n_slices = traitlets.Int(1).tag(sync=True)
-    folder_waiting = traitlets.Bool(False).tag(sync=True)
-    folder_status = traitlets.Unicode("").tag(sync=True)
-    height = traitlets.Int(1).tag(sync=True)
-    width = traitlets.Int(1).tag(sync=True)
-    # Browser-owned display filters. Python only mirrors the state and
-    # announces an active reduction; the stored stack is never filtered. The
-    # browser compares a mode to its filter names as written, so the traits take only those.
-    denoise = traitlets.Enum(_BROWSER_DENOISE_MODES, default_value="none").tag(sync=True)
-    denoise_sigma = traitlets.Float(4.0).tag(sync=True)
-    denoise_bin = traitlets.Int(1).tag(sync=True)
-    denoise_modes = traitlets.List(traitlets.Enum(_BROWSER_DENOISE_MODES)).tag(sync=True)
-    denoise_sigmas = traitlets.List(traitlets.Float()).tag(sync=True)
-    denoise_bins = traitlets.List(traitlets.Int()).tag(sync=True)
-    denoise_scope = traitlets.Enum(["all", "panel"], default_value="all").tag(sync=True)
-    denoise_banner = traitlets.Unicode("").tag(sync=True)
-    show_denoise = traitlets.Bool(False).tag(sync=True)
-    denoise_enabled = traitlets.Bool(True).tag(sync=True)
-    frequency_filter = traitlets.Enum(["none", "lowpass", "highpass", "bandpass"], default_value="none").tag(sync=True)
-    frequency_filter_enabled = traitlets.Bool(False).tag(sync=True)
-    frequency_filter_cutoff = traitlets.Float(0.15).tag(sync=True)
-    frequency_filter_center = traitlets.Float(0.30).tag(sync=True)
-    frequency_filter_width = traitlets.Float(0.12).tag(sync=True)
-    frequency_filter_modes = traitlets.List(traitlets.Unicode()).tag(sync=True)
-    frequency_filter_cutoffs = traitlets.List(traitlets.Float()).tag(sync=True)
-    frequency_filter_centers = traitlets.List(traitlets.Float()).tag(sync=True)
-    frequency_filter_widths = traitlets.List(traitlets.Float()).tag(sync=True)
-    frequency_filter_scope = traitlets.Enum(["all", "panel"], default_value="all").tag(sync=True)
-    show_frequency_filter = traitlets.Bool(False).tag(sync=True)
     subpixel_align_enabled = traitlets.Bool(False).tag(sync=True)
     subpixel_align_reference = traitlets.Int(0).tag(sync=True)
     # Find drift (thumbnail strip): the frames picked for it, and its result, which the browser writes:
@@ -337,9 +309,6 @@ class Show3D(
     # Bumped on every stack replacement so the frontend re-fires its render
     # effects even when a Bytes trait compares identical.
     frame_seq = traitlets.Int(0).tag(sync=True)
-    _export_light = traitlets.Bool(False).tag(sync=True)
-    _static_fallback_image = traitlets.Unicode("").tag(sync=True)
-    _static_fallback_mime = traitlets.Unicode("image/jpeg").tag(sync=True)
     # Transport: the browser slices every frame from this one embedded display
     # stack, exact float32 (live widget, full export) or uint8 (quantized export).
     _offline_stack = traitlets.Bytes(b"").tag(sync=True)
@@ -348,48 +317,25 @@ class Show3D(
     _stack_dtype = traitlets.Unicode("float32").tag(sync=True)
     _offline_min = traitlets.Float(0.0).tag(sync=True)
     _offline_max = traitlets.Float(1.0).tag(sync=True)
-    _offline_mins = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
-    _offline_maxs = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
-    display_bin = traitlets.Int(1).tag(sync=True)
     source_height = traitlets.Int(0).tag(sync=True)
     source_panel_width = traitlets.Int(0).tag(sync=True)
-    labels = traitlets.List(traitlets.Unicode()).tag(sync=True)
-    title = traitlets.Unicode("").tag(sync=True)
-    show_title = traitlets.Bool(True).tag(sync=True)
     cmap = traitlets.Unicode("plasma").tag(sync=True)
-    panel_cmaps = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
     dim_label = traitlets.Unicode("Frame").tag(sync=True)
     dim_sampling = traitlets.Float(1.0).tag(sync=True)
     dim_unit = traitlets.Unicode("").tag(sync=True)
 
     n_panels = traitlets.Int(1).tag(sync=True)
     panel_titles = traitlets.List(traitlets.Unicode()).tag(sync=True)
-    panel_title_spans = traitlets.List(default_value=[]).tag(sync=True)
     # image columns of one panel in the concatenated display stack (0: one panel spans the frame)
     num_panel_cols = traitlets.Int(0).tag(sync=True)
     shared_panel_source = traitlets.Bool(False).tag(sync=True)
-    # One starred frame per panel; -1 = unset.
-    starred = traitlets.List(traitlets.Int()).tag(sync=True)
-    hidden_panels = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
-    selected_panels = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
-    panel_order = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
     # Real frame count per panel when stacks of different length were padded
     # to the longest; the frontend marks frames past the real end.
     panel_real_frames = traitlets.List(traitlets.Int()).tag(sync=True)
-    n_pages = traitlets.Int(1).tag(sync=True)
-    page_idx = traitlets.Int(0).tag(sync=True)
-    panels_per_page = traitlets.Int(0).tag(sync=True)
-    page_labels = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
-    page_starred = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
-    hidden_page_slots = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
     link_panels = traitlets.Bool(True).tag(sync=True)
-    link_contrast = traitlets.Bool(True).tag(sync=True)
     view_state = traitlets.Dict(default_value={}).tag(sync=True)
     columns = traitlets.Int(4).tag(sync=True)
     show_resize_handles = traitlets.Bool(True).tag(sync=True)
-    show_zoom_indicator = traitlets.Bool(False).tag(sync=True)
-    show_panel_titles = traitlets.Bool(True).tag(sync=True)
-    panel_gap_px = traitlets.Int(0).tag(sync=True)
 
     playing = traitlets.Bool(False).tag(sync=True)
     reverse = traitlets.Bool(False).tag(sync=True)
@@ -404,22 +350,16 @@ class Show3D(
     bookmarked_frames = traitlets.List(traitlets.Int()).tag(sync=True)
     playback_path = traitlets.List(traitlets.Int()).tag(sync=True)
 
-    show_controls = traitlets.Bool(True).tag(sync=True)
-    controls_collapsed = traitlets.Bool(False).tag(sync=True)
     show_stats = traitlets.Bool(False).tag(sync=True)
     stats_mean = traitlets.Float(0.0).tag(sync=True)
     stats_min = traitlets.Float(0.0).tag(sync=True)
     stats_max = traitlets.Float(0.0).tag(sync=True)
     stats_std = traitlets.Float(0.0).tag(sync=True)
-    log_scale = traitlets.Bool(False).tag(sync=True)
     auto_contrast = traitlets.Bool(True).tag(sync=True)
-    contrast_preset = traitlets.Unicode("custom").tag(sync=True)
     percentile_low = traitlets.Float(0.5).tag(sync=True)
     percentile_high = traitlets.Float(99.5).tag(sync=True)
     image_vmin_pct = traitlets.Float(0.0).tag(sync=True)
     image_vmax_pct = traitlets.Float(100.0).tag(sync=True)
-    vmin = traitlets.Float(None, allow_none=True).tag(sync=True)
-    vmax = traitlets.Float(None, allow_none=True).tag(sync=True)
     vmin_per_panel = traitlets.List(traitlets.Float(None, allow_none=True), default_value=[]).tag(sync=True)
     vmax_per_panel = traitlets.List(traitlets.Float(None, allow_none=True), default_value=[]).tag(sync=True)
     data_min = traitlets.Float(0.0).tag(sync=True)
@@ -429,10 +369,7 @@ class Show3D(
     auto_vmins_per_panel = traitlets.List(traitlets.Float()).tag(sync=True)
     auto_vmaxs_per_panel = traitlets.List(traitlets.Float()).tag(sync=True)
 
-    pixel_size = traitlets.Float(0.0).tag(sync=True)
     pixel_unit = traitlets.Unicode("A").tag(sync=True)
-    show_scale_bar = traitlets.Bool(True).tag(sync=True)
-    smooth = traitlets.Bool(False).tag(sync=True)
     image_rotation = traitlets.Int(0).tag(sync=True)
     rotation_scope = traitlets.Enum(["all", "frame"], default_value="all").tag(sync=True)
     frame_rotations = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
@@ -443,11 +380,7 @@ class Show3D(
     # One entry per frame. A frame is shown negated when exactly one of flip_sign and its entry is set (key f).
     frame_flip_signs = traitlets.List(traitlets.Bool(), default_value=[]).tag(sync=True)
 
-    roi_active = traitlets.Bool(False).tag(sync=True)
-    roi_list = traitlets.List([]).tag(sync=True)
-    roi_selected_idx = traitlets.Int(-1).tag(sync=True)
     roi_plot_data = traitlets.Bytes(b"").tag(sync=True)
-    panel_width_px = traitlets.Int(PANEL_WIDTHS["medium"]).tag(sync=True)  # Medium canvas width in CSS pixels
 
     diff_mode = traitlets.Enum(["off", "previous", "first"], default_value="off").tag(sync=True)
     compare_mode = traitlets.Enum(["off", "blink", "difference", "overlay"], default_value="off").tag(sync=True)
@@ -455,8 +388,6 @@ class Show3D(
     blink_fps = traitlets.Float(2.0).tag(sync=True)
     diff_cmap = traitlets.Unicode("magenta-green").tag(sync=True)
     compare_background = traitlets.Enum(["light", "dark"], default_value="dark").tag(sync=True)
-    panel_annotations = traitlets.List(traitlets.List(traitlets.Dict()), default_value=[]).tag(sync=True)
-    panel_overlays = traitlets.List(traitlets.List(traitlets.Dict()), default_value=[]).tag(sync=True)
 
     # Frame thumbnails in a scrollable strip left of the viewer: hover shows a frame, click goes to it.
     thumbnails = traitlets.Bool(False).tag(sync=True)
@@ -474,15 +405,12 @@ class Show3D(
             raise traitlets.TraitError(f"thumbnail_columns must be 1, 2 or 3, got {value!r}; use thumbnail_columns=2")
         return int(value)
 
-    show_fft = traitlets.Bool(False).tag(sync=True)
     fft_layout = traitlets.Enum(["bottom", "right", "overlay"], default_value="bottom").tag(sync=True)
     fft_overlay_position = traitlets.Enum(
         ["top-left", "top-right", "bottom-left", "bottom-right"], default_value="top-left"
     ).tag(sync=True)
     fft_overlay_size = traitlets.Float(0.35).tag(sync=True)
     fft_overlay_zoom = traitlets.Float(1.0).tag(sync=True)
-    fft_window = traitlets.Bool(True).tag(sync=True)
-    profile_line = traitlets.List(traitlets.Dict()).tag(sync=True)
     profile_width = traitlets.Int(1).tag(sync=True)
     show_kymograph = traitlets.Bool(False).tag(sync=True)
 
@@ -532,14 +460,7 @@ class Show3D(
         return max(0, min(n_slices - 1, int(proposal["value"])))
 
     _validate_vmin_vmax = traitlets.validate("vmin", "vmax")(validate_display_limits)
-
-    @traitlets.validate("cmap")
-    def _validate_cmap(self, proposal: dict) -> str:
-        """Refuse unknown colormap names so the browser's lookup table never misses."""
-        value = str(proposal["value"])
-        if value not in VALID_CMAPS:
-            raise traitlets.TraitError(f"Unknown cmap {value!r}. Valid: {sorted(VALID_CMAPS)}")
-        return value
+    _validate_cmap = traitlets.validate("cmap")(validate_cmap)
 
     @traitlets.validate("panel_cmaps")
     def _validate_panel_cmaps(self, proposal: dict) -> list[str]:
@@ -1314,11 +1235,7 @@ class Show3D(
         "page_starred", "hidden_page_slots", "playback_path", "slice_idx", "roi_active", "roi_list",
         "roi_selected_idx", "profile_line", "profile_width", "diff_mode", "compare_mode", "compare_pair",
         "blink_fps", "diff_cmap", "compare_background", "panel_annotations", "panel_overlays",
-        "denoise", "denoise_modes", "show_denoise", "denoise_enabled", "denoise_sigma", "denoise_sigmas",
-        "denoise_bin", "denoise_bins", "denoise_scope", "frequency_filter", "frequency_filter_modes",
-        "frequency_filter_enabled", "frequency_filter_cutoff", "frequency_filter_cutoffs",
-        "frequency_filter_center", "frequency_filter_centers", "frequency_filter_width",
-        "frequency_filter_widths", "frequency_filter_scope", "show_frequency_filter",
+        *GalleryTraitsMixin._FILTER_STATE_KEYS,
         "subpixel_align_enabled", "subpixel_align_reference", "dim_label", "dim_sampling", "dim_unit", "frame_times_s",
         "labels", "panel_titles", "panel_title_spans",
     )
@@ -1326,29 +1243,9 @@ class Show3D(
     _FRAME_LENGTH_KEYS = ("labels", "frame_rotations", "frame_flip_signs", "frame_times_s")
     _PANEL_LENGTH_KEYS = ("starred", "panel_titles", "panel_title_spans", "panel_cmaps", "vmin_per_panel", "vmax_per_panel", "panel_order")
 
-    def state_dict(self) -> dict:
-        """JSON-serializable snapshot of every user-tunable trait (no pixels)."""
-        state = {"_widget": "Show3D"}
-        for key in self._STATE_KEYS:
-            value = getattr(self, key)
-            state[key] = dict(value) if isinstance(value, dict) else list(value) if isinstance(value, list) else value
-        return state
-
     def load_state_dict(self, state: dict | str | pathlib.Path) -> None:
-        """Apply a ``state_dict`` snapshot, its envelope or a ``save`` file, dropping keys that no longer fit.
-
-        Length-coupled keys whose size disagrees with the current stack or
-        panel count are skipped so a state saved from one trial loads onto
-        another. Cross-validated pairs (percentiles, vmin/vmax, loop range) are
-        applied in an order the validators accept. A file of another
-        ``schema`` or an unknown key raises before anything is applied. The
-        page layout (``n_pages``, ``panels_per_page``) comes from the data and
-        is not part of the state.
-        """
-        state = dict(read_state(state, "Show3D", ("_widget", *self._STATE_KEYS)))
-        marker = state.pop("_widget", None)
-        if marker is not None and marker != "Show3D":
-            raise ValueError(f"load_state_dict: state was saved from {marker!r}, not Show3D.")
+        """Apply a ``state_dict`` snapshot, its envelope or a ``save`` file, dropping keys that no longer fit."""
+        state = self._read_state_dict(state)
         n_slices, n_panels = int(self.n_slices), int(self.n_panels)
         for key in self._FRAME_LENGTH_KEYS:
             if key in state and 0 < len(state[key]) != n_slices:
@@ -1382,13 +1279,7 @@ class Show3D(
             else:
                 self.percentile_high = high
                 self.percentile_low = low
-        if "vmin" in state or "vmax" in state:
-            new_vmin = state.pop("vmin", self.vmin)
-            new_vmax = state.pop("vmax", self.vmax)
-            self.vmin = None
-            self.vmax = None
-            self.vmin = None if new_vmin is None else float(new_vmin)
-            self.vmax = None if new_vmax is None else float(new_vmax)
+        self._apply_vmin_vmax(state)
         if "loop_start" in state or "loop_end" in state:
             start = max(0, min(int(state.pop("loop_start", self.loop_start)), n_slices - 1))
             end = int(state.pop("loop_end", self.loop_end))

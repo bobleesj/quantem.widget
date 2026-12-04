@@ -5,8 +5,6 @@ the linked 2D panels (snapshots, profile image) and rescales their calibration
 so a smaller file stays physically correct.
 """
 
-import base64
-import io
 import math
 import pathlib
 from collections.abc import Mapping, Sequence
@@ -15,7 +13,7 @@ from typing import Self
 import numpy as np
 from matplotlib.figure import Figure
 
-from quantem.widget.export import export_slug
+from quantem.widget.render.figure import figure_to_png_b64, normalize_save_format
 
 class Show1DExport:
     """Mixin over ``HtmlExportMixin``: Show1D's export options, clone, figure and preview."""
@@ -38,7 +36,7 @@ class Show1DExport:
     def _default_html_export_path(self, *, image_bin: int = 1) -> pathlib.Path:
         """``<title>_<traces>x<points>[_image_binN]_single.html`` in the working directory."""
         suffix = f"_image_bin{image_bin}" if image_bin > 1 else ""
-        return pathlib.Path.cwd() / f"{export_slug(self.title, 'show1d')}_{self.n_traces}x{self.n_points}{suffix}_single.html"
+        return self._default_export_path(f"_{self.n_traces}x{self.n_points}{suffix}_single.html")
 
     def _clone_for_html_export(self, *, image_bin: int = 1) -> Self:
         """An export-only copy: same traces and view state, linked images mean-binned by ``image_bin``.
@@ -72,10 +70,7 @@ class Show1DExport:
         clone.snapshot_real_space_center = [value / image_bin for value in self.snapshot_real_space_center]
         clone.snapshot_fft_center = [value / image_bin for value in self.snapshot_fft_center]
         clone.snapshot_profile_line = _scale_line(self.snapshot_profile_line, image_bin)
-        clone._save_state = True
-        clone._export_light = True
-        clone.export_enabled = False
-        return clone
+        return self._finalize_export_clone(clone)
 
     def _render_matplotlib_figure(
         self, *, figsize: tuple[float, float], dpi: int, traces: np.ndarray,
@@ -118,11 +113,7 @@ class Show1DExport:
 
     def save_image(self, path: str | pathlib.Path, *, format: str | None = None, dpi: int = 150) -> pathlib.Path:
         """Save a publication-style PNG or PDF line figure of the traces."""
-        out = pathlib.Path(path)
-        fmt = (format or out.suffix.lstrip(".") or "png").lower()
-        if fmt not in {"png", "pdf"}:
-            raise ValueError(f"Unsupported format {fmt!r}. Use 'png' or 'pdf'.")
-        out.parent.mkdir(parents=True, exist_ok=True)
+        out, fmt = normalize_save_format(path, format, allowed=("png", "pdf"))
         fig = self._render_matplotlib_figure(
             figsize=(6, 3.5),
             dpi=dpi,
@@ -154,9 +145,7 @@ class Show1DExport:
             show_grid=False,
             tick_labelsize=7,
         )
-        buffer = io.BytesIO()
-        fig.savefig(buffer, format="png")
-        return base64.b64encode(buffer.getvalue()).decode("ascii")
+        return figure_to_png_b64(fig)
 
 
 def _bin_image(image: np.ndarray, factor: int) -> np.ndarray:

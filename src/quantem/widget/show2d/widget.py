@@ -19,7 +19,6 @@ import matplotlib.patheffects
 from matplotlib.figure import Figure
 import numpy as np
 import traitlets
-from PIL import Image
 
 from quantem.widget.adapters import core as core_adapter
 from quantem.widget.colormap import Colormap, cmap_to_name, colorize, contrast_uint8, is_cmap_sequence, signed_log1p
@@ -28,7 +27,7 @@ from quantem.widget.fallback import StaticFallbackMixin
 from quantem.widget.pages import PagesMixin, resolve_page_labels
 from quantem.widget.panels import PanelsMixin
 from quantem.widget.render.figure import format_scale_label, round_to_nice
-from quantem.widget.state import SavedStateMixin, announce_browser_limit
+from quantem.widget.state import GalleryTraitsMixin, SavedStateMixin, announce_browser_limit
 from quantem.widget.units import image_axes, per_axis, unit_entry
 from quantem.widget.io.image import RgbImage
 from quantem.widget.show2d.options import (
@@ -355,6 +354,7 @@ class Show2D(
     Show2DExport,
     Show2DState,
     Show2DStaticPng,
+    GalleryTraitsMixin,
     SavedStateMixin,
     HtmlExportMixin,
     PagesMixin,
@@ -433,7 +433,7 @@ class Show2D(
         ratio and source resolution are preserved; controls keep the shared font.
     panel_width_px : int or None, optional
         Panel canvas width in CSS px. The medium default is 450 px per image;
-        this changes display size only. A positive panel_width_px overrides size; 0 uses size.
+        this changes display size only. A positive panel_width_px overrides size; None uses size.
     smooth : bool, default False
         Bilinear instead of nearest-neighbor magnification.
     zoom : float, default 1.0
@@ -518,45 +518,6 @@ class Show2D(
     _updating_panel_frames = False
 
     n_images = traitlets.Int(1).tag(sync=True)
-    folder_waiting = traitlets.Bool(False).tag(sync=True)
-    folder_status = traitlets.Unicode("").tag(sync=True)
-    n_pages = traitlets.Int(1).tag(sync=True)
-    page_idx = traitlets.Int(0).tag(sync=True)
-    panels_per_page = traitlets.Int(0).tag(sync=True)
-    page_labels = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
-    page_starred = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
-    height = traitlets.Int(1).tag(sync=True)
-    width = traitlets.Int(1).tag(sync=True)
-    display_bin = traitlets.Int(1).tag(sync=True)  # 1 = full-res, 2/4/8 = binned
-    # Browser-side display denoise and frequency filter (js/display/filter.ts,
-    # js/display/frequencyFilter.ts). The browser owns the view transform: it filters
-    # raw frames client-side, mirrors the scalar editor traits to the per-panel
-    # lists by scope, and writes the banner. Python only ships raw pixels and
-    # keeps the traits so saved state and exports carry the knobs. The browser
-    # compares a mode to its filter names as written, so the traits take only those.
-    denoise = traitlets.Enum(_BROWSER_DENOISE_MODES, default_value="none").tag(sync=True)
-    denoise_sigma = traitlets.Float(4.0).tag(sync=True)
-    denoise_bin = traitlets.Int(1).tag(sync=True)
-    denoise_modes = traitlets.List(traitlets.Enum(_BROWSER_DENOISE_MODES), default_value=[]).tag(sync=True)
-    denoise_sigmas = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
-    denoise_bins = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
-    denoise_scope = traitlets.Enum(["all", "panel"], default_value="all").tag(sync=True)
-    denoise_banner = traitlets.Unicode("").tag(sync=True)
-    show_denoise = traitlets.Bool(False).tag(sync=True)
-    denoise_enabled = traitlets.Bool(True).tag(sync=True)
-    frequency_filter = traitlets.Enum(
-        ["none", "lowpass", "highpass", "bandpass"], default_value="none"
-    ).tag(sync=True)
-    frequency_filter_enabled = traitlets.Bool(False).tag(sync=True)
-    frequency_filter_cutoff = traitlets.Float(0.15).tag(sync=True)
-    frequency_filter_center = traitlets.Float(0.30).tag(sync=True)
-    frequency_filter_width = traitlets.Float(0.12).tag(sync=True)
-    frequency_filter_modes = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
-    frequency_filter_cutoffs = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
-    frequency_filter_centers = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
-    frequency_filter_widths = traitlets.List(traitlets.Float(), default_value=[]).tag(sync=True)
-    frequency_filter_scope = traitlets.Enum(["all", "panel"], default_value="all").tag(sync=True)
-    show_frequency_filter = traitlets.Bool(False).tag(sync=True)
     # Flipped True by JS after the first colormap pass has painted to canvas;
     # Python then drops the synced pixel buffers from the saved-notebook state.
     _js_rendered = traitlets.Bool(False).tag(sync=True)
@@ -577,72 +538,42 @@ class Show2D(
     # Offline mode: stack quantized to uint8 per panel against its own (min, max)
     # so every panel keeps the full 256 codes; JS dequantizes on read.
     offline = traitlets.Bool(False).tag(sync=True)
-    # True only on a clone written by export_html: forces the standalone HTML to
-    # render on a light/white background regardless of the viewer's OS theme.
-    _export_light = traitlets.Bool(False).tag(sync=True)
-    _static_fallback_image = traitlets.Unicode("").tag(sync=True)
-    _static_fallback_mime = traitlets.Unicode("image/jpeg").tag(sync=True)
-    _offline_mins = traitlets.List(trait=traitlets.Float(), default_value=[]).tag(sync=True)
-    _offline_maxs = traitlets.List(trait=traitlets.Float(), default_value=[]).tag(sync=True)
     # Maps-style detail streaming (active whenever the preview is binned, i.e.
     # display_bin > 1): JS writes a JSON request describing the visible
     # window per panel; Python replies with cropped + binned float32 tiles.
     _detail_request = traitlets.Unicode("").tag(sync=True)
     _detail_meta = traitlets.Unicode("").tag(sync=True)
     _detail_bytes = traitlets.Bytes(b"").tag(sync=True)
-    labels = traitlets.List(traitlets.Unicode()).tag(sync=True)
-    panel_title_spans = traitlets.List(default_value=[]).tag(sync=True)
     # Per-panel RGB flag. True panels carry display-ready (H, W, 3) pixels that
     # bypass the colormap/contrast pipeline in JS; False panels are grayscale.
     is_rgb = traitlets.List(traitlets.Bool(), default_value=[]).tag(sync=True)
-    starred = traitlets.List(traitlets.Int()).tag(sync=True)
-    hidden_panels = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
-    hidden_page_slots = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
-    panel_order = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
-    show_panel_titles = traitlets.Bool(True).tag(sync=True)
     panel_title_font_size = traitlets.Int(11).tag(sync=True)
     panel_title_style = traitlets.Dict(default_value={}).tag(sync=True)
-    panel_gap_px = traitlets.Int(0).tag(sync=True)
     inter_panel_gap_color = traitlets.Unicode("").tag(sync=True)
     gallery_outer_border_px = traitlets.Int(0).tag(sync=True)
     gallery_outer_border_color = traitlets.Unicode("").tag(sync=True)
     panel_inner_border_px = traitlets.Float(1.0).tag(sync=True)
     panel_inner_border_color = traitlets.Unicode("#d0d0d0").tag(sync=True)
-    title = traitlets.Unicode("").tag(sync=True)
-    show_title = traitlets.Bool(True).tag(sync=True)
     cmap = traitlets.Unicode("inferno").tag(sync=True)
-    panel_cmaps = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
     panel_cmaps_memory = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
     columns = traitlets.Int(3).tag(sync=True)
-    log_scale = traitlets.Bool(False).tag(sync=True)
     # Flip: show -image (a phase with atoms as minima reads with atoms as maxima); stats and export follow
     value_flip = traitlets.Bool(False).tag(sync=True)
     auto_contrast = traitlets.Bool(False).tag(sync=True)
-    contrast_preset = traitlets.Unicode("custom").tag(sync=True)
-    vmin = traitlets.Float(None, allow_none=True).tag(sync=True)
-    vmax = traitlets.Float(None, allow_none=True).tag(sync=True)
     vmins = traitlets.List(trait=traitlets.Float(allow_none=True), allow_none=True, default_value=None).tag(sync=True)
     vmaxs = traitlets.List(trait=traitlets.Float(allow_none=True), allow_none=True, default_value=None).tag(sync=True)
     marker_colors = traitlets.List(traitlets.Unicode(), default_value=[]).tag(sync=True)
     marker_style = traitlets.Enum(["left", "around"], default_value="left").tag(sync=True)
     row_markers = traitlets.Dict(default_value={}).tag(sync=True)
     col_markers = traitlets.Dict(default_value={}).tag(sync=True)
-    selected_panels = traitlets.List(traitlets.Int(), default_value=[]).tag(sync=True)
     inset_plots = traitlets.List(traitlets.Dict(), default_value=[]).tag(sync=True)
     show_inset_plots = traitlets.Bool(True).tag(sync=True)
-    panel_annotations = traitlets.List(traitlets.List(traitlets.Dict()), default_value=[]).tag(sync=True)
-    panel_overlays = traitlets.List(traitlets.List(traitlets.Dict()), default_value=[]).tag(sync=True)
-    pixel_size = traitlets.Float(0.0).tag(sync=True)
     pixel_unit = traitlets.Unicode("px").tag(sync=True)
-    show_scale_bar = traitlets.Bool(True).tag(sync=True)
     scale_bar_position = traitlets.Unicode("bottom-right").tag(sync=True)
     scale_bar_panels = traitlets.List(trait=traitlets.Int(), default_value=[]).tag(sync=True)
     scale_bar_length = traitlets.Float(None, allow_none=True).tag(sync=True)
     scale_bar_label = traitlets.Unicode("").tag(sync=True)
     scale_bar_style = traitlets.Dict(default_value={}).tag(sync=True)
-    show_zoom_indicator = traitlets.Bool(False).tag(sync=True)
-    panel_width_px = traitlets.Int(PANEL_WIDTHS["medium"]).tag(sync=True)  # Medium canvas width in CSS pixels
-    smooth = traitlets.Bool(False).tag(sync=True)
     initial_zoom = traitlets.Float(1.0).tag(sync=True)
     zoom_row = traitlets.Float(None, allow_none=True).tag(sync=True)
     zoom_col = traitlets.Float(None, allow_none=True).tag(sync=True)
@@ -651,24 +582,15 @@ class Show2D(
     view_box = traitlets.List(trait=traitlets.Float(), default_value=[]).tag(sync=True)
     link_zoom = traitlets.Bool(False).tag(sync=True)
     link_pan = traitlets.Bool(False).tag(sync=True)
-    link_contrast = traitlets.Bool(True).tag(sync=True)
     diff_mode = traitlets.Bool(False).tag(sync=True)
     diff_reference = traitlets.Int(0).tag(sync=True)
-    show_controls = traitlets.Bool(True).tag(sync=True)
-    controls_collapsed = traitlets.Bool(False).tag(sync=True)
     show_stats = traitlets.Bool(True).tag(sync=True)
     stats_mean = traitlets.List(traitlets.Float()).tag(sync=True)
     stats_min = traitlets.List(traitlets.Float()).tag(sync=True)
     stats_max = traitlets.List(traitlets.Float()).tag(sync=True)
     stats_std = traitlets.List(traitlets.Float()).tag(sync=True)
-    show_fft = traitlets.Bool(False).tag(sync=True)
-    fft_window = traitlets.Bool(True).tag(sync=True)
     fft_metrics = traitlets.Bool(True).tag(sync=True)
     selected_idx = traitlets.Int(0).tag(sync=True)
-    roi_active = traitlets.Bool(False).tag(sync=True)
-    roi_list = traitlets.List([]).tag(sync=True)
-    roi_selected_idx = traitlets.Int(-1).tag(sync=True)
-    profile_line = traitlets.List(traitlets.Dict()).tag(sync=True)
     image_rotations = traitlets.List(traitlets.Int(), []).tag(sync=True)
     rotation_scope = traitlets.Enum(["all", "panel"], default_value="all").tag(sync=True)
     image_flips_horizontal = traitlets.List(traitlets.Bool(), default_value=[]).tag(sync=True)
@@ -1541,10 +1463,9 @@ class Show2D(
         pathlib.Path
             The written file path.
         """
-        path = pathlib.Path(path)
-        image_format = (format or path.suffix.lstrip(".").lower() or "png").lower()
-        if image_format not in ("png", "pdf", "tiff", "tif"):
-            raise ValueError(f"Unsupported format: {image_format!r}. Use 'png', 'pdf', or 'tiff'.")
+        from quantem.widget.render.figure import normalize_save_format, save_rgb_image
+
+        path, image_format = normalize_save_format(path, format)
 
         panel_index = idx if idx is not None else self.selected_idx
         if panel_index < 0 or panel_index >= self.n_images:
@@ -1557,7 +1478,6 @@ class Show2D(
         frame = -raw_frame if (self.value_flip and panel_rgb is None) else raw_frame
         cmap_name = self._panel_cmap_for_index(panel_index)
         pixel_size = self.pixel_size / self._display_bin
-        path.parent.mkdir(parents=True, exist_ok=True)
         if panel_rgb is not None:
             # RGB panels are display-ready: save the color pixels directly,
             # bypassing colormap and contrast. Colorbar is meaningless for an
@@ -1572,8 +1492,7 @@ class Show2D(
         use_figure = title or colorbar or show_scale_bar
         if not use_figure:
             pixels = display_pixels if panel_rgb is not None else colorize(levels / 255.0, cmap_name)
-            Image.fromarray(pixels, mode="RGB").save(str(path), dpi=(dpi, dpi))
-            return path
+            return save_rgb_image(pixels, path, format=image_format, dpi=dpi)
 
         height, width = frame.shape
         figure_width_in = 6

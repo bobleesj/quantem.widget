@@ -28,9 +28,8 @@ import Button from "@mui/material/Button";
 import Switch from "@mui/material/Switch";
 import Tooltip from "@mui/material/Tooltip";
 import IconButton from "@mui/material/IconButton";
-import PlayArrowIcon from "@mui/icons-material/PlayArrow";
-import PauseIcon from "@mui/icons-material/Pause";
 import StopIcon from "@mui/icons-material/Stop";
+import { PlayPauseButton } from "../PlayPauseButton";
 import PanToolOutlinedIcon from "@mui/icons-material/PanToolOutlined";
 import FastRewindIcon from "@mui/icons-material/FastRewind";
 import FastForwardIcon from "@mui/icons-material/FastForward";
@@ -75,7 +74,7 @@ import { latestRegion } from "./latestRegion";
 import { detectorChannel, detectorViewId } from "./detectorChannel";
 import { connectStreamDisplay, initialStreamPanels, streamPanelChanges } from "./streamDisplay";
 import { comparisonImageView, comparisonPanelKey, interactionContext } from "./streamSelection";
-import { drawScaleBarHiDPI, drawColorbar, roundToNiceValue } from "../figure";
+import { drawScaleBarHiDPI, drawColorbar } from "../figure";
 import { angstromsPerUnit, unitSymbol } from "../units";
 import { findDataRange, sliderRange, computeStats, percentileClip } from "../display/stats";
 import { displayLog } from "../display/displayMath";
@@ -86,7 +85,7 @@ import { useModelCommLive } from "../shared/commLive";
 import { InfoTooltip } from "../shared/InfoTooltip";
 import { RenderPathBadge } from "../shared/RenderPathBadge";
 import { KeyboardShortcuts } from "../shared/KeyboardShortcuts";
-import { ProfileSparkline } from "../shared/ProfileSparkline";
+import { drawProfileHover, drawProfileSparkline, ProfileSparkline, restoreProfileBase, type ProfileLayout } from "../shared/ProfileSparkline";
 import { HTML_EXPORT_OVERHEAD_BYTES, exportTitleSlug, formatEstimatedHtmlBytes, formatEstimatedHtmlSize } from "../shared/exportFormat";
 import { type PendingSave, requestHtmlExport, type SavePickerWindow, useSaveExportPayload } from "../shared/exportSave";
 import { pointToSegmentDistance, touchDistance, touchMidpoint } from "../shared/geometry";
@@ -990,187 +989,6 @@ function dragProfileLine(drag: ProfileLineDrag, pointerRow: number, pointerCol: 
     { row: drag.p0.row + deltaRow, col: drag.p0.col + deltaCol },
     { row: drag.p1.row + deltaRow, col: drag.p1.col + deltaCol },
   ];
-}
-
-type ProfileLayout = {
-  padLeft: number; plotW: number; padTop: number; plotH: number;
-  valueMin: number; valueMax: number; totalDist: number; xUnit: string;
-};
-
-/**
- * Paint a line-profile sparkline (axes, curve, distance ticks, min/max labels)
- * on a HiDPI canvas. Returns the painted image and plot layout that the hover
- * readout restores and maps the pointer through, or null after painting the
- * empty-state hint when there are fewer than two samples. `distance` is the
- * line length with its unit; null labels the axis in samples. The DP and VI
- * profiles share it so both panels read the same.
- */
-function drawProfileSparkline(
-  canvas: HTMLCanvasElement,
-  ctx: CanvasRenderingContext2D,
-  cssW: number,
-  cssH: number,
-  data: Float32Array | null,
-  distance: { total: number; unit: string } | null,
-  emptyHint: string,
-  isDark: boolean,
-  accent: string,
-): { base: ImageData; layout: ProfileLayout } | null {
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = cssW * dpr;
-  canvas.height = cssH * dpr;
-  ctx.scale(dpr, dpr);
-
-  ctx.fillStyle = isDark ? "#1a1a1a" : "#f0f0f0";
-  ctx.fillRect(0, 0, cssW, cssH);
-
-  if (!data || data.length < 2) {
-    ctx.font = "10px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
-    ctx.fillStyle = isDark ? "#555" : "#999";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(emptyHint, cssW / 2, cssH / 2);
-    return null;
-  }
-
-  const padLeft = 40;
-  const padRight = 8;
-  const padTop = 6;
-  const padBottom = 18;
-  const plotW = cssW - padLeft - padRight;
-  const plotH = cssH - padTop - padBottom;
-
-  let valueMin = Infinity, valueMax = -Infinity;
-  for (let i = 0; i < data.length; i++) {
-    if (data[i] < valueMin) valueMin = data[i];
-    if (data[i] > valueMax) valueMax = data[i];
-  }
-  const range = valueMax - valueMin || 1;
-
-  // X-axis: calibrated line length, or sample count when the caller has none
-  const totalDist = distance ? distance.total : data.length - 1;
-  const xUnit = distance ? distance.unit : "px";
-
-  ctx.strokeStyle = isDark ? "#555" : "#bbb";
-  ctx.lineWidth = 0.5;
-  ctx.beginPath();
-  ctx.moveTo(padLeft, padTop);
-  ctx.lineTo(padLeft, padTop + plotH);
-  ctx.lineTo(padLeft + plotW, padTop + plotH);
-  ctx.stroke();
-
-  ctx.strokeStyle = accent;
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  for (let i = 0; i < data.length; i++) {
-    const x = padLeft + (i / (data.length - 1)) * plotW;
-    const y = padTop + plotH - ((data[i] - valueMin) / range) * plotH;
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
-
-  const tickY = padTop + plotH;
-  ctx.strokeStyle = isDark ? "#555" : "#bbb";
-  ctx.lineWidth = 0.5;
-  const idealTicks = Math.max(2, Math.floor(plotW / 70));
-  const tickStep = roundToNiceValue(totalDist / idealTicks);
-  ctx.font = "9px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
-  ctx.fillStyle = isDark ? "#888" : "#666";
-  ctx.textBaseline = "top";
-  const ticks: number[] = [];
-  for (let tick = 0; tick <= totalDist + tickStep * 0.01; tick += tickStep) {
-    if (tick > totalDist * 1.001) break;
-    ticks.push(tick);
-  }
-  for (let i = 0; i < ticks.length; i++) {
-    const tick = ticks[i];
-    const frac = totalDist > 0 ? tick / totalDist : 0;
-    const x = padLeft + frac * plotW;
-    ctx.beginPath(); ctx.moveTo(x, tickY); ctx.lineTo(x, tickY + 3); ctx.stroke();
-    ctx.textAlign = frac < 0.05 ? "left" : frac > 0.95 ? "right" : "center";
-    const label = tick % 1 === 0 ? tick.toFixed(0) : tick.toFixed(1);
-    ctx.fillText(i === ticks.length - 1 ? `${label} ${xUnit}` : label, x, tickY + 4);
-  }
-
-  // Y-axis min/max labels (left margin)
-  ctx.font = "9px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
-  ctx.fillStyle = isDark ? "#888" : "#666";
-  ctx.textAlign = "left";
-  ctx.textBaseline = "top";
-  ctx.fillText(formatNumber(valueMax), 2, padTop);
-  ctx.textBaseline = "bottom";
-  ctx.fillText(formatNumber(valueMin), 2, padTop + plotH);
-
-  return {
-    base: ctx.getImageData(0, 0, canvas.width, canvas.height),
-    layout: { padLeft, plotW, padTop, plotH, valueMin, valueMax, totalDist, xUnit },
-  };
-}
-
-/**
- * Redraw a profile sparkline's base image, then the hover crosshair, the dot on
- * the curve and the value/distance readout at CSS x position `cssX`. Outside the
- * plot area only the base image is restored, which clears a stale readout.
- */
-function drawProfileHover(
-  ctx: CanvasRenderingContext2D,
-  base: ImageData,
-  layout: ProfileLayout,
-  data: Float32Array,
-  cssX: number,
-  isDark: boolean,
-  accent: string,
-) {
-  const { padLeft, plotW, padTop, plotH, valueMin, valueMax, totalDist, xUnit } = layout;
-  const range = valueMax - valueMin || 1;
-
-  ctx.putImageData(base, 0, 0);
-
-  if (cssX < padLeft || cssX > padLeft + plotW) return;
-  const frac = (cssX - padLeft) / plotW;
-
-  const dpr = window.devicePixelRatio || 1;
-  ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  ctx.strokeStyle = isDark ? "rgba(255,255,255,0.3)" : "rgba(0,0,0,0.3)";
-  ctx.lineWidth = 1;
-  ctx.setLineDash([2, 2]);
-  ctx.beginPath();
-  ctx.moveTo(cssX, padTop);
-  ctx.lineTo(cssX, padTop + plotH);
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  const sampleIndex = Math.min(data.length - 1, Math.max(0, Math.round(frac * (data.length - 1))));
-  const value = data[sampleIndex];
-  const y = padTop + plotH - ((value - valueMin) / range) * plotH;
-  ctx.fillStyle = accent;
-  ctx.beginPath();
-  ctx.arc(cssX, y, 3, 0, Math.PI * 2);
-  ctx.fill();
-
-  const hoverDistance = frac * totalDist;
-  const label = `${formatNumber(value)}  @  ${hoverDistance.toFixed(1)} ${xUnit}`;
-  ctx.font = "bold 9px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
-  const textWidth = ctx.measureText(label).width;
-  const labelX = Math.min(cssX + 6, padLeft + plotW - textWidth - 2);
-  const labelY = padTop + 2;
-  ctx.fillStyle = isDark ? "rgba(0,0,0,0.7)" : "rgba(255,255,255,0.8)";
-  ctx.fillRect(labelX - 2, labelY - 1, textWidth + 4, 11);
-  ctx.fillStyle = isDark ? "#fff" : "#000";
-  ctx.textAlign = "left";
-  ctx.textBaseline = "top";
-  ctx.fillText(label, labelX, labelY);
-
-  ctx.restore();
-}
-
-/** Restore a profile sparkline's base image so the hover readout disappears when the pointer leaves. */
-function restoreProfileBase(canvas: HTMLCanvasElement | null, base: ImageData | null) {
-  if (!canvas || !base) return;
-  canvas.getContext("2d")?.putImageData(base, 0, 0);
 }
 
 interface CompareVirtualGridProps {
@@ -7596,7 +7414,7 @@ function Show4DSTEM() {
         : { total: lengthPx, unit: "px" };
     }
     const painted = drawProfileSparkline(canvas, ctx, canvasSize, profileHeight, profileData, distance,
-      "Click two points on the DP to draw a profile", themeInfo.theme === "dark", themeColors.accent);
+      "Click two points on the DP to draw a profile", themeInfo.theme === "dark", themeColors.accent, { yAlign: "left" });
     profileBaseImageRef.current = painted?.base ?? null;
     profileLayoutRef.current = painted?.layout ?? null;
   }, [profileData, profilePoints, kPixelSize, kCalibrated, themeInfo.theme, themeColors.accent, canvasSize, profileHeight]);
@@ -7631,7 +7449,7 @@ function Show4DSTEM() {
       distance = { total: lengthPx * pixelSize, unit: unitSymbol(scanUnit) };
     }
     const painted = drawProfileSparkline(canvas, ctx, viCanvasWidth, viProfileHeight, viProfileData, distance,
-      "Click two points on the VI to draw a profile", themeInfo.theme === "dark", themeColors.accent);
+      "Click two points on the VI to draw a profile", themeInfo.theme === "dark", themeColors.accent, { yAlign: "left" });
     viProfileBaseImageRef.current = painted?.base ?? null;
     viProfileLayoutRef.current = painted?.layout ?? null;
   }, [viProfileData, viProfilePoints, pixelSize, scanUnit, themeInfo.theme, themeColors.accent, viCanvasWidth, viProfileHeight]);
@@ -9837,9 +9655,7 @@ function Show4DSTEM() {
             <IconButton size="small" aria-label="Show4DSTEM play frames backward" onClick={() => { setFrameReverse(true); setFramePlaying(true); }} sx={{ color: frameReverse && framePlaying ? themeColors.accent : themeColors.textMuted, p: 0.25 }}>
               <FastRewindIcon sx={{ fontSize: 18 }} />
             </IconButton>
-            <IconButton size="small" aria-label={framePlaying ? "Show4DSTEM pause frames" : "Show4DSTEM play frames"} onClick={() => setFramePlaying(!framePlaying)} sx={{ color: themeColors.accent, p: 0.25 }}>
-              {framePlaying ? <PauseIcon sx={{ fontSize: 18 }} /> : <PlayArrowIcon sx={{ fontSize: 18 }} />}
-            </IconButton>
+            <PlayPauseButton playing={framePlaying} onToggle={() => setFramePlaying(!framePlaying)} color={themeColors.accent} label={framePlaying ? "Show4DSTEM pause frames" : "Show4DSTEM play frames"} />
             <IconButton size="small" aria-label="Show4DSTEM play frames forward" onClick={() => { setFrameReverse(false); setFramePlaying(true); }} sx={{ color: !frameReverse && framePlaying ? themeColors.accent : themeColors.textMuted, p: 0.25 }}>
               <FastForwardIcon sx={{ fontSize: 18 }} />
             </IconButton>

@@ -140,13 +140,7 @@ class Show2DExport:
         state["image_rotations"] = [0] * self.n_images
         clone.load_state_dict(state)
         clone.offline = quantized
-        clone._export_light = True
-        clone._save_state = True
-        clone.export_enabled = False
-        clone.export_status = ""
-        clone.export_payload = b""
-        clone.export_payload_id = ""
-        clone.export_filename = ""
+        self._finalize_export_clone(clone)
         clone._update_all_frames()
         return clone
 

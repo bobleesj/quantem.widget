@@ -149,6 +149,37 @@ class HtmlExportMixin(traitlets.HasTraits):
             # the toolbar shows the failure; raising would only reach the kernel log
             self.export_status = f"Export failed: {exc}"
 
+    def _deliver_export_payload(self, filename: str, payload_id: str, data: bytes, detail: str) -> None:
+        """Hand exported bytes to the browser download bridge and update ``export_status``."""
+        self.export_filename = filename
+        self.export_payload = data
+        self.export_payload_id = str(payload_id or "")
+        self.export_status = f"Ready {filename} ({len(data) / (1024 * 1024):.1f} MB, {detail})"
+
+    def _report_export(self, path: pathlib.Path, detail: str, *, suffix: str = "") -> pathlib.Path:
+        """Record a written export file's name, size and packing in ``export_status``."""
+        size_mb = path.stat().st_size / (1024 * 1024)
+        self.export_status = f"Exported {path.name} ({size_mb:.1f} MB, {detail}){suffix}"
+        return path
+
+    def _default_export_path(self, suffix: str, *, fallback: str | None = None) -> pathlib.Path:
+        """Default path in the kernel cwd: ``<slug><suffix>``."""
+        return pathlib.Path.cwd() / f"{export_slug(self.title, fallback or type(self).__name__.lower())}{suffix}"
+
+    @staticmethod
+    def _finalize_export_clone(clone, *, light: bool = True, save_state: bool = True):
+        """Clear live toolbar export traits on a standalone clone and opt it into full-state embedding."""
+        clone.export_enabled = False
+        clone.export_status = ""
+        clone.export_payload = b""
+        clone.export_payload_id = ""
+        clone.export_filename = ""
+        if light and clone.has_trait("_export_light"):
+            clone._export_light = True
+        if save_state:
+            clone._save_state = True
+        return clone
+
     def _export_request(self, payload: dict, mode: str = "") -> None:
         """Serve one toolbar request: the page as bytes for the browser to save.
 
@@ -165,11 +196,8 @@ class HtmlExportMixin(traitlets.HasTraits):
         with tempfile.TemporaryDirectory(prefix=f"{type(self).__name__.lower()}-export-") as tmp:
             path = pathlib.Path(tmp) / filename
             self._write_html_export(path, **options)
-            html = path.read_bytes()
-        self.export_filename = filename
-        self.export_payload = html
-        self.export_payload_id = str(payload.get("id") or "")
-        self.export_status = f"Ready {filename} ({len(html) / (1024 * 1024):.1f} MB, {self._export_mode_label(**options)})"
+            data = path.read_bytes()
+        self._deliver_export_payload(filename, payload.get("id") or "", data, self._export_mode_label(**options))
 
     def _html_export_options(self, payload: dict, mode: str = "") -> dict:
         """The packing options of a toolbar request (``encoding``, ``image_bin``), checked as an ``export_html`` call is.
@@ -222,9 +250,7 @@ class HtmlExportMixin(traitlets.HasTraits):
                 )
         export_path = pathlib.Path(path) if path is not None else self._default_html_export_path(**options)
         self._write_html_export(export_path, title=title, **options)
-        size_mb = export_path.stat().st_size / (1024 * 1024)
-        self.export_status = f"Exported {export_path.name} ({size_mb:.1f} MB, {self._export_mode_label(**options)})"
-        return export_path
+        return self._report_export(export_path, self._export_mode_label(**options))
 
     def _export_mode_label(self, quantized: bool = False, image_bin: int = 1) -> str:
         """Packing named in the toolbar status, so the user sees whether the page holds float32 or uint8 pixels."""

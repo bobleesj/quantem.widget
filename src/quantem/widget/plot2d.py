@@ -1,7 +1,5 @@
 """Calibrated scalar maps, distinct from spatial image viewers."""
 
-import base64
-import io
 import math
 from pathlib import Path
 
@@ -13,6 +11,7 @@ from matplotlib.figure import Figure
 
 from quantem.widget.colormap import colormap_lut, colormap_names
 from quantem.widget.fallback import StaticFallbackMixin
+from quantem.widget.render.figure import figure_to_png_b64
 from quantem.widget.state import SavedStateMixin
 from quantem.widget.utils.array import _b64_safe, to_numpy
 from quantem.widget.utils.state_io import read_state
@@ -60,7 +59,6 @@ class Plot2D(SavedStateMixin, StaticFallbackMixin, anywidget.AnyWidget):
     """
 
     _esm = Path(__file__).parent / "static" / "plot2d.js"
-    _static_fallback_image = traitlets.Unicode("").tag(sync=True)
     _static_fallback_mime = traitlets.Unicode("image/png").tag(sync=True)
     _UNSAVED_HEAVY_KEYS = ("data_bytes",)
     data_bytes = traitlets.Bytes().tag(sync=True)
@@ -195,29 +193,15 @@ class Plot2D(SavedStateMixin, StaticFallbackMixin, anywidget.AnyWidget):
         return self._make_figure()
 
     def load_state_dict(self, state: dict | str | Path) -> None:
-        """Restore a view onto this map: a ``save`` file, its JSON payload, or a bare ``state_dict``.
-
-        A file written by another widget or under another ``schema`` is
-        refused, an unknown key raises, and the color limits must pass the
-        constructor's check, all before anything is applied.
-
-        Examples
-        --------
-        >>> plot.save("g3_view.json")
-        >>> other.load_state_dict("g3_view.json")
-        """
-        state = read_state(state, "Plot2D", self._STATE_KEYS)
-        self._check_limits(state.get("vmin", self.vmin), state.get("vmax", self.vmax))
-        for key, value in state.items():
+        """Restore a view onto this map: a ``save`` file, its JSON payload, or a bare ``state_dict``."""
+        parsed = self._read_state_dict(state)
+        self._check_limits(parsed.get("vmin", self.vmin), parsed.get("vmax", self.vmax))
+        for key, value in parsed.items():
             setattr(self, key, value)
 
     def _static_png_b64(self, max_px: int = 512) -> str | None:
         """Render a bounded saved preview without modifying scientific data."""
-        if self.data is None:
-            return None
-        buffer = io.BytesIO()
-        self._make_figure(max_bins=max_px).savefig(buffer, format="png", dpi=100)
-        return base64.b64encode(buffer.getvalue()).decode("ascii")
+        return None if self.data is None else figure_to_png_b64(self._make_figure(max_bins=max_px), dpi=100)
 
     def _make_figure(self, max_bins: int | None = None) -> Figure:
         """Draw exact data for export or a strided, bounded notebook preview."""

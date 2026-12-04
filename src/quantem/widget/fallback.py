@@ -26,9 +26,14 @@ import base64
 import io
 import os
 
+import traitlets
 
-class StaticFallbackMixin:
+
+class StaticFallbackMixin(traitlets.HasTraits):
     """Publish-and-hide plumbing for the per-widget static fallback."""
+
+    _static_fallback_image = traitlets.Unicode("").tag(sync=True)
+    _static_fallback_mime = traitlets.Unicode("image/jpeg").tag(sync=True)
 
     _NOTEBOOK_PREVIEW_FORMATS = {
         "jpeg": "image/jpeg",

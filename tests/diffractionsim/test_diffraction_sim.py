@@ -147,8 +147,7 @@ def test_website_presets_match_python_payload():
 
 @needs_crystal
 def test_defaults_and_zone_axis():
-    from quantem.widget import DiffractionSim
-    from quantem.widget.utils.state_io import resolve_widget_version
+    from quantem.widget import DiffractionSim, __version__
 
     widget = _sim(zone_axis=[1, 1, 0])
 
@@ -158,21 +157,22 @@ def test_defaults_and_zone_axis():
     assert widget.pattern_range_inv_A == pytest.approx(3.0)
     assert widget.voltage_kV == 200.0
     assert widget.title == "Diffraction Simulator"
-    assert widget.widget_version == resolve_widget_version()
+    assert widget.widget_version == __version__
     assert json.loads(widget.crystal_json)["n_reflections"] > 0
     assert json.loads(widget.crystal_json)["energy_ev"] == 200e3
     np.testing.assert_allclose(np.abs(_beam_direction(widget, [1, 1, 0])), [0, 0, 1], atol=1e-9)
 
 
 @needs_crystal
-@pytest.mark.parametrize("value", ["kikuchi", "kossel", "Kikuchi"])
+@pytest.mark.parametrize("value", ["kikuchi", "Kikuchi"])
 def test_mode_stores_kikuchi(value):
     widget = _sim(mode=value)
     assert widget.mode == "kikuchi"
     widget.mode = "cbed"
     assert widget.mode == "cbed"
-    with pytest.raises(traitlets.TraitError, match="mode must be one of"):
-        widget.mode = "spots"
+    for invalid in ("spots", "kossel"):
+        with pytest.raises(traitlets.TraitError, match="mode must be one of"):
+            widget.mode = invalid
 
 
 @needs_crystal
@@ -345,12 +345,14 @@ def test_save_and_load_roundtrip(tmp_path):
 
 
 @needs_crystal
-def test_load_state_dict_switches_preset_and_ignores_unknown_keys():
+def test_load_state_dict_switches_preset_and_rejects_unknown_keys():
     widget = _sim("Si (diamond cubic)")
-    widget.load_state_dict({"preset": "Cu (fcc)", "thickness_A": 300.0, "not_a_trait": 1})
+    widget.load_state_dict({"preset": "Cu (fcc)", "thickness_A": 300.0})
     assert widget.preset == "Cu (fcc)"
     assert widget.crystal.name == "Cu"
     assert widget.thickness_A == 300.0
+    with pytest.raises(ValueError, match="not_a_trait"):
+        widget.load_state_dict({"preset": "Al (fcc)", "not_a_trait": 1})
 
 
 @needs_crystal

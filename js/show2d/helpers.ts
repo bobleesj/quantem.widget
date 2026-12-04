@@ -1,7 +1,7 @@
 import type { DisplayColormapEngine } from "../display/cpuColormap";
 import type { ScaleBarOptions } from "../figure";
 import { displayColormap } from "../show3d/flipSign";
-import { exportTitleSlug } from "../shared/exportFormat";
+import { makeExportFilename } from "../shared/exportFormat";
 import {
   annotationAnchorTransform,
   styleNumber,
@@ -164,21 +164,6 @@ export function updateAnnotationFromDrag(
   return next;
 }
 
-/**
- * The entries of a synced index list that fall in [0, count), as a Set. Hidden
- * panel lists round and hidden page-slot lists truncate, matching how each list
- * is written, so `snap` picks which; out-of-range or non-finite entries are
- * dropped rather than hiding a panel that does not exist.
- */
-export function validIndexSet(values: number[] | undefined, count: number, snap: (value: number) => number): Set<number> {
-  const indices = new Set<number>();
-  for (const value of values || []) {
-    const index = snap(Number(value));
-    if (Number.isFinite(index) && index >= 0 && index < count) indices.add(index);
-  }
-  return indices;
-}
-
 /** A rotation as 0 to 3 counter-clockwise quarter turns, the unit image_rotations holds. */
 export function quarterTurns(rotation: number): number {
   return ((Math.round(rotation) % 4) + 4) % 4;
@@ -191,10 +176,7 @@ export function makeHtmlExportFilename(
   width: number,
   encoding: "full" | "uint8",
 ): string {
-  const slug = exportTitleSlug(title, "show2d");
-  const shape = nImages > 1 ? `${nImages}x${height}x${width}` : `${height}x${width}`;
-  const suffix = encoding === "uint8" ? "quantized" : "exact";
-  return `${slug}_${shape}_${suffix}.html`;
+  return makeExportFilename(title, "show2d", nImages > 1 ? [nImages, height, width] : [height, width], "html", encoding === "uint8" ? "quantized" : "exact");
 }
 
 export function makeSvgExportFilename(
@@ -204,9 +186,7 @@ export function makeSvgExportFilename(
   width: number,
   scale: number,
 ): string {
-  const slug = exportTitleSlug(title, "show2d");
-  const shape = nImages > 1 ? `${nImages}x${height}x${width}` : `${height}x${width}`;
-  return `${slug}_${shape}_svg_${scale}x.svg`;
+  return makeExportFilename(title, "show2d", nImages > 1 ? [nImages, height, width] : [height, width], "svg", `svg_${scale}x`);
 }
 
 export function scaledCanvasPngDataUrl(canvas: HTMLCanvasElement, scale: number, smooth: boolean): string {

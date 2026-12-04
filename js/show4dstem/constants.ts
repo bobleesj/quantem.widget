@@ -1,5 +1,3 @@
-import { WIDGET_UI_FONT as SHOW4DSTEM_UI_FONT } from "../theme";
-
 // A .qem viewer URL ends in the exported file name, which also names a granted local file.
 export const qemFileName = (url: string): string => url.slice(url.lastIndexOf("/") + 1);
 
@@ -62,18 +60,9 @@ export type ViProductMaps = { bytes: DataView; productIndex: number; frames: num
 export const MIN_ZOOM = 0.5;
 export const MAX_ZOOM = 10;
 
-export const container = {
-  root: { p: 2, bgcolor: "transparent", color: "inherit", fontFamily: SHOW4DSTEM_UI_FONT, overflow: "visible" },
-  imageBox: { bgcolor: "#000", border: "1px solid #444", overflow: "hidden", position: "relative" as const },
-};
+import { container, sliderStyles } from "../controlStyles";
 
-export const sliderStyles = {
-  small: {
-    "& .MuiSlider-thumb": { width: 12, height: 12 },
-    "& .MuiSlider-rail": { height: 3 },
-    "& .MuiSlider-track": { height: 3 },
-  },
-};
+export { container, sliderStyles };
 
 export const CANVAS_SIZE = 480; // Both DP and VI canvases
 export const DP_DEFAULT_SIZE = 300; // the diffraction pattern unless sized; the image or scan grid fills the rest of the row

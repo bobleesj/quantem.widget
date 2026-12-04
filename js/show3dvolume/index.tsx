@@ -24,13 +24,13 @@ import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Button from "@mui/material/Button";
 import IconButton from "@mui/material/IconButton";
 import Stack from "@mui/material/Stack";
-import PlayArrowIcon from "@mui/icons-material/PlayArrow";
-import PauseIcon from "@mui/icons-material/Pause";
 import FastRewindIcon from "@mui/icons-material/FastRewind";
+import { PlayPauseButton } from "../PlayPauseButton";
 import {
-  compactButton as sharedCompactButton,
+  compactButton,
   controlPanel as sharedControlPanel,
-  controlRow as sharedControlRow,
+  controlRow,
+  planeToggleButtonSx as sharedPlaneToggleButtonSx,
   sliderStyles,
   SPACING,
   switchStyles,
@@ -102,45 +102,9 @@ const VOLUME_VIEW_PRESETS = [
   { value: "side" as const, label: "Side", description: "side vertical plane view" },
 ] as const;
 
-const compactButton = {
-  ...sharedCompactButton,
-  fontFamily: WIDGET_UI_FONT,
-  letterSpacing: 0,
-  whiteSpace: "nowrap" as const,
-};
+const planeToggleButtonSx = { ...sharedPlaneToggleButtonSx, minWidth: 32 } as const;
 
-const planeToggleButtonSx = {
-  minWidth: 32,
-  height: 18,
-  px: 0.7,
-  py: 0.1,
-  fontFamily: WIDGET_UI_FONT,
-  fontSize: 10,
-  lineHeight: 1,
-  color: "primary.main",
-  borderColor: "divider",
-  textTransform: "none",
-  letterSpacing: 0,
-  "&.Mui-selected": {
-    color: "primary.contrastText",
-    bgcolor: "primary.main",
-    "&:hover": { bgcolor: "primary.dark" },
-  },
-  "&:hover": { bgcolor: "action.hover" },
-} as const;
-
-const controlRow = sharedControlRow;
-
-const controlPanel = {
-  ...sharedControlPanel,
-  select: {
-    ...sharedControlPanel.select,
-    minWidth: 96,
-    flexShrink: 0,
-    fontFamily: WIDGET_UI_FONT,
-    "& .MuiSelect-select": { py: 0.5, textOverflow: "clip", overflow: "visible" },
-  },
-};
+const controlPanel = { ...sharedControlPanel, select: sharedControlPanel.selectNoClip };
 
 type VolumeView = "tilted" | "top" | "side";
 const VIEWPORT_BG_CSS = "#0b0d12";
@@ -2498,9 +2462,9 @@ function Show3DVolume() {
                   {getAnimationPresetMeta(resolvedAnimPreset).label}
                 </Typography>
               )}
-              <IconButton
-                size="small"
-                onClick={() => {
+              <PlayPauseButton
+                playing={turntable}
+                onToggle={() => {
                   if (turntable) {
                     setTurntable(false);
                     setAutoHidden(false);
@@ -2508,12 +2472,11 @@ function Show3DVolume() {
                     setTurntable(true);
                   }
                 }}
-                sx={{ color: themeColors.accent, p: 0.25 }}
-                aria-label={turntable ? "Pause animation" : "Play animation"}
+                color={themeColors.accent}
+                iconSize={16}
+                label={turntable ? "Pause animation" : "Play animation"}
                 title={turntable ? "Pause animation (Space)" : "Play animation preset (Space)"}
-              >
-                {turntable ? <PauseIcon sx={{ fontSize: 16 }} /> : <PlayArrowIcon sx={{ fontSize: 16 }} />}
-              </IconButton>
+              />
               <Button
                 size="small"
                 sx={{ ...compactButton, color: "#fff", px: 0.5 }}
@@ -2723,15 +2686,13 @@ function Show3DVolume() {
             >
               <FastRewindIcon sx={{ fontSize: 16, transform: turntableReverse ? "none" : "scaleX(-1)" }} />
             </IconButton>
-            <IconButton
-              size="small"
-              onClick={() => setTurntable(!turntable)}
-              sx={{ color: themeColors.accent, p: 0.25 }}
-              aria-label={turntable ? "Pause turntable" : "Play turntable"}
+            <PlayPauseButton
+              playing={turntable}
+              onToggle={() => setTurntable(!turntable)}
+              color={themeColors.accent}
+              label={turntable ? "Pause turntable" : "Play turntable"}
               title={turntable ? "Pause animation (Space)" : "Play animation preset (Space)"}
-            >
-              {turntable ? <PauseIcon sx={{ fontSize: 18 }} /> : <PlayArrowIcon sx={{ fontSize: 18 }} />}
-            </IconButton>
+            />
           </Stack>
           <Select
             size="small"

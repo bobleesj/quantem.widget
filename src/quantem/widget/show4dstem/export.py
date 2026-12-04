@@ -18,7 +18,6 @@ import gzip
 import html
 import json
 import math
-import os
 import pathlib
 
 import numpy as np
@@ -70,7 +69,7 @@ def export_options(widget, dtype: str, detector_bin: int, scan_bin: int) -> tupl
 
 
 def check_html_payload(n_frames: int, scan_shape: tuple[int, int], det_shape: tuple[int, int], dtype: str,
-                       detector_bin: int, scan_bin: int) -> None:
+                       detector_bin: int, scan_bin: int = 1, *, cli: bool = False) -> None:
     """Refuse an interactive export whose packed counts no page can load, before any frame is read.
 
     The page packs ``n_frames x (scan_rows / scan_bin) x (scan_cols / scan_bin) x (det_rows /
@@ -86,6 +85,17 @@ def check_html_payload(n_frames: int, scan_shape: tuple[int, int], det_shape: tu
     size = payload(detector_bin, scan_bin)
     if size <= HTML_PAYLOAD_LIMIT:
         return
+    if cli:
+        fits = [
+            factor for factor in range(detector_bin + 1, min(det_shape) + 1)
+            if det_shape[0] % factor == 0 and det_shape[1] % factor == 0 and payload(factor, 1) <= HTML_PAYLOAD_ADVISED
+        ]
+        advice = f"pass --detector-bin {fits[0]}, " if fits else ""
+        raise ValueError(
+            f"an offline HTML at --detector-bin {detector_bin} packs {size / 1e9:.1f} GB of {dtype} counts, more than "
+            f"one browser page can load; {advice}use --backend webgpu to read the HDF5 files in the browser, "
+            "or omit --html for a live notebook. Nothing was binned."
+        )
     fits = sorted(
         (
             (det, scan) for det in VALID_BINS for scan in VALID_BINS
@@ -331,18 +341,13 @@ def export_clone(widget, dtype: str, detector_bin: int, scan_bin: int):
         clone._set_vi_product_map(label, mean_scan_bin(product, scan_bin))
     clone.load_state_dict(export_state_for_bin(widget, detector_bin, scan_bin))
     pack_inline(clone, dtype)
-    clone.export_enabled = False
-    clone.export_status = ""
-    clone.export_payload = b""
-    clone.export_payload_id = ""
-    clone.export_filename = ""
+    clone._finalize_export_clone(clone, light=False)
     clone.direct_enabled = False
     clone.direct_status = ""
     clone.direct_request = ""
     clone.direct_busy = False
     clone.direct_calibration_json = ""
     clone.direct_calibration_filename = ""
-    clone._save_state = True
     return clone
 
 

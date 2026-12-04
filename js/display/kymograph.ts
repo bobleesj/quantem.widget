@@ -11,7 +11,14 @@
 
 import { type GPUColormapEngine } from "./colormapEngine";
 import { guardGPUMemory } from "./device";
-import { DISPLAY_NORMALIZE_WGSL, FULLSCREEN_VERTEX_WGSL } from "./displayShaders";
+import {
+  countedMinMaxFinishShader,
+  countedMinMaxPartialsShader,
+  DISPLAY_NORMALIZE_WGSL,
+  stridedHistBinShader,
+  WGSL_SIGNED_LOG1P,
+  zoomedRangeRenderShader,
+} from "./displayShaders";
 import { computePipeline, renderPipeline } from "./pipelines";
 import { uint8Decoding } from "./quantization";
 import { type VolumeArray } from "../format";
@@ -188,7 +195,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 `;
 }
 
-const KYMO_RANGE_WGSL = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
+const KYMO_RANGE_WGSL = DISPLAY_NORMALIZE_WGSL + WGSL_SIGNED_LOG1P + /* wgsl */ `
 struct RangeParams {
   count: u32,
   groups: u32,
@@ -199,11 +206,6 @@ struct RangeParams {
   p_low: f32,
   p_high: f32,
 };
-
-fn signed_log1p(v: f32) -> f32 {
-  if (v >= 0.0) { return log(1.0 + v); }
-  return -log(1.0 - v);
-}
 
 fn finalize_range(lo_raw: f32, hi_raw: f32, log_scale: u32, flip_sign: u32) -> vec2<f32> {
   var lo = lo_raw;
@@ -219,150 +221,38 @@ fn finalize_range(lo_raw: f32, hi_raw: f32, log_scale: u32, flip_sign: u32) -> v
 }
 `;
 
-const KYMO_MINMAX_PARTIALS_WGSL = KYMO_RANGE_WGSL + /* wgsl */ `
-@group(0) @binding(0) var<uniform> p: RangeParams;
-@group(0) @binding(1) var<storage, read> data: array<f32>;
-@group(0) @binding(2) var<storage, read_write> partials: array<vec4<f32>>;
-
-var<workgroup> s_min: array<f32, 256>;
-var<workgroup> s_max: array<f32, 256>;
-var<workgroup> s_cnt: array<u32, 256>;
-
-@compute @workgroup_size(256)
-fn main(
-  @builtin(global_invocation_id) gid: vec3u,
-  @builtin(local_invocation_id) lid: vec3u,
-  @builtin(workgroup_id) wid: vec3u,
-) {
-  var lo = 3.4e38;
-  var hi = -3.4e38;
-  var cnt = 0u;
-  let stride = max(p.groups, 1u) * 256u;
-  let steps = min(p.count / stride + 1u, 1024u);
-  for (var step = 0u; step < steps; step = step + 1u) {
-    let i = gid.x + step * stride;
-    if (i >= p.count) { break; }
-    let val = data[i];
+const KYMO_MINMAX_PARTIALS_WGSL = countedMinMaxPartialsShader({
+  common: KYMO_RANGE_WGSL,
+  dataVar: "data",
+  loopBody: `    let val = data[i];
     if (display_is_finite(val)) {
-      if (cnt == 0u) {
-        lo = val;
-        hi = val;
-      } else {
-        lo = min(lo, val);
-        hi = max(hi, val);
-      }
+      if (cnt == 0u) { lo = val; hi = val; } else { lo = min(lo, val); hi = max(hi, val); }
       cnt = cnt + 1u;
-    }
-  }
-  s_min[lid.x] = lo;
-  s_max[lid.x] = hi;
-  s_cnt[lid.x] = cnt;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid.x < s) {
-      let c_other = s_cnt[lid.x + s];
-      if (c_other > 0u) {
-        if (s_cnt[lid.x] == 0u) {
-          s_min[lid.x] = s_min[lid.x + s];
-          s_max[lid.x] = s_max[lid.x + s];
-        } else {
-          s_min[lid.x] = min(s_min[lid.x], s_min[lid.x + s]);
-          s_max[lid.x] = max(s_max[lid.x], s_max[lid.x + s]);
-        }
-        s_cnt[lid.x] = s_cnt[lid.x] + c_other;
-      }
-    }
-    workgroupBarrier();
-  }
-  if (lid.x == 0u) {
-    partials[wid.x] = vec4<f32>(s_min[0], s_max[0], bitcast<f32>(s_cnt[0]), 0.0);
-  }
-}
-`;
+    }`,
+});
 
-const KYMO_MINMAX_FINISH_WGSL = KYMO_RANGE_WGSL + /* wgsl */ `
-@group(0) @binding(0) var<uniform> p: RangeParams;
-@group(0) @binding(1) var<storage, read> partials: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> minmax_out: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> range_out: array<vec4<f32>>;
+const KYMO_MINMAX_FINISH_WGSL = countedMinMaxFinishShader({
+  common: KYMO_RANGE_WGSL,
+  fallbackRangeBody: `      let shown = finalize_range(final_lo, final_hi, p.log_scale, p.flip_sign);
+      range_out[0] = vec4<f32>(shown.x, shown.y, final_lo, final_hi);`,
+});
 
-var<workgroup> s_min: array<f32, 256>;
-var<workgroup> s_max: array<f32, 256>;
-var<workgroup> s_cnt: array<u32, 256>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(local_invocation_id) lid: vec3u) {
-  var lo = 3.4e38;
-  var hi = -3.4e38;
-  var cnt = 0u;
-  if (lid.x < p.groups) {
-    let entry = partials[lid.x];
-    let c = bitcast<u32>(entry.z);
-    if (c > 0u) {
-      lo = entry.x;
-      hi = entry.y;
-      cnt = c;
-    }
-  }
-  s_min[lid.x] = lo;
-  s_max[lid.x] = hi;
-  s_cnt[lid.x] = cnt;
-  workgroupBarrier();
-  for (var s = 128u; s > 0u; s >>= 1u) {
-    if (lid.x < s) {
-      let c_other = s_cnt[lid.x + s];
-      if (c_other > 0u) {
-        if (s_cnt[lid.x] == 0u) {
-          s_min[lid.x] = s_min[lid.x + s];
-          s_max[lid.x] = s_max[lid.x + s];
-        } else {
-          s_min[lid.x] = min(s_min[lid.x], s_min[lid.x + s]);
-          s_max[lid.x] = max(s_max[lid.x], s_max[lid.x + s]);
-        }
-        s_cnt[lid.x] = s_cnt[lid.x] + c_other;
-      }
-    }
-    workgroupBarrier();
-  }
-  if (lid.x == 0u) {
-    let total = s_cnt[0];
-    let final_lo = select(0.0, s_min[0], total > 0u);
-    let final_hi = select(0.0, s_max[0], total > 0u);
-    minmax_out[0] = vec4<f32>(final_lo, final_hi, bitcast<f32>(total), 0.0);
-    if (p.auto_clip == 0u || total == 0u || !(final_hi > final_lo)) {
-      let shown = finalize_range(final_lo, final_hi, p.log_scale, p.flip_sign);
-      range_out[0] = vec4<f32>(shown.x, shown.y, final_lo, final_hi);
-    }
-  }
-}
-`;
-
-const KYMO_HIST_BIN_WGSL = KYMO_RANGE_WGSL + /* wgsl */ `
-@group(0) @binding(0) var<uniform> p: RangeParams;
-@group(0) @binding(1) var<storage, read> data: array<f32>;
-@group(0) @binding(2) var<storage, read> minmax_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> bins: array<atomic<u32>>;
-
-@compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let m = minmax_in[0];
+const KYMO_HIST_BIN_WGSL = stridedHistBinShader({
+  common: KYMO_RANGE_WGSL,
+  dataVar: "data",
+  boundsVar: "minmax_in",
+  binsVar: "bins",
+  setup: `  let m = minmax_in[0];
   let total = bitcast<u32>(m.z);
   let half_span = m.y * 0.5 - m.x * 0.5;
   if (total == 0u || !(half_span > 0.0)) { return; }
-  let scale = ${HIST_BINS}.0 / (half_span * 2.0);
-  let stride = max(p.groups, 1u) * 256u;
-  let steps = min(p.count / stride + 1u, 1024u);
-  for (var step = 0u; step < steps; step = step + 1u) {
-    let i = gid.x + step * stride;
-    if (i >= p.count) { break; }
-    let val = data[i];
+  let scale = ${HIST_BINS}.0 / (half_span * 2.0);`,
+  loopBody: `    let val = data[i];
     if (display_is_finite(val)) {
       let bin = min(${HIST_BINS - 1}u, u32(max(0.0, floor((val - m.x) * scale))));
       atomicAdd(&bins[bin], 1u);
-    }
-  }
-}
-`;
+    }`,
+});
 
 const KYMO_QUANTILE_FINISH_WGSL = KYMO_RANGE_WGSL + /* wgsl */ `
 @group(0) @binding(0) var<uniform> p: RangeParams;
@@ -398,9 +288,8 @@ fn main() {
 }
 `;
 
-const KYMO_RENDER_WGSL = DISPLAY_NORMALIZE_WGSL + /* wgsl */ `
-struct RenderParams {
-  line_len: u32,
+const KYMO_RENDER_WGSL = zoomedRangeRenderShader({
+  structFields: `  line_len: u32,
   n_frames: u32,
   canvas_w: u32,
   canvas_h: u32,
@@ -415,60 +304,14 @@ struct RenderParams {
   vmax_pct: f32,
   _pad0: f32,
   _pad1: f32,
-  _pad2: f32,
-};
-
-@group(0) @binding(0) var<uniform> p: RenderParams;
-@group(0) @binding(1) var<storage, read> kymo_data: array<f32>;
-@group(0) @binding(2) var<storage, read> range_in: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> lut: array<u32>;
-
-${FULLSCREEN_VERTEX_WGSL}
-
-@fragment fn fs(in: VSOut) -> @location(0) vec4f {
-  if (p.line_len == 0u || p.n_frames == 0u || p.canvas_w == 0u || p.canvas_h == 0u) {
-    return unpack_rgb(p.bg_rgb);
-  }
-  let cw = f32(p.canvas_w);
-  let ch = f32(p.canvas_h);
-  let image_x = (in.pos.x - p.pan_x) / max(p.zoom, 1e-6);
-  let image_y = (in.pos.y - p.pan_y) / max(p.zoom, 1e-6);
-  if (image_x < 0.0 || image_y < 0.0 || image_x >= cw || image_y >= ch) {
-    return unpack_rgb(p.bg_rgb);
-  }
-  var val: f32;
-  if (p.smooth_sample == 1u) {
-    let src_fx = clamp(image_x * f32(p.line_len) / cw - 0.5, 0.0, f32(p.line_len - 1u));
-    let src_fy = clamp(image_y * f32(p.n_frames) / ch - 0.5, 0.0, f32(p.n_frames - 1u));
-    let x0 = u32(floor(src_fx));
-    let y0 = u32(floor(src_fy));
-    let x1 = min(x0 + 1u, p.line_len - 1u);
-    let y1 = min(y0 + 1u, p.n_frames - 1u);
-    let tx = src_fx - f32(x0);
-    let ty = src_fy - f32(y0);
-    let row0 = y0 * p.line_len;
-    let row1 = y1 * p.line_len;
-    let v0 = kymo_data[row0 + x0] + (kymo_data[row0 + x1] - kymo_data[row0 + x0]) * tx;
-    let v1 = kymo_data[row1 + x0] + (kymo_data[row1 + x1] - kymo_data[row1 + x0]) * tx;
-    val = v0 + (v1 - v0) * ty;
-  } else {
-    let src_x = nearest_texel(image_x, p.line_len, cw);
-    let src_y = nearest_texel(image_y, p.n_frames, ch);
-    val = kymo_data[src_y * p.line_len + src_x];
-  }
-  if (p.log_scale == 1u) {
-    if (val >= 0.0) { val = log(1.0 + val); } else { val = -log(1.0 - val); }
-  }
-  if (p.flip_sign == 1u) { val = 0.0 - val; }
-  let r = range_in[0];
-  let half_span = r.y * 0.5 - r.x * 0.5;
-  let vmin = r.x + half_span * (2.0 * clamp(p.vmin_pct, 0.0, 100.0) / 100.0);
-  let vmax = r.x + half_span * (2.0 * clamp(p.vmax_pct, 0.0, 100.0) / 100.0);
-  let t = display_normalize(val, vmin, vmax);
-  let lut_idx = min(u32(t * 255.0), 255u);
-  return unpack_rgb(lut[lut_idx]);
-}
-`;
+  _pad2: f32,`,
+  dataVar: "kymo_data",
+  wField: "line_len",
+  hField: "n_frames",
+  helpers: WGSL_SIGNED_LOG1P,
+  transformVal: `  if (p.log_scale == 1u) { val = signed_log1p(val); }
+  if (p.flip_sign == 1u) { val = 0.0 - val; }`,
+});
 
 export class GPUKymographEngine {
   private readonly engine: GPUColormapEngine;
