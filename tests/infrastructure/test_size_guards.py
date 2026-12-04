@@ -114,4 +114,4 @@ def test_large_file_guard_allows_show4dstem_readme_demo() -> None:
     )
 
     assert result.returncode == 0, result.stdout
-    assert "Approved size exception" in result.stdout
+    assert "Tracked file size guard passed" in result.stdout

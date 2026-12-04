@@ -22,11 +22,7 @@ DATA_SUFFIXES = {
     ".tiff",
 }
 
-# This public README demo intentionally trades repository size for enough
-# spatial and temporal resolution to show live Show4DSTEM interaction.
-DATA_MAX_MB_EXCEPTIONS = {
-    "docs/_static/show4dstem-serin-gold.gif": 20.0,
-}
+DATA_MAX_MB_EXCEPTIONS: dict[str, float] = {}
 
 
 def _tracked_files() -> list[Path]:
