@@ -52,7 +52,6 @@ readers and test agents.
 | [ShowReconstruction](showreconstruction) | `quantem.widget.ShowReconstruction`, `CompareReconstruction`, `ShowDirect` | interactive standalone HTML |
 | [ShowSearch](showsearch) | `quantem.widget.ShowSearch` | interactive standalone HTML |
 | [ShowPDF](showpdf) | `quantem.widget.showpdf.ShowPDF` | state JSON, results zip (CSV), PNG/PDF/TIFF curves, interactive HTML (`encoding="full"` / `encoding="uint8"`) |
-| [ScanControl](scan-control) | `quantem.widget.ScanControl` | Live acquisition control only |
 | [DiffractionSim](diffractionsim) | `quantem.widget.DiffractionSim` | state JSON, PNG, interactive HTML |
 
 All widget-level HTML exports follow the [HTML export](html-export) protocol.

@@ -39,7 +39,6 @@ const widgets = [
   "showgpu",
   "showreconstruction",
   "showsearch",
-  "scancontrol",
   "diffractionsim",
 ];
 // Framework-free bundles for web pages, built only by `npm run build:web`: one self-contained ESM

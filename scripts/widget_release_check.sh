@@ -55,7 +55,6 @@ if len(wheels) != 1:
     raise SystemExit(f"expected one wheel, found {wheels}")
 wheel = wheels[0]
 required = {
-    "quantem/widget/static/scancontrol.js",
     "quantem/widget/static/diffractionsim.js",
     "quantem/widget/static/engine-manifest.json",
     "quantem/widget/static/show1d.js",

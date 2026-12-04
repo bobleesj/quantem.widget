@@ -138,7 +138,6 @@ The guide includes setup and browser requirements.
 | `ShowSearch` | Live parameter-search grid, convergence curves, and top candidates | [API](docs/api/showsearch.md) |
 | `ShowPDF` | Pair distribution function analysis of 4D-STEM data by scan region | [API](docs/api/showpdf.md) |
 | `ShowGPU` | Live GPU memory, utilization, and process telemetry | [API](docs/api/showgpu.md) |
-| `ScanControl` | Connect, set up and run scans; detector files | [API](docs/api/scan-control.md) |
 | `DiffractionSim` | Rotate a crystal and see its nanobeam, CBED, or Kikuchi pattern, computed in the browser | [API](docs/api/diffractionsim.md) |
 
 ## Documentation

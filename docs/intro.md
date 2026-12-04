@@ -89,7 +89,6 @@ The portable viewer loader is not a guarantee of GPU execution. See
 | `ShowSearch` | Live parameter-search grid, convergence curves, and top candidates | [API](api/showsearch) |
 | `ShowPDF` | Pair distribution function analysis (I(k), F(k), G(r), g(r)) of masked, probe, or line regions of a 4D-STEM scan | [API](api/showpdf) |
 | `ShowGPU` | Live GPU VRAM, utilization, temperature, and acquisition inventory monitor | [API](api/showgpu) |
-| `ScanControl` | Microscope scan setup, detector acquisition control, and status | [API](api/scan-control) |
 | `DiffractionSim` | Interactive kinematic/dynamical diffraction and Kikuchi simulator | [API](api/diffractionsim) |
 
 The [Tutorials](tutorials/download_data) walk through each widget on real public
