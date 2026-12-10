@@ -3112,7 +3112,7 @@ function Show4DSTEM() {
   const regionRequests = React.useMemo(() => latestRegion((row, col) => {
     model.set("vi_roi_center", [row, col]);
     model.save_changes();
-  }, model.get("vi_roi_center") || []), [model]);
+  }, () => model.get("vi_roi_center") || []), [model]);
   React.useEffect(() => {
     const acknowledge = () => regionRequests.acknowledge();
     model.on("change:vi_roi_receipt", acknowledge);
